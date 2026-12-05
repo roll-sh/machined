@@ -39,6 +39,8 @@ pub struct HostStats {
     pub cpus: u32,
     pub disk_total_bytes: u64,
     pub disk_free_bytes: u64,
+    /// Whether the data dir's filesystem enforces home disk quotas.
+    pub disk_quota_enforced: bool,
 }
 
 /// A runtime failure. The message is for people and never carries an env value.

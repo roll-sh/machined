@@ -17,6 +17,7 @@ pub fn facts(host: &HostStats, runtime: RuntimeKind) -> HostFacts {
             .unwrap_or_default(),
         runtime,
         machined_version: env!("CARGO_PKG_VERSION").to_string(),
+        disk_quota_enforced: host.disk_quota_enforced,
     }
 }
 
@@ -59,6 +60,7 @@ pub fn read_host(data_dir: &Path) -> HostStats {
         cpus: cpus(),
         disk_total_bytes,
         disk_free_bytes,
+        disk_quota_enforced: crate::disk::project_quotas(data_dir).is_some(),
     }
 }
 

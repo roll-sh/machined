@@ -16,7 +16,7 @@ use axum::{Json, Router};
 use machined::Config;
 use machined::runtime::fake::Fake;
 use machined_proto::{
-    Command, CommandKind, EnrollRequest, EnrollResponse, Env, HostMessage, MachineRecord,
+    Cause, Command, CommandKind, EnrollRequest, EnrollResponse, Env, HostMessage, MachineRecord,
     MachineSpec, NetworkPolicy, Outcome, Reply, ServerMessage, Size,
 };
 use tokio::sync::{Mutex, mpsc};
@@ -150,9 +150,9 @@ impl Link {
         }
     }
 
-    pub async fn record(&mut self) -> MachineRecord {
+    pub async fn record(&mut self) -> (MachineRecord, Cause) {
         match self.recv().await {
-            HostMessage::Record { record } => record,
+            HostMessage::Record { record, cause } => (record, cause),
             m => panic!("expected a record, got {m:?}"),
         }
     }
@@ -223,7 +223,9 @@ pub fn spec(id: &str) -> MachineSpec {
 }
 
 pub fn create(id: &str) -> CommandKind {
-    CommandKind::Create { spec: spec(id) }
+    CommandKind::Create {
+        spec: Box::new(spec(id)),
+    }
 }
 
 /// machined, running in process against a control plane.

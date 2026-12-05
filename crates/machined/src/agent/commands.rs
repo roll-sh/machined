@@ -51,9 +51,9 @@ fn invalid(m: &Stored, op: &str) -> Done {
 impl<R: Runtime> Agent<R> {
     /// Runs the command. `Err` only when the store fails; the command's own failure is the
     /// `Result` in [`Done`].
-    pub(super) async fn execute(&self, kind: CommandKind) -> anyhow::Result<Done> {
+    pub(super) async fn execute(&self, command: &str, kind: CommandKind) -> anyhow::Result<Done> {
         if let CommandKind::Create { spec } = kind {
-            return self.create(spec).await;
+            return self.create(command, *spec).await;
         }
         let id = kind.machine().to_string();
         let Some(m) = self.shared().store.machine(&id)? else {
@@ -72,7 +72,7 @@ impl<R: Runtime> Agent<R> {
         })
     }
 
-    async fn create(&self, spec: MachineSpec) -> anyhow::Result<Done> {
+    async fn create(&self, command: &str, spec: MachineSpec) -> anyhow::Result<Done> {
         if let Some(m) = self.shared().store.machine(&spec.id)? {
             return Ok(unchanged(m));
         }
@@ -82,8 +82,8 @@ impl<R: Runtime> Agent<R> {
                 "the host is draining and takes no new machines",
             ));
         }
-        if let Err(e) = check_spec(&spec) {
-            return Ok((Change::Unchanged(None), Err(e)));
+        if let Err(message) = spec.validate() {
+            return Ok(refuse(ErrorCode::InvalidSpec, message));
         }
         let host = self.runtime.host().await;
         if host.memory_available_bytes < self.config.pressure_available_bytes {
@@ -119,7 +119,7 @@ impl<R: Runtime> Agent<R> {
             spec,
             slot: 0,
         };
-        if !self.store_new(&mut m)? {
+        if !self.store_new(&mut m, command)? {
             return Ok(refuse(ErrorCode::NoCapacity, "the host has no free slots"));
         }
         let result = self.runtime.create(machine(&m)).await;
@@ -134,7 +134,16 @@ impl<R: Runtime> Agent<R> {
 
     async fn start(&self, mut m: Stored, env: Option<Env>) -> Done {
         match m.record.state {
-            MachineState::Running => return unchanged(m),
+            // Already running: a new env is kept for the next boot.
+            MachineState::Running => {
+                return match env {
+                    Some(env) if env != m.spec.env => {
+                        m.spec.env = env;
+                        (Change::Put(Box::new(m)), Ok(()))
+                    }
+                    _ => unchanged(m),
+                };
+            }
             MachineState::Stopped | MachineState::Failed => {}
             MachineState::Sleeping | MachineState::Creating => return invalid(&m, "start"),
         }
@@ -236,28 +245,4 @@ impl<R: Runtime> Agent<R> {
         m.record.disk_used_bytes = self.runtime.disk_used(&m.spec.id).await;
         (Change::Put(Box::new(m)), result)
     }
-}
-
-/// The parts of a spec machined relies on that the control plane could get wrong.
-fn check_spec(spec: &MachineSpec) -> Result<(), HostError> {
-    let bad = |message: String| Err(host_error(ErrorCode::Internal, message));
-    if !spec.image.contains("@sha256:") {
-        let message = format!("{} isn't pinned by digest", spec.image);
-        return Err(host_error(ErrorCode::Image, message));
-    }
-    if !spec.home.starts_with('/') || spec.home == "/" || spec.home.contains("..") {
-        return bad(format!("{} isn't a usable home directory", spec.home));
-    }
-    if spec.size.vcpus == 0 || spec.size.memory_mb == 0 || spec.size.disk_gb == 0 {
-        return bad("every size must be above zero".into());
-    }
-    let id_ok = spec.id.len() <= 64
-        && spec
-            .id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    if !id_ok {
-        return bad("the machine id has characters machined won't put in a path".into());
-    }
-    Ok(())
 }

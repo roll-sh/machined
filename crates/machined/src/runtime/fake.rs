@@ -228,6 +228,7 @@ impl Runtime for Fake {
             cpus: 8,
             disk_total_bytes: 500 << 30,
             disk_free_bytes: 400 << 30,
+            disk_quota_enforced: false,
         }
     }
 

@@ -1,7 +1,7 @@
 //! Memory isn't reserved per machine, so the host can run short. When it does, machined stops
 //! the machine using the most memory, then checks again.
 
-use machined_proto::{ErrorCode, MachineState};
+use machined_proto::{Cause, ErrorCode, MachineState};
 use tracing::warn;
 
 use super::{Agent, host_error};
@@ -44,7 +44,7 @@ impl<R: Runtime> Agent<R> {
                 m.record.state = MachineState::Stopped;
                 m.record.error = Some(host_error(ErrorCode::NoCapacity, message));
                 m.record.disk_used_bytes = self.runtime.disk_used(&m.spec.id).await;
-                self.store_record(&mut m)?;
+                self.store_record(&mut m, Cause::MemoryPressure)?;
                 stopped = true;
                 break;
             }

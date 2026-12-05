@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use anyhow::Context;
 use machined_proto::{
-    Command, ErrorCode, Hello, HostError, HostFacts, HostMessage, HostUsage, MachineRecord,
+    Cause, Command, ErrorCode, Hello, HostError, HostFacts, HostMessage, HostUsage, MachineRecord,
     MachineState, MachineUsage, Outcome, PROTOCOL_VERSION, Reply, Usage,
 };
 use tokio::sync::mpsc;
@@ -28,6 +28,7 @@ pub struct Agent<R> {
     config: Config,
     runtime: Arc<R>,
     host_id: String,
+    incarnation: String,
     shared: Mutex<Shared>,
     draining: AtomicBool,
     /// One command at a time per machine; a repeated command id waits here for the first.
@@ -78,10 +79,12 @@ impl<R: Runtime> Agent<R> {
         host_id: String,
     ) -> anyhow::Result<Agent<R>> {
         let draining = store.flag(DRAINING)?;
+        let incarnation = store.incarnation()?;
         Ok(Agent {
             config,
             runtime,
             host_id,
+            incarnation,
             shared: Mutex::new(Shared {
                 store,
                 outbox: None,
@@ -113,6 +116,8 @@ impl<R: Runtime> Agent<R> {
         tx.try_send(HostMessage::Hello(Hello {
             protocol: PROTOCOL_VERSION,
             host_id: self.host_id.clone(),
+            incarnation: self.incarnation.clone(),
+            draining: self.draining(),
             facts,
             machines,
         }))
@@ -157,7 +162,7 @@ impl<R: Runtime> Agent<R> {
             let seen = observed.iter().find(|o| o.id == m.spec.id);
             if settle(&mut m.record, seen, "the host or machined restarted") {
                 info!(machine = %m.spec.id, state = ?m.record.state, "reconciled");
-                self.store_record(&mut m)?;
+                self.store_record(&mut m, Cause::HostRestart)?;
             }
         }
         for o in observed {
@@ -194,7 +199,7 @@ impl<R: Runtime> Agent<R> {
         let op = commands::op_name(&command.kind);
         let machine = command.kind.machine().to_string();
         info!(command = %command.id, %machine, op, "command");
-        let (change, result) = match self.execute(command.kind).await {
+        let (change, result) = match self.execute(&command.id, command.kind).await {
             Ok(done) => done,
             Err(e) => {
                 // The store failed: reply nothing, so the control plane asks again.
@@ -242,7 +247,12 @@ impl<R: Runtime> Agent<R> {
         tx.save_reply(&reply)?;
         tx.commit()?;
         if let (Some(record), true) = (record, put) {
-            shared.send(HostMessage::Record { record });
+            shared.send(HostMessage::Record {
+                record,
+                cause: Cause::Command {
+                    command: command.to_string(),
+                },
+            });
         }
         shared.send(HostMessage::Reply(reply));
         Ok(())
@@ -250,7 +260,7 @@ impl<R: Runtime> Agent<R> {
 
     /// Gives a new machine the lowest free slot and stores it, under one lock so concurrent
     /// creates never pick the same slot. False when every slot is taken.
-    fn store_new(&self, machine: &mut Stored) -> anyhow::Result<bool> {
+    fn store_new(&self, machine: &mut Stored, command: &str) -> anyhow::Result<bool> {
         let mut shared = self.shared();
         let Some(slot) = shared.store.free_slot()? else {
             return Ok(false);
@@ -261,18 +271,22 @@ impl<R: Runtime> Agent<R> {
         tx.commit()?;
         shared.send(HostMessage::Record {
             record: machine.record.clone(),
+            cause: Cause::Command {
+                command: command.to_string(),
+            },
         });
         Ok(true)
     }
 
     /// Stores a record change outside a command and sends it.
-    fn store_record(&self, machine: &mut Stored) -> anyhow::Result<()> {
+    fn store_record(&self, machine: &mut Stored, cause: Cause) -> anyhow::Result<()> {
         let mut shared = self.shared();
         let tx = shared.store.transaction()?;
         tx.put(machine)?;
         tx.commit()?;
         shared.send(HostMessage::Record {
             record: machine.record.clone(),
+            cause,
         });
         Ok(())
     }
@@ -356,7 +370,7 @@ impl<R: Runtime> Agent<R> {
             {
                 info!(machine = %m.spec.id, "the machine exited");
                 m.record.disk_used_bytes = self.runtime.disk_used(&m.spec.id).await;
-                self.store_record(&mut m)?;
+                self.store_record(&mut m, Cause::Exited)?;
             }
         }
         Ok(())

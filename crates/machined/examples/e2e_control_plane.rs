@@ -116,9 +116,9 @@ impl Run {
             .map_err(|e| e.to_string())?;
         loop {
             match self.recv().await? {
-                HostMessage::Record { record } => {
+                HostMessage::Record { record, cause } => {
                     println!(
-                        "control plane: record {} {:?} seq {}",
+                        "control plane: record {} {:?} seq {} ({cause:?})",
                         record.id, record.state, record.seq
                     )
                 }
@@ -140,7 +140,10 @@ impl Run {
         let HostMessage::Hello(hello) = self.recv().await? else {
             return Err("the first message wasn't hello".into());
         };
-        println!("control plane: hello {:?}", hello.facts);
+        println!(
+            "control plane: hello {:?} (incarnation {})",
+            hello.facts, hello.incarnation
+        );
         let home: PathBuf = data.join("machines").join(ID).join("home");
 
         let spec = MachineSpec {
@@ -158,7 +161,12 @@ impl Run {
             network: NetworkPolicy::Public,
         };
         let record = self
-            .command("c_create", CommandKind::Create { spec })
+            .command(
+                "c_create",
+                CommandKind::Create {
+                    spec: Box::new(spec),
+                },
+            )
             .await?
             .ok_or("no record")?;
         expect(record.state == MachineState::Running, "create: running")?;
@@ -276,7 +284,12 @@ impl Run {
                 network: network.clone(),
             };
             let record = self
-                .command(&format!("c_net{i}"), CommandKind::Create { spec })
+                .command(
+                    &format!("c_net{i}"),
+                    CommandKind::Create {
+                        spec: Box::new(spec),
+                    },
+                )
                 .await?
                 .ok_or("no record")?;
             expect(

@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use common::*;
 use machined::runtime::fake::Op;
-use machined_proto::{CommandKind, EnrollResponse, MachineState, Outcome};
+use machined_proto::{Cause, CommandKind, EnrollResponse, MachineState, Outcome};
 
 #[tokio::test]
 async fn enrolling_consumes_the_token_and_stores_the_host_token_0600() {
@@ -36,9 +36,15 @@ async fn enrolling_consumes_the_token_and_stores_the_host_token_0600() {
 async fn create_replies_after_its_record() {
     let (_cp, _host, mut link) = linked().await;
     link.command("c_1", create("m_a"));
-    let creating = link.record().await;
+    let (creating, _) = link.record().await;
     assert_eq!(creating.state, MachineState::Creating);
-    let running = link.record().await;
+    let (running, cause) = link.record().await;
+    assert_eq!(
+        cause,
+        Cause::Command {
+            command: "c_1".into()
+        }
+    );
     assert_eq!(running.state, MachineState::Running);
     assert!(running.seq > creating.seq);
     let reply = link.reply().await;

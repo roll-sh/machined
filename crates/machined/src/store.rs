@@ -43,6 +43,9 @@ impl Store {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS incarnation (id TEXT NOT NULL);
+             INSERT INTO incarnation (id) SELECT lower(hex(randomblob(16)))
+                 WHERE NOT EXISTS (SELECT 1 FROM incarnation);
              CREATE TABLE IF NOT EXISTS machines (
                  id TEXT PRIMARY KEY,
                  slot INTEGER NOT NULL UNIQUE,
@@ -79,6 +82,14 @@ impl Store {
             )
             .optional()?
             .transpose()
+    }
+
+    /// Made with this database, from SQLite's OS-seeded randomness, so it changes exactly when
+    /// `seq` starts again.
+    pub fn incarnation(&self) -> anyhow::Result<String> {
+        Ok(self
+            .conn
+            .query_row("SELECT id FROM incarnation", [], |r| r.get(0))?)
     }
 
     pub fn reply(&self, command: &str) -> anyhow::Result<Option<Reply>> {

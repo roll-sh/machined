@@ -5,7 +5,9 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use machined_proto::{CommandKind, ErrorCode, MachineState, Outcome, ServerMessage, WakeKind};
+use machined_proto::{
+    Cause, CommandKind, ErrorCode, MachineState, Outcome, ServerMessage, WakeKind,
+};
 
 #[tokio::test]
 async fn sleep_then_wake_restores_or_cold_boots() {
@@ -80,7 +82,8 @@ async fn memory_pressure_stops_the_heaviest_machine() {
     // 16 GiB in all, 1 GiB for the host: the heavy one leaves under the 1 GiB floor.
     host.runtime.set_memory("m_heavy", 14_800 << 20);
 
-    let stopped = link.record().await;
+    let (stopped, cause) = link.record().await;
+    assert_eq!(cause, Cause::MemoryPressure);
     assert_eq!(stopped.id, "m_heavy");
     assert_eq!(stopped.state, MachineState::Stopped);
     let error = stopped.error.unwrap();

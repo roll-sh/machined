@@ -37,19 +37,30 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
 - **The host dials out.** No server has a public endpoint. machined enrolls once with a one-use
   token (`POST /v1/hosts/enroll`), stores its host token 0600, and keeps one WebSocket to
   `/v1/hosts/link`, reconnecting with backoff. The first frame is `hello` with every machine the
-  host holds.
+  host holds, whether it's draining, and its `incarnation`.
 - **machined owns the truth for its host.** It stores every machine's record and sends each change
-  (`record`, with a rising `seq`). The control plane only asks.
+  (`record`, with a rising `seq` and its `cause`: the command that made it, or `exited`,
+  `memory_pressure`, `host_restart`, `idle`). The control plane only asks. `seq` is numbered by
+  the state database, and the `incarnation` (128 random bits, hex) is made with it: a host that
+  loses its state starts `seq` again under a new incarnation, and the control plane takes its
+  records afresh.
 - **Commands are idempotent by id.** A command id runs once; a repeat gets the stored reply. A
-  reply goes out only after the new record is stored.
+  reply goes out only after the new record is stored. A spec `MachineSpec::validate` refuses
+  (an id it can't put in a path, an image not pinned by a valid `sha256:` digest, a zero size, a
+  home that isn't absolute or has `..`) is `invalid_spec`; the control plane checks the same
+  rules before sending one.
 - **Lifecycle.** `create` → `running`; `stop` → `stopped` (disk kept); `sleep` → `sleeping`
   (memory checkpoint on the host's NVMe, `runsc checkpoint`); `wake` restores it
   (`runsc restore`), or cold-boots on the same disk when the checkpoint can't be used, and says
   which in `last_wake` (waking a stopped machine cold-boots it); `delete` erases the disk and
-  the checkpoint.
+  the checkpoint. Asking for the state a machine is already in (`stop`, `sleep`, `wake`, or
+  `start` on a running one) is a no-op success; `start` on a running machine still stores a given
+  `env` for its next boot, so a rotated secret isn't lost. `start` on a sleeping machine is
+  `invalid_state` (`wake` it).
 - **Memory isn't reserved.** gVisor shares host memory across machines. A machine's size is a
   limit. machined reports real use every 10 s and the scheduler places by it. Under memory
-  pressure machined stops the heaviest machines first and says so in their records.
+  pressure machined stops the heaviest machines first and says so in their records (`error`,
+  and the cause `memory_pressure`).
 - **Isolation, always on:**
   - gVisor (`runsc`, systrap platform), every machine its own sandbox, non-root inside.
   - A network namespace per machine on a bridge where machines can't reach each other, and an
@@ -83,7 +94,7 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
   overlay}`, `<data>/checkpoints/<id>` (a `complete` marker makes it usable),
   `<state>/bundles/<id>/config.json` (it holds env values: state dir, 0600). Home quotas are XFS
   project quotas when the data dir's filesystem has them (`prjquota`); otherwise machined logs,
-  per machine, that the quota is not enforced.
+  per machine, that the quota is not enforced, and its facts say `disk_quota_enforced: false`.
 - **Disks are encrypted at rest** (LUKS2 on the data volume, key fetched at boot, never on the
   disk). That's the installer's job, not machined's; machined refuses to start on a data dir that
   isn't on an encrypted device unless `--allow-unencrypted` (development).
