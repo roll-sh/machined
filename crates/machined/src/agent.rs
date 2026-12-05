@@ -41,6 +41,9 @@ pub struct Parts {
     pub probe: Arc<dyn Probe>,
     /// The host's part in moves, as its facts say.
     pub moves: MoveFacts,
+    /// The WireGuard interface to the gateways (AWS hosts): its peers come from the control
+    /// plane.
+    pub wireguard: Option<Arc<dyn crate::wireguard::Wireguard>>,
 }
 
 impl Parts {
@@ -50,6 +53,7 @@ impl Parts {
             storage: Arc::new(Plain),
             probe: default_probe(),
             moves: MoveFacts::default(),
+            wireguard: None,
         }
     }
 }
@@ -72,6 +76,7 @@ pub struct Agent<R> {
     storage: Arc<dyn Storage>,
     probe: Arc<dyn Probe>,
     move_facts: MoveFacts,
+    wireguard: Option<Arc<dyn crate::wireguard::Wireguard>>,
     host_id: String,
     incarnation: String,
     shared: Mutex<Shared>,
@@ -151,6 +156,7 @@ impl<R: Runtime> Agent<R> {
             storage: parts.storage,
             probe: parts.probe,
             move_facts: parts.moves,
+            wireguard: parts.wireguard,
             host_id,
             incarnation,
             shared: Mutex::new(Shared {
@@ -177,6 +183,29 @@ impl<R: Runtime> Agent<R> {
             if let Err(e) = self.keys.put(&key) {
                 warn!(machine = %key.machine, error = %e, "a disk key machined can't use");
             }
+        }
+    }
+
+    /// The WireGuard peers from the control plane (the site's gateway pair), when this host
+    /// reaches the fleet over WireGuard.
+    pub async fn set_peers(&self, peers: Vec<machined_proto::WireguardPeer>) {
+        let Some(wg) = &self.wireguard else {
+            warn!("ignoring WireGuard peers: this host has no WireGuard interface");
+            return;
+        };
+        let peers = peers
+            .iter()
+            .filter_map(|p| match crate::wireguard::PeerConf::from_wire(p) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    warn!("skipping a WireGuard peer: {e}");
+                    None
+                }
+            })
+            .collect();
+        match wg.set_peers(peers).await {
+            Ok(()) => info!("WireGuard peers set"),
+            Err(e) => warn!(error = %e, "setting WireGuard peers"),
         }
     }
 

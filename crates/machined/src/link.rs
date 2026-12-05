@@ -1,12 +1,13 @@
 //! The one WebSocket to the control plane: `hello` first, then records, replies and usage up;
-//! commands and drains down. Reconnects with capped, jittered backoff.
+//! commands and drains down (a gateway's: routes and acks). Reconnects with capped, jittered
+//! backoff. What's on either end of it is a [`Peer`]: a host's [`Machines`], or a gateway.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
-use machined_proto::{Command, EnrollResponse, LINK_PATH, ServerMessage};
+use machined_proto::{Command, EnrollResponse, HostMessage, LINK_PATH, ServerMessage};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -18,6 +19,49 @@ use crate::agent::Agent;
 use crate::config::{Config, backoff};
 use crate::enroll::base_url;
 use crate::runtime::Runtime;
+use crate::storage::BoxFuture;
+
+/// What keeps the link: says `hello` when it's up, takes what comes down.
+pub trait Peer: Send + Sync + 'static {
+    /// The link is up: queue `hello` (first) on `tx`, and keep `tx` for what goes up later.
+    fn connect(&self, tx: mpsc::Sender<HostMessage>) -> BoxFuture<'_, anyhow::Result<()>>;
+    /// The link went down: nothing goes up until the next `connect`.
+    fn disconnect(&self);
+    /// One message from the control plane, in order. An error ends the link.
+    fn receive(&self, message: ServerMessage) -> BoxFuture<'_, anyhow::Result<()>>;
+}
+
+/// A host that runs machines: commands go to the agent's command loop, the rest to the agent.
+pub struct Machines<R: Runtime> {
+    pub agent: Arc<Agent<R>>,
+    pub commands: mpsc::Sender<Command>,
+}
+
+impl<R: Runtime> Peer for Machines<R> {
+    fn connect(&self, tx: mpsc::Sender<HostMessage>) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(self.agent.connect(tx))
+    }
+
+    fn disconnect(&self) {
+        self.agent.disconnect();
+    }
+
+    fn receive(&self, message: ServerMessage) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            match message {
+                ServerMessage::Command(command) => self.commands.send(command).await?,
+                ServerMessage::Drain { drain } => self.agent.set_draining(drain),
+                ServerMessage::Keys { keys } => self.agent.receive_keys(keys),
+                ServerMessage::ReplicaUrl { object, url } => self.agent.replica_url(object, url),
+                ServerMessage::Peers { peers } => self.agent.set_peers(peers).await,
+                ServerMessage::Routes(update) => {
+                    warn!(id = %update.id, "ignoring routes: this host isn't a gateway")
+                }
+            }
+            Ok(())
+        })
+    }
+}
 
 /// Frames and messages from the control plane are bounded by this.
 pub const MAX_MESSAGE: usize = 1 << 20;
@@ -29,11 +73,10 @@ const STABLE_AFTER: Duration = Duration::from_secs(30);
 /// Messages waiting for the socket; more means the link is stuck, and it's restarted.
 const OUTBOX: usize = 1024;
 
-pub async fn run<R: Runtime>(
+pub async fn run<P: Peer>(
     config: Config,
     host: EnrollResponse,
-    agent: Arc<Agent<R>>,
-    commands: mpsc::Sender<Command>,
+    peer: Arc<P>,
 ) -> anyhow::Result<()> {
     let mut url = base_url(&config.control_plane)?.join(LINK_PATH)?;
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
@@ -42,11 +85,11 @@ pub async fn run<R: Runtime>(
     let mut attempt = 0;
     loop {
         let started = Instant::now();
-        match connect(url.as_str(), &host, &agent, &commands).await {
+        match connect(url.as_str(), &host, &*peer).await {
             Ok(()) => info!("link closed"),
             Err(e) => warn!(error = %e, "link failed"),
         }
-        agent.disconnect();
+        peer.disconnect();
         if started.elapsed() >= STABLE_AFTER {
             attempt = 0;
         }
@@ -57,12 +100,7 @@ pub async fn run<R: Runtime>(
     }
 }
 
-async fn connect<R: Runtime>(
-    url: &str,
-    host: &EnrollResponse,
-    agent: &Agent<R>,
-    commands: &mpsc::Sender<Command>,
-) -> anyhow::Result<()> {
+async fn connect<P: Peer>(url: &str, host: &EnrollResponse, peer: &P) -> anyhow::Result<()> {
     let mut request = url.into_client_request()?;
     let mut auth = HeaderValue::from_str(&format!("Bearer {}", host.host_token))
         .context("the host token isn't a valid header")?;
@@ -76,7 +114,7 @@ async fn connect<R: Runtime>(
         .context("connecting")?;
     let (mut sink, mut stream) = ws.split();
     let (tx, mut outbox) = mpsc::channel(OUTBOX);
-    agent.connect(tx).await?;
+    peer.connect(tx).await?;
     info!("link up");
 
     let mut ping = tokio::time::interval(PING_EVERY);
@@ -94,7 +132,7 @@ async fn connect<R: Runtime>(
                 let Some(frame) = frame else { return Ok(()) };
                 heard = Instant::now();
                 match frame? {
-                    Message::Text(text) => receive(&text, agent, commands).await?,
+                    Message::Text(text) => receive(&text, peer).await?,
                     Message::Close(_) => return Ok(()),
                     Message::Binary(_) => warn!("ignoring a binary frame"),
                     _ => {}
@@ -110,20 +148,9 @@ async fn connect<R: Runtime>(
     }
 }
 
-async fn receive<R: Runtime>(
-    text: &str,
-    agent: &Agent<R>,
-    commands: &mpsc::Sender<Command>,
-) -> anyhow::Result<()> {
+async fn receive<P: Peer>(text: &str, peer: &P) -> anyhow::Result<()> {
     match serde_json::from_str::<ServerMessage>(text) {
-        Ok(ServerMessage::Command(command)) => commands.send(command).await?,
-        Ok(ServerMessage::Drain { drain }) => agent.set_draining(drain),
-        Ok(ServerMessage::Keys { keys }) => agent.receive_keys(keys),
-        Ok(ServerMessage::ReplicaUrl { object, url }) => agent.replica_url(object, url),
-        Ok(ServerMessage::Routes(update)) => {
-            warn!(id = %update.id, "ignoring routes: this host isn't a gateway")
-        }
-        Ok(ServerMessage::Peers { .. }) => warn!("ignoring WireGuard peers: no WireGuard here"),
+        Ok(message) => peer.receive(message).await?,
         // serde's message can quote the input, which may hold env values: log only where.
         Err(e) => warn!(
             category = ?e.classify(),

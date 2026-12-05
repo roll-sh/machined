@@ -14,6 +14,8 @@ pub struct MoveFacts {
     pub move_cert_sha256: Option<String>,
     pub replication: bool,
     pub quota_enforced: bool,
+    /// The public key of the host's WireGuard interface to the gateways (AWS hosts).
+    pub wireguard_key: Option<String>,
 }
 
 pub fn facts(
@@ -40,7 +42,13 @@ pub fn facts(
         replication: moves.replication,
         role: machined_proto::HostRole::Machines,
         gateway: None,
-        wireguard: None,
+        wireguard: moves
+            .wireguard_key
+            .clone()
+            .map(|public_key| machined_proto::WireguardFacts {
+                public_key,
+                endpoint: None,
+            }),
     }
 }
 

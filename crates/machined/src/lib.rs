@@ -6,6 +6,7 @@ pub mod config;
 pub mod disk;
 pub mod enroll;
 pub mod files;
+pub mod gateway;
 pub mod image;
 pub mod keys;
 pub mod link;
@@ -16,6 +17,7 @@ pub mod runtime;
 pub mod storage;
 pub mod store;
 pub mod usage;
+pub mod wireguard;
 
 use std::sync::Arc;
 
@@ -49,6 +51,9 @@ pub async fn run_with<R: Runtime>(
     let replication = parts.storage.replication();
     parts.moves.replication = replication;
     parts.moves.quota_enforced = parts.storage.quota_enforced();
+    if let Some(wg) = &parts.wireguard {
+        parts.moves.wireguard_key = Some(wg.public_key().await.context("the WireGuard key")?);
+    }
     // The move listener is bound before enrolling, so the facts carry its port and certificate.
     let mover = match config.private_addr {
         Some(addr) if replication => {
@@ -95,7 +100,14 @@ pub async fn run_with<R: Runtime>(
 
     let (commands_tx, mut commands_rx) = tokio::sync::mpsc::channel(256);
     let mut tasks = JoinSet::new();
-    tasks.spawn(link::run(config.clone(), host, agent.clone(), commands_tx));
+    tasks.spawn(link::run(
+        config.clone(),
+        host,
+        Arc::new(link::Machines {
+            agent: agent.clone(),
+            commands: commands_tx,
+        }),
+    ));
     tasks.spawn(agent.clone().usage_loop());
     tasks.spawn(agent.clone().quiet_loop());
     if let Some(every) = config.replicate_every

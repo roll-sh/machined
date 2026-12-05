@@ -32,12 +32,15 @@ const WAIT: Duration = Duration::from_secs(10);
 pub struct ControlPlane {
     pub url: String,
     links: mpsc::UnboundedReceiver<Link>,
+    /// The facts of the last enrollment.
+    pub enrolled: Arc<std::sync::Mutex<Option<machined_proto::HostFacts>>>,
 }
 
 #[derive(Clone)]
 struct Shared {
     links: mpsc::UnboundedSender<Link>,
     enrolled: Arc<Mutex<bool>>,
+    facts: Arc<std::sync::Mutex<Option<machined_proto::HostFacts>>>,
 }
 
 /// One link as the control plane sees it.
@@ -55,9 +58,11 @@ enum Down {
 impl ControlPlane {
     pub async fn start() -> ControlPlane {
         let (tx, links) = mpsc::unbounded_channel();
+        let enrolled: Arc<std::sync::Mutex<Option<machined_proto::HostFacts>>> = Arc::default();
         let shared = Shared {
             links: tx,
             enrolled: Arc::default(),
+            facts: enrolled.clone(),
         };
         let app = Router::new()
             .route(machined_proto::ENROLL_PATH, post(enroll))
@@ -66,7 +71,11 @@ impl ControlPlane {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        ControlPlane { url, links }
+        ControlPlane {
+            url,
+            links,
+            enrolled,
+        }
     }
 
     pub async fn next_link(&mut self) -> Link {
@@ -83,6 +92,7 @@ async fn enroll(State(shared): State<Shared>, Json(req): Json<EnrollRequest>) ->
         return StatusCode::UNAUTHORIZED.into_response();
     }
     *enrolled = true;
+    *shared.facts.lock().unwrap() = Some(req.facts);
     Json(EnrollResponse {
         host_id: "h_1".into(),
         host_token: HOST_TOKEN.into(),
@@ -245,6 +255,8 @@ pub struct Host {
     /// Set: disks are (fake) ZFS datasets, so the host replicates and moves machines.
     pub zfs: Option<Arc<FakeZfs>>,
     pub flows: Arc<FakeFlows>,
+    /// Set: the host reaches the fleet over (fake) WireGuard.
+    pub wireguard: Option<Arc<machined::wireguard::Fake>>,
     task: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -276,6 +288,7 @@ impl Host {
             config,
             zfs: None,
             flows: Arc::default(),
+            wireguard: None,
             task: None,
         }
     }
@@ -309,6 +322,10 @@ impl Host {
             },
             probe: self.flows.clone(),
             moves: Default::default(),
+            wireguard: self
+                .wireguard
+                .clone()
+                .map(|w| w as Arc<dyn machined::wireguard::Wireguard>),
         };
         self.task = Some(tokio::spawn(machined::run_with(config, runtime, parts)));
     }
