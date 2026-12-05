@@ -1,0 +1,1136 @@
+//! The control plane `scripts/e2e-moves.sh` runs two machineds against (hosts `a` at
+//! 10.99.0.2 and `b` at 10.99.0.3, each in its own network namespace on one Linux host, each
+//! with its own ZFS pool). It measures every row of the targets table in docs/moves.md with
+//! real machines, and exits 0 only when every row met its target:
+//!
+//! | Move                  | Pause p50 | Pause p99 | Connections reset | Processes restarted |
+//! | a quiet machine       | in a gap  | in a gap  | 0                 | 0                   |
+//! | a busy shared machine | ≤ 1 s     | ≤ 3 s     | 0                 | 0                   |
+//! | a busy VM             | ≤ 300 ms  | ≤ 1 s     | 0                 | 0                   |
+//!
+//! `e2e_moves <listen addr> <image> <with vm: yes|no>`; `E2E_MOVES` busy moves per row (10),
+//! `E2E_QUIET_MOVES` quiet ones (3).
+//!
+//! A busy machine spins a CPU and streams a counter over one TCP connection the whole time (a
+//! line every 50 ms); a quiet one holds an idle TCP connection. The clients here connect from
+//! 203.0.113.1, an outside address behind the fleet's gateway (this namespace), to the
+//! machines' fleet addresses, routed here as `/32`s to the host that has them. The route
+//! switches when the target's `moved_in` record arrives, as the gateways' will. Before each move
+//! the target is prepared from the replica chain the holder uploaded (here, over HTTP), so
+//! replication runs end to end too.
+//!
+//! A reset (the stream or the idle connection closing or failing), a gap in the counter, a
+//! stalled stream, a second boot (each machine appends to `$HOME/boots` on boot, read over TCP
+//! 9001) or a missed pause target fails the run. The pause is what the source measured
+//! (`MoveReport::pause_ms`); the largest gap the stream's client saw is printed beside it.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use base64::Engine;
+use machined_proto::*;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Notify, mpsc, oneshot};
+
+const HOSTS: [(&str, Ipv4Addr); 2] = [
+    ("a", Ipv4Addr::new(10, 99, 0, 2)),
+    ("b", Ipv4Addr::new(10, 99, 0, 3)),
+];
+/// Where the clients connect from: an outside address, as the gateways' clients are.
+const CLIENT: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+const STREAM_PORT: u16 = 9000;
+const BOOTS_PORT: u16 = 9001;
+const ECHO_PORT: u16 = 9002;
+
+/// A busy machine: a spinning CPU, its boots on 9001, and a counter streamed on 9000 (one
+/// connection, one line every 50 ms).
+const BUSY: &str = "echo boot >> \"$HOME/boots\"; \
+    (while :; do :; done) & \
+    nc -lk -p 9001 -e cat \"$HOME/boots\" & \
+    exec nc -lk -p 9000 -e sh -c 'i=0; while :; do i=$((i+1)); echo $i || exit; sleep 0.05; done'";
+/// A quiet machine: its boots on 9001 and an echo server on 9002; nothing runs between requests.
+const QUIET: &str = "echo boot >> \"$HOME/boots\"; \
+    nc -lk -p 9001 -e cat \"$HOME/boots\" & \
+    exec nc -lk -p 9002 -e cat";
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let [_, listen, image, with_vm] = &args[..] else {
+        panic!("usage: e2e_moves <listen addr> <image> <with vm: yes|no>");
+    };
+    let moves = env_number("E2E_MOVES", 10);
+    let quiet_moves = env_number("E2E_QUIET_MOVES", 3);
+    let fleet = Fleet::start(listen).await;
+
+    let mut rows = Vec::new();
+    let mut failed = false;
+    let runs: [(&str, Tier, &str, Ipv4Addr, usize); 3] = [
+        (
+            "a quiet machine",
+            Tier::Shared,
+            QUIET,
+            Ipv4Addr::new(10, 64, 0, 10),
+            quiet_moves,
+        ),
+        (
+            "a busy shared machine",
+            Tier::Shared,
+            BUSY,
+            Ipv4Addr::new(10, 64, 0, 9),
+            moves,
+        ),
+        (
+            "a busy VM",
+            Tier::Vm,
+            BUSY,
+            Ipv4Addr::new(10, 64, 0, 11),
+            moves,
+        ),
+    ];
+    for (name, tier, command, addr, count) in runs {
+        if tier == Tier::Vm && with_vm != "yes" {
+            println!("e2e-moves: {name}: SKIPPED (no KVM here)");
+            rows.push(Row::skipped(name));
+            continue;
+        }
+        let row = match measure(&fleet, name, tier, command, image, addr, count).await {
+            Ok(row) => row,
+            Err(e) => {
+                println!("e2e-moves: FAIL: {name}: {e}");
+                Row::failed(name, &e)
+            }
+        };
+        failed |= !row.passed();
+        rows.push(row);
+    }
+
+    println!();
+    println!(
+        "| Move | Moves | Pause p50 | Pause p99 | Client's longest gap | In a gap | Resets | Restarts | Target | Result |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|");
+    for row in &rows {
+        println!("{row}");
+    }
+    if fleet.leaked() {
+        println!("e2e-moves: FAIL: a key or a presigned URL came up the link where it mustn't");
+        failed = true;
+    }
+    if failed {
+        println!("e2e-moves: control plane: FAIL");
+        std::process::exit(1);
+    }
+    println!("e2e-moves: control plane: PASS");
+}
+
+fn env_number(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// One row of the targets table, as measured.
+struct Row {
+    name: &'static str,
+    pauses: Vec<u64>,
+    client_gaps: Vec<u64>,
+    in_gap: usize,
+    resets: usize,
+    restarts: usize,
+    target: Target,
+    error: Option<String>,
+    skipped: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    /// Every cut-over in a quiet gap.
+    InGap,
+    /// p50 and p99 of the pause, in ms.
+    Pause { p50: u64, p99: u64 },
+}
+
+impl Row {
+    fn new(name: &'static str, target: Target) -> Row {
+        Row {
+            name,
+            pauses: Vec::new(),
+            client_gaps: Vec::new(),
+            in_gap: 0,
+            resets: 0,
+            restarts: 0,
+            target,
+            error: None,
+            skipped: false,
+        }
+    }
+
+    fn skipped(name: &'static str) -> Row {
+        Row {
+            skipped: true,
+            ..Row::new(name, Target::InGap)
+        }
+    }
+
+    fn failed(name: &'static str, error: &str) -> Row {
+        Row {
+            error: Some(error.into()),
+            ..Row::new(name, Target::InGap)
+        }
+    }
+
+    /// Nearest rank: the smallest sample with at least `p`% of them at or below it.
+    fn percentile(samples: &[u64], p: usize) -> Option<u64> {
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let rank = (sorted.len() * p).div_ceil(100).max(1);
+        sorted.get(rank - 1).copied()
+    }
+
+    fn passed(&self) -> bool {
+        if self.skipped {
+            return true;
+        }
+        if self.error.is_some() || self.pauses.is_empty() || self.resets > 0 || self.restarts > 0 {
+            return false;
+        }
+        match self.target {
+            Target::InGap => self.in_gap == self.pauses.len(),
+            Target::Pause { p50, p99 } => {
+                Row::percentile(&self.pauses, 50).is_some_and(|v| v <= p50)
+                    && Row::percentile(&self.pauses, 99).is_some_and(|v| v <= p99)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.skipped {
+            return write!(f, "| {} | 0 | | | | | | | | SKIPPED |", self.name);
+        }
+        let ms = |v: Option<u64>| v.map_or("-".into(), |v| format!("{v} ms"));
+        let target = match self.target {
+            Target::InGap => "every pause in a gap".to_string(),
+            Target::Pause { p50, p99 } => format!("p50 ≤ {p50} ms, p99 ≤ {p99} ms"),
+        };
+        let result = match &self.error {
+            Some(e) => format!("FAIL ({e})"),
+            None if self.passed() => "PASS".into(),
+            None => "FAIL".into(),
+        };
+        write!(
+            f,
+            "| {} | {} | {} | {} | {} | {}/{} | {} | {} | {} | {} |",
+            self.name,
+            self.pauses.len(),
+            ms(Row::percentile(&self.pauses, 50)),
+            ms(Row::percentile(&self.pauses, 99)),
+            ms(self.client_gaps.iter().copied().max()),
+            self.in_gap,
+            self.pauses.len(),
+            self.resets,
+            self.restarts,
+            target,
+            result
+        )
+    }
+}
+
+/// Creates a machine on `a`, moves it back and forth `count` times, and measures each move.
+async fn measure(
+    fleet: &Fleet,
+    name: &'static str,
+    tier: Tier,
+    command: &str,
+    image: &str,
+    addr: Ipv4Addr,
+    count: usize,
+) -> Result<Row, String> {
+    let quiet = command == QUIET;
+    let target = match (quiet, tier) {
+        (true, _) => Target::InGap,
+        (false, Tier::Shared) => Target::Pause {
+            p50: 1000,
+            p99: 3000,
+        },
+        (false, Tier::Vm) => Target::Pause {
+            p50: 300,
+            p99: 1000,
+        },
+    };
+    let mut row = Row::new(name, target);
+    let id = format!("m_e2emoves{}", addr.octets()[3]);
+    println!("e2e-moves: == {name} ({id} at {addr})");
+    let mut machine = fleet.create(&id, tier, command, image, addr).await?;
+
+    let stream = if quiet {
+        None
+    } else {
+        Some(Stream::open(addr).await?)
+    };
+    let mut echo = if quiet {
+        Some(Echo::open(addr).await?)
+    } else {
+        None
+    };
+    if boots(addr).await? != 1 {
+        return Err("the machine booted more than once before any move".into());
+    }
+
+    for n in 0..count {
+        if quiet {
+            fleet.wait_quiet(&machine, Duration::from_secs(120)).await;
+        }
+        if let Some(stream) = &stream {
+            stream.mark();
+        }
+        let deadline = if quiet { 90 } else { 10 };
+        let report = fleet.move_once(&mut machine, deadline).await?;
+        println!(
+            "e2e-moves: {name} move {}: to {} pause {} ms (in a gap: {}, base {:?}, {} catch-up rounds, {} B in the pause, {} ms in all)",
+            n + 1,
+            HOSTS[machine.holder].0,
+            report.pause_ms,
+            report.in_gap,
+            report.base,
+            report.catch_up_rounds,
+            report.pause_bytes,
+            report.total_ms
+        );
+        row.pauses.push(report.pause_ms);
+        row.in_gap += usize::from(report.in_gap);
+
+        if let Some(stream) = &stream {
+            match stream.after_move().await {
+                Ok(gap) => row.client_gaps.push(gap.as_millis() as u64),
+                Err(e) => {
+                    row.resets += 1;
+                    println!("e2e-moves: move {}: the stream: {e}", n + 1);
+                    break;
+                }
+            }
+        }
+        if let Some(echo) = &mut echo
+            && let Err(e) = echo.check(n).await
+        {
+            row.resets += 1;
+            println!("e2e-moves: move {}: the idle connection: {e}", n + 1);
+            break;
+        }
+        let booted = boots(addr).await?;
+        if booted != 1 {
+            row.restarts += booted.saturating_sub(1);
+            println!(
+                "e2e-moves: move {}: the machine booted {booted} times",
+                n + 1
+            );
+            break;
+        }
+    }
+    fleet.delete(&machine).await?;
+    Ok(row)
+}
+
+/// How many times the machine booted (its `$HOME/boots`, over TCP 9001).
+async fn boots(addr: Ipv4Addr) -> Result<usize, String> {
+    let read = async {
+        let mut conn = connect(addr, BOOTS_PORT).await?;
+        let mut out = String::new();
+        conn.read_to_string(&mut out)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(out.lines().filter(|l| *l == "boot").count())
+    };
+    tokio::time::timeout(Duration::from_secs(20), read)
+        .await
+        .map_err(|_| "reading boots timed out".to_string())?
+}
+
+/// A connection from [`CLIENT`], retried while the machine comes up.
+async fn connect(addr: Ipv4Addr, port: u16) -> Result<tokio::net::TcpStream, String> {
+    let mut last = String::new();
+    for _ in 0..120 {
+        let socket = tokio::net::TcpSocket::new_v4().map_err(|e| e.to_string())?;
+        socket
+            .bind(SocketAddr::from((CLIENT, 0)))
+            .map_err(|e| format!("binding {CLIENT}: {e}"))?;
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            socket.connect(SocketAddr::from((addr, port))),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => return Ok(conn),
+            Ok(Err(e)) => last = e.to_string(),
+            Err(_) => last = "timed out".into(),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Err(format!("connecting to {addr}:{port}: {last}"))
+}
+
+/// The busy machine's counter stream: every line must be the last plus one.
+struct Stream(Arc<Mutex<StreamState>>);
+
+struct StreamState {
+    last_at: Instant,
+    max_gap: Duration,
+    next: Option<u64>,
+    lines: u64,
+    broken: Option<String>,
+}
+
+impl Stream {
+    async fn open(addr: Ipv4Addr) -> Result<Stream, String> {
+        let conn = connect(addr, STREAM_PORT).await?;
+        let state = Arc::new(Mutex::new(StreamState {
+            last_at: Instant::now(),
+            max_gap: Duration::ZERO,
+            next: None,
+            lines: 0,
+            broken: None,
+        }));
+        let reading = state.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(conn).lines();
+            let why = loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        let mut s = reading.lock().unwrap();
+                        let now = Instant::now();
+                        let gap = now - s.last_at;
+                        s.max_gap = s.max_gap.max(gap);
+                        s.last_at = now;
+                        s.lines += 1;
+                        let Ok(n) = line.trim().parse::<u64>() else {
+                            break format!("a line that isn't a number: {line:?}");
+                        };
+                        if let Some(next) = s.next
+                            && n != next
+                        {
+                            break format!("the counter went from {} to {n}", next - 1);
+                        }
+                        s.next = Some(n + 1);
+                    }
+                    Ok(None) => break "the connection closed".into(),
+                    Err(e) => break format!("the connection failed: {e}"),
+                }
+            };
+            reading.lock().unwrap().broken = Some(why);
+        });
+        // The stream is flowing before any move.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let s = state.lock().unwrap();
+        if let Some(why) = &s.broken {
+            return Err(why.clone());
+        }
+        if s.lines < 10 {
+            return Err(format!("only {} lines in 2 s", s.lines));
+        }
+        drop(s);
+        Ok(Stream(state))
+    }
+
+    /// Starts a move's window: the longest gap is measured from here.
+    fn mark(&self) {
+        self.0.lock().unwrap().max_gap = Duration::ZERO;
+    }
+
+    /// After a move: the stream must flow again; the longest gap the client saw in the move.
+    async fn after_move(&self) -> Result<Duration, String> {
+        let lines = self.0.lock().unwrap().lines;
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            {
+                let s = self.0.lock().unwrap();
+                if let Some(why) = &s.broken {
+                    return Err(why.clone());
+                }
+                if s.lines >= lines + 20 {
+                    return Ok(s.max_gap);
+                }
+            }
+            if Instant::now() > until {
+                return Err("it stalled: no lines for 15 s after the move".into());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// The quiet machine's idle connection: one request before the first move, one after each.
+struct Echo(BufReader<tokio::net::TcpStream>);
+
+impl Echo {
+    async fn open(addr: Ipv4Addr) -> Result<Echo, String> {
+        let mut echo = Echo(BufReader::new(connect(addr, ECHO_PORT).await?));
+        echo.round_trip("before").await?;
+        Ok(echo)
+    }
+
+    async fn round_trip(&mut self, word: &str) -> Result<(), String> {
+        let go = async {
+            self.0
+                .get_mut()
+                .write_all(format!("{word}\n").as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            let n = self
+                .0
+                .read_line(&mut line)
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("the connection closed".to_string());
+            }
+            if line.trim() != word {
+                return Err(format!("sent {word:?}, got {line:?}"));
+            }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(15), go)
+            .await
+            .map_err(|_| "no answer in 15 s".to_string())?
+    }
+
+    async fn check(&mut self, n: usize) -> Result<(), String> {
+        self.round_trip(&format!("after{n}")).await
+    }
+}
+
+/// A machine as the control plane holds it.
+struct Placed {
+    id: String,
+    tier: Tier,
+    command: String,
+    image: String,
+    addr: Ipv4Addr,
+    holder: usize,
+    generation: u64,
+    /// When `holder` got it: its chain must have gone up after this.
+    since: Instant,
+}
+
+impl Placed {
+    fn spec(&self, generation: u64) -> MachineSpec {
+        MachineSpec {
+            id: self.id.clone(),
+            image: self.image.clone(),
+            size: Size {
+                vcpus: 1,
+                memory_mb: 256,
+                disk_gb: 1,
+            },
+            tier: self.tier,
+            env: Env::default(),
+            command: vec!["/bin/sh".into(), "-c".into(), self.command.clone()],
+            home: "/home/roll".into(),
+            metadata: Default::default(),
+            network: NetworkPolicy::Public,
+            address: Some(self.addr.to_string()),
+            generation,
+        }
+    }
+}
+
+/// The two hosts' links and what came up them.
+struct Fleet {
+    hosts: [Arc<HostLink>; 2],
+    shared: Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// Every replica object stored, by machine: (host, when, object).
+    stored: Mutex<Vec<(usize, Instant, ReplicaObject)>>,
+    /// Fleet addresses by machine, to switch routes on `moved_in`.
+    addresses: Mutex<HashMap<String, Ipv4Addr>>,
+    /// The newest generation each machine moved in at.
+    arrived: Mutex<HashMap<String, u64>>,
+    /// Each host's last `quiet` per machine.
+    quiet: Mutex<HashMap<(usize, String), bool>>,
+    changed: Notify,
+    /// Every frame the hosts sent, to check no key or URL came up.
+    seen: Mutex<String>,
+    /// The keys and URLs sent down, which must never come back up.
+    secrets: Mutex<Vec<String>>,
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+    base_url: String,
+}
+
+struct HostLink {
+    index: usize,
+    host_id: String,
+    private: Ipv4Addr,
+    facts: HostFacts,
+    out: mpsc::UnboundedSender<String>,
+    pending: Mutex<HashMap<String, oneshot::Sender<Reply>>>,
+}
+
+#[derive(Clone)]
+struct App {
+    links: mpsc::UnboundedSender<(String, WebSocket)>,
+    shared: Arc<Shared>,
+}
+
+fn token_of(index: usize) -> String {
+    format!("mh_e2e_{}", HOSTS[index].0)
+}
+
+/// A machine's disk key: the same bytes at every generation (a raw ZFS stream stays encrypted
+/// with it), sent before each command that needs it.
+fn key(machine: &str, generation: u64) -> MachineKey {
+    let bytes: Vec<u8> = machine.bytes().cycle().take(32).collect();
+    MachineKey {
+        machine: machine.into(),
+        generation,
+        key: Secret(base64::engine::general_purpose::STANDARD.encode(bytes)),
+    }
+}
+
+impl Fleet {
+    async fn start(listen: &str) -> Fleet {
+        let (tx, mut links) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            base_url: format!("http://{listen}"),
+            ..Shared::default()
+        });
+        let app = Router::new()
+            .route(ENROLL_PATH, post(enroll))
+            .route(LINK_PATH, get(link))
+            .route("/o/{key}", put(put_object).get(get_object))
+            .layer(DefaultBodyLimit::max(4 << 30))
+            .with_state(App {
+                links: tx,
+                shared: shared.clone(),
+            });
+        let listener = tokio::net::TcpListener::bind(listen).await.unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        println!("e2e-moves: control plane on {listen}");
+
+        let mut linked: [Option<Arc<HostLink>>; 2] = [None, None];
+        while linked.iter().any(Option::is_none) {
+            let (token, socket) = tokio::time::timeout(Duration::from_secs(300), links.recv())
+                .await
+                .expect("both machineds never linked")
+                .unwrap();
+            let Some(index) = (0..2).find(|&i| token_of(i) == token) else {
+                continue;
+            };
+            linked[index] = Some(HostLink::start(index, socket, shared.clone()).await);
+        }
+        let [Some(a), Some(b)] = linked else {
+            unreachable!()
+        };
+        Fleet {
+            hosts: [a, b],
+            shared,
+        }
+    }
+
+    fn leaked(&self) -> bool {
+        let seen = self.shared.seen.lock().unwrap();
+        self.shared
+            .secrets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| seen.contains(s.as_str()))
+    }
+
+    fn send_keys(&self, host: usize, key: MachineKey) {
+        self.shared.secrets.lock().unwrap().push(key.key.0.clone());
+        self.hosts[host].send(&ServerMessage::Keys { keys: vec![key] });
+    }
+
+    async fn create(
+        &self,
+        id: &str,
+        tier: Tier,
+        command: &str,
+        image: &str,
+        addr: Ipv4Addr,
+    ) -> Result<Placed, String> {
+        let machine = Placed {
+            id: id.into(),
+            tier,
+            command: command.into(),
+            image: image.into(),
+            addr,
+            holder: 0,
+            generation: 1,
+            since: Instant::now(),
+        };
+        if !self.hosts.iter().all(|h| h.facts.tiers.contains(&tier)) {
+            return Err(format!("a host doesn't run {tier:?} machines"));
+        }
+        self.shared
+            .addresses
+            .lock()
+            .unwrap()
+            .insert(id.into(), addr);
+        route(addr, HOSTS[0].1).await?;
+        self.send_keys(0, key(id, 1));
+        let record = self.hosts[0]
+            .command(CommandKind::Create {
+                spec: Box::new(machine.spec(1)),
+            })
+            .await?;
+        if record.map(|r| r.state) != Some(MachineState::Running) {
+            return Err("create: not running".into());
+        }
+        Ok(machine)
+    }
+
+    async fn delete(&self, machine: &Placed) -> Result<(), String> {
+        self.hosts[machine.holder]
+            .command(CommandKind::Delete {
+                machine: machine.id.clone(),
+            })
+            .await
+            .map(drop)
+    }
+
+    /// The holder's newest replica chain (oldest first), once it uploaded one after it got the
+    /// machine.
+    async fn chain(&self, machine: &Placed) -> Result<Vec<ReplicaPart>, String> {
+        let until = Instant::now() + Duration::from_secs(300);
+        loop {
+            let notified = self.shared.changed.notified();
+            if let Some(chain) = self.resolve_chain(machine) {
+                return Ok(chain);
+            }
+            if Instant::now() > until {
+                return Err(format!(
+                    "no replica of {} from {} in 300 s",
+                    machine.id, HOSTS[machine.holder].0
+                ));
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+        }
+    }
+
+    fn resolve_chain(&self, machine: &Placed) -> Option<Vec<ReplicaPart>> {
+        let stored = self.shared.stored.lock().unwrap();
+        let mine = |o: &ReplicaObject| o.machine == machine.id && o.sha256.is_some();
+        let newest = stored
+            .iter()
+            .filter(|(host, at, o)| *host == machine.holder && *at >= machine.since && mine(o))
+            .max_by_key(|(_, _, o)| o.seq)?;
+        let by_seq: HashMap<u64, &ReplicaObject> = stored
+            .iter()
+            .filter(|(_, _, o)| mine(o))
+            .map(|(_, _, o)| (o.seq, o))
+            .collect();
+        let mut chain = vec![newest.2.clone()];
+        while let Some(base) = chain.last().and_then(|o| o.base_seq) {
+            chain.push((*by_seq.get(&base)?).clone());
+        }
+        chain.reverse();
+        let base_url = &self.shared.base_url;
+        let parts: Vec<ReplicaPart> = chain
+            .into_iter()
+            .map(|object| {
+                let url = format!("{base_url}/o/{}", object_key(&object));
+                self.shared.secrets.lock().unwrap().push(url.clone());
+                ReplicaPart {
+                    object,
+                    url: Secret(url),
+                }
+            })
+            .collect();
+        Some(parts)
+    }
+
+    async fn wait_quiet(&self, machine: &Placed, within: Duration) {
+        let until = Instant::now() + within;
+        loop {
+            let notified = self.shared.changed.notified();
+            let quiet = self
+                .shared
+                .quiet
+                .lock()
+                .unwrap()
+                .get(&(machine.holder, machine.id.clone()))
+                .copied()
+                .unwrap_or(false);
+            if quiet {
+                return;
+            }
+            if Instant::now() > until {
+                println!(
+                    "e2e-moves: {} never said quiet in {within:?}; moving anyway",
+                    machine.id
+                );
+                return;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+        }
+    }
+
+    /// Prepares the other host from the holder's chain and moves the machine there.
+    async fn move_once(
+        &self,
+        machine: &mut Placed,
+        deadline_secs: u32,
+    ) -> Result<MoveReport, String> {
+        let (from, to) = (machine.holder, 1 - machine.holder);
+        let replica = self.chain(machine).await?;
+        let generation = machine.generation + 1;
+        let token = format!(
+            "mv_{}",
+            hex::encode(Sha256::digest(
+                format!("{}-{generation}-{:?}", machine.id, Instant::now()).as_bytes()
+            ))
+        );
+        self.shared.secrets.lock().unwrap().push(token.clone());
+        self.send_keys(to, key(&machine.id, generation));
+        let record = self.hosts[to]
+            .command(CommandKind::Prepare {
+                spec: Box::new(machine.spec(generation)),
+                replica,
+                incoming_move: Some(IncomingMove {
+                    from_host: self.hosts[from].host_id.clone(),
+                    token_sha256: hex::encode(Sha256::digest(token.as_bytes())),
+                }),
+            })
+            .await?;
+        if record.map(|r| r.state) != Some(MachineState::Incoming) {
+            return Err("prepare: not incoming".into());
+        }
+
+        let target = &self.hosts[to];
+        let (reply, record) = self.hosts[from]
+            .command_full(CommandKind::SendTo {
+                machine: machine.id.clone(),
+                target: MoveTarget {
+                    host_id: target.host_id.clone(),
+                    addr: format!(
+                        "{}:{}",
+                        target.private,
+                        target.facts.move_port.unwrap_or_default()
+                    ),
+                    cert_sha256: target.facts.move_cert_sha256.clone().unwrap_or_default(),
+                    token: Secret(token),
+                },
+                deadline_secs,
+            })
+            .await;
+        let report = reply.ok_or("send_to: no move report")?;
+        let record = record?;
+        if record.map(|r| r.state) != Some(MachineState::Moved) {
+            return Err(format!(
+                "send_to: the source's machine isn't moved: {report:?}"
+            ));
+        }
+        // The target's `moved_in` switched the route.
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let notified = self.shared.changed.notified();
+            if self.shared.arrived.lock().unwrap().get(&machine.id) == Some(&generation) {
+                break;
+            }
+            if Instant::now() > until {
+                return Err("the target never said moved_in".into());
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
+        }
+        self.hosts[from]
+            .command(CommandKind::Delete {
+                machine: machine.id.clone(),
+            })
+            .await?;
+        machine.holder = to;
+        machine.generation = generation;
+        machine.since = Instant::now();
+        Ok(report)
+    }
+}
+
+fn object_key(object: &ReplicaObject) -> String {
+    format!("{}-{}-{}", object.machine, object.generation, object.seq)
+}
+
+/// Routes a fleet address to a host, as the gateways do.
+async fn route(addr: Ipv4Addr, via: Ipv4Addr) -> Result<(), String> {
+    let out = tokio::process::Command::new("ip")
+        .args([
+            "route",
+            "replace",
+            &format!("{addr}/32"),
+            "via",
+            &via.to_string(),
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("ip route: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ip route replace {addr}/32 via {via}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+impl HostLink {
+    /// Reads `hello`, then serves the link in the background.
+    async fn start(index: usize, mut socket: WebSocket, shared: Arc<Shared>) -> Arc<HostLink> {
+        let hello = loop {
+            let frame = tokio::time::timeout(Duration::from_secs(60), socket.recv())
+                .await
+                .expect("no hello")
+                .expect("the link closed")
+                .expect("the link failed");
+            if let Message::Text(text) = frame {
+                match serde_json::from_str::<HostMessage>(&text) {
+                    Ok(HostMessage::Hello(hello)) => break hello,
+                    other => panic!("the first message wasn't hello: {other:?}"),
+                }
+            }
+        };
+        let facts = hello.facts;
+        println!(
+            "e2e-moves: host {} hello: replication {}, private {:?}:{:?}, tiers {:?}",
+            HOSTS[index].0, facts.replication, facts.private_addr, facts.move_port, facts.tiers
+        );
+        assert!(
+            facts.replication,
+            "host {} doesn't replicate (ZFS)",
+            HOSTS[index].0
+        );
+        assert_eq!(
+            facts.private_addr.as_deref(),
+            Some(HOSTS[index].1.to_string().as_str())
+        );
+        let (out, mut outgoing) = mpsc::unbounded_channel::<String>();
+        let link = Arc::new(HostLink {
+            index,
+            host_id: format!("h_{}", HOSTS[index].0),
+            private: HOSTS[index].1,
+            facts,
+            out,
+            pending: Mutex::new(HashMap::new()),
+        });
+        let serving = link.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    frame = socket.recv() => {
+                        let Some(Ok(frame)) = frame else {
+                            println!("e2e-moves: host {}'s link closed", HOSTS[index].0);
+                            return;
+                        };
+                        if let Message::Text(text) = frame {
+                            shared.seen.lock().unwrap().push_str(&text);
+                            match serde_json::from_str::<HostMessage>(&text) {
+                                Ok(message) => serving.received(message, &shared).await,
+                                Err(e) => println!("e2e-moves: an unreadable message: {e}"),
+                            }
+                        }
+                    }
+                    Some(text) = outgoing.recv() => {
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        link
+    }
+
+    fn send(&self, message: &ServerMessage) {
+        let _ = self.out.send(serde_json::to_string(message).unwrap());
+    }
+
+    async fn received(&self, message: HostMessage, shared: &Shared) {
+        let host = HOSTS[self.index].0;
+        match message {
+            HostMessage::Reply(reply) => {
+                if let Some(waiting) = self.pending.lock().unwrap().remove(&reply.command) {
+                    let _ = waiting.send(reply);
+                }
+            }
+            HostMessage::Record { record, cause } => {
+                println!(
+                    "e2e-moves: host {host}: {} {:?} gen {} ({cause:?})",
+                    record.id, record.state, record.generation
+                );
+                if cause == Cause::MovedIn {
+                    let addr = shared.addresses.lock().unwrap().get(&record.id).copied();
+                    if let Some(addr) = addr
+                        && let Err(e) = route(addr, self.private).await
+                    {
+                        println!("e2e-moves: {e}");
+                    }
+                    shared
+                        .arrived
+                        .lock()
+                        .unwrap()
+                        .insert(record.id.clone(), record.generation);
+                    shared.changed.notify_waiters();
+                }
+            }
+            HostMessage::ReplicaUpload(object) => {
+                let url = format!("{}/o/{}", shared.base_url, object_key(&object));
+                shared.secrets.lock().unwrap().push(url.clone());
+                self.send(&ServerMessage::ReplicaUrl {
+                    object,
+                    url: Secret(url),
+                });
+            }
+            HostMessage::ReplicaStored(object) => {
+                println!(
+                    "e2e-moves: host {host}: replica {} seq {} ({}, {} B)",
+                    object.machine,
+                    object.seq,
+                    object
+                        .base_seq
+                        .map_or("full".to_string(), |b| format!("since {b}")),
+                    object.bytes
+                );
+                let stored_ok = shared
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .get(&object_key(&object))
+                    .is_some_and(|body| {
+                        body.len() as u64 == object.bytes
+                            && object.sha256.as_deref()
+                                == Some(hex::encode(Sha256::digest(body)).as_str())
+                    });
+                if !stored_ok {
+                    println!(
+                        "e2e-moves: host {host}: a replica's size or sha256 doesn't match what was stored"
+                    );
+                    return;
+                }
+                shared
+                    .stored
+                    .lock()
+                    .unwrap()
+                    .push((self.index, Instant::now(), object));
+                shared.changed.notify_waiters();
+            }
+            HostMessage::Usage(usage) => {
+                let mut quiet = shared.quiet.lock().unwrap();
+                for m in usage.machines {
+                    quiet.insert((self.index, m.id), m.quiet);
+                }
+                drop(quiet);
+                shared.changed.notify_waiters();
+            }
+            HostMessage::Leaving { at } => println!("e2e-moves: host {host}: leaving at {at}"),
+            HostMessage::Hello(_) => println!("e2e-moves: host {host}: hello again"),
+        }
+    }
+
+    async fn command(&self, kind: CommandKind) -> Result<Option<MachineRecord>, String> {
+        self.command_full(kind).await.1
+    }
+
+    /// Sends a command; its move report (a `send_to`'s) and its outcome.
+    async fn command_full(
+        &self,
+        kind: CommandKind,
+    ) -> (Option<MoveReport>, Result<Option<MachineRecord>, String>) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = format!(
+            "c_{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let op = format!("{kind:?}")
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id.clone(), tx);
+        self.send(&ServerMessage::Command(Command {
+            id: id.clone(),
+            kind,
+        }));
+        let reply = match tokio::time::timeout(Duration::from_secs(600), rx).await {
+            Ok(Ok(reply)) => reply,
+            _ => return (None, Err(format!("{op} on {}: no reply", self.host_id))),
+        };
+        let outcome = match reply.outcome {
+            Outcome::Ok { record } => Ok(record),
+            Outcome::Error { error } => Err(format!(
+                "{op} on {}: {:?}: {}",
+                self.host_id, error.code, error.message
+            )),
+        };
+        (reply.moved, outcome)
+    }
+}
+
+async fn enroll(Json(req): Json<EnrollRequest>) -> impl IntoResponse {
+    let index = HOSTS
+        .iter()
+        .position(|(_, ip)| req.facts.private_addr.as_deref() == Some(ip.to_string().as_str()));
+    let Some(index) = index else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    axum::Json(EnrollResponse {
+        host_id: format!("h_{}", HOSTS[index].0),
+        host_token: token_of(index),
+    })
+    .into_response()
+}
+
+async fn link(
+    State(app): State<App>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_string();
+    ws.on_upgrade(move |socket| async move {
+        let _ = app.links.send((token, socket));
+    })
+}
+
+async fn put_object(
+    State(app): State<App>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    // Object storage needs the length up front: never a chunked upload.
+    if headers.get("content-length").is_none() {
+        return StatusCode::LENGTH_REQUIRED;
+    }
+    app.shared
+        .objects
+        .lock()
+        .unwrap()
+        .insert(key, body.to_vec());
+    StatusCode::OK
+}
+
+async fn get_object(State(app): State<App>, Path(key): Path<String>) -> impl IntoResponse {
+    match app.shared.objects.lock().unwrap().get(&key) {
+        Some(body) => (StatusCode::OK, body.clone()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
