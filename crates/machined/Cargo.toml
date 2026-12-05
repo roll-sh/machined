@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 machined-proto.workspace = true
+machined-init.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 fastrand.workspace = true
@@ -14,6 +15,7 @@ flate2.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 humantime.workspace = true
+libc.workspace = true
 nix.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
