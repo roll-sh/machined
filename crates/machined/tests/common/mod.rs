@@ -14,7 +14,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use machined::Config;
+use machined::quiet::FakeFlows;
 use machined::runtime::fake::Fake;
+use machined::storage::fake::Fake as FakeZfs;
 use machined_proto::{
     Cause, Command, CommandKind, EnrollRequest, EnrollResponse, Env, Hello, HostMessage,
     MachineRecord, MachineSpec, NetworkPolicy, Outcome, Reply, ServerMessage, Size,
@@ -224,6 +226,8 @@ pub fn spec(id: &str) -> MachineSpec {
         home: "/home/roll".into(),
         metadata: BTreeMap::new(),
         network: NetworkPolicy::Public,
+        address: None,
+        generation: 1,
     }
 }
 
@@ -238,6 +242,9 @@ pub struct Host {
     pub dir: tempfile::TempDir,
     pub runtime: Arc<Fake>,
     pub config: Config,
+    /// Set: disks are (fake) ZFS datasets, so the host replicates and moves machines.
+    pub zfs: Option<Arc<FakeZfs>>,
+    pub flows: Arc<FakeFlows>,
     task: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -267,8 +274,25 @@ impl Host {
             dir,
             runtime: Arc::new(Fake::new()),
             config,
+            zfs: None,
+            flows: Arc::default(),
             task: None,
         }
+    }
+
+    /// A host whose disks are datasets, with a move listener on 127.0.0.1.
+    pub fn replicating(cp: &ControlPlane) -> Host {
+        let mut host = Host::new(cp);
+        host.zfs = Some(Arc::new(FakeZfs::new()));
+        host.config.private_addr = Some(std::net::Ipv4Addr::LOCALHOST);
+        host.config.move_port = 0;
+        host.config.fleet_networks = vec!["127.0.0.0/8".parse().unwrap()];
+        host.config.move_dir = host.dir.path().join("moves");
+        host
+    }
+
+    pub fn zfs(&self) -> &FakeZfs {
+        self.zfs.as_deref().expect("a replicating host")
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -278,7 +302,15 @@ impl Host {
     pub fn start(&mut self) {
         let config = self.config.clone();
         let runtime = self.runtime.clone();
-        self.task = Some(tokio::spawn(machined::run(config, runtime)));
+        let parts = machined::Parts {
+            storage: match &self.zfs {
+                Some(zfs) => zfs.clone(),
+                None => Arc::new(machined::storage::Plain),
+            },
+            probe: self.flows.clone(),
+            moves: Default::default(),
+        };
+        self.task = Some(tokio::spawn(machined::run_with(config, runtime, parts)));
     }
 
     /// Kills machined, as a crash or a host restart would.
@@ -306,4 +338,67 @@ pub async fn linked() -> (ControlPlane, Host, Link) {
     let mut link = cp.next_link().await;
     assert!(link.hello().await.is_empty());
     (cp, host, link)
+}
+
+/// A disk key for the machine at `generation`.
+pub fn key(machine: &str, generation: u64) -> machined_proto::MachineKey {
+    use base64::Engine;
+    let bytes: Vec<u8> = machine.bytes().cycle().take(32).collect();
+    machined_proto::MachineKey {
+        machine: machine.into(),
+        generation,
+        key: machined_proto::Secret(base64::engine::general_purpose::STANDARD.encode(bytes)),
+    }
+}
+
+/// Object storage for replicas: PUT and GET under `/o/<key>`, bodies kept in memory.
+#[derive(Clone, Default)]
+pub struct Objects {
+    pub url: String,
+    pub stored: Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>>,
+}
+
+impl Objects {
+    pub async fn start() -> Objects {
+        use axum::body::Bytes;
+        use axum::extract::Path;
+        let stored: Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+        let (put_to, get_from) = (stored.clone(), stored.clone());
+        let app = Router::new().route(
+            "/o/{key}",
+            axum::routing::put(
+                move |Path(key): Path<String>, headers: HeaderMap, body: Bytes| {
+                    let stored = put_to.clone();
+                    async move {
+                        // Object storage needs the length up front: never a chunked upload.
+                        if headers.get("content-length").is_none() {
+                            return StatusCode::LENGTH_REQUIRED;
+                        }
+                        stored.lock().unwrap().insert(key, body.to_vec());
+                        StatusCode::OK
+                    }
+                },
+            )
+            .get(move |Path(key): Path<String>| {
+                let stored = get_from.clone();
+                async move {
+                    match stored.lock().unwrap().get(&key) {
+                        Some(body) => (StatusCode::OK, body.clone()).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Objects { url, stored }
+    }
+
+    pub fn url_for(&self, object: &machined_proto::ReplicaObject) -> String {
+        format!(
+            "{}/o/{}-{}-{}",
+            self.url, object.machine, object.generation, object.seq
+        )
+    }
 }

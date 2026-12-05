@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use machined_proto::{MachineRecord, MachineSpec, Reply};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 use crate::runtime::Machine;
 
@@ -40,6 +41,25 @@ pub struct Store {
     conn: Connection,
 }
 
+/// A machine's replica chain on this host: what went up to object storage, so the next upload
+/// is an increment on it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chain {
+    /// The generation the chain's objects are for; a new generation starts a new chain.
+    pub generation: u64,
+    /// The highest `seq` this machine has used anywhere (snapshots rise across hosts and
+    /// generations): the next is above it.
+    pub seq: u64,
+    /// The newest object stored at `generation`: its seq and snapshot (the next increment's
+    /// base).
+    pub last: Option<(u64, String)>,
+    /// When the chain's full send was taken (Unix seconds).
+    pub full_at: i64,
+    /// The machine's record `seq` when its newest object was taken: a sleeping machine whose
+    /// record moved on since has a checkpoint to send.
+    pub record_seq: u64,
+}
+
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Store> {
         // Create the file 0600 before SQLite does; its -wal and -shm files copy the mode.
@@ -62,6 +82,10 @@ impl Store {
                  slot INTEGER NOT NULL UNIQUE,
                  spec TEXT NOT NULL,
                  record TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS chains (
+                 machine TEXT PRIMARY KEY,
+                 chain TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS commands (
                  id TEXT PRIMARY KEY,
@@ -146,6 +170,40 @@ impl Store {
         Ok(())
     }
 
+    pub fn chain(&self, machine: &str) -> anyhow::Result<Chain> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT chain FROM chains WHERE machine = ?1",
+                [machine],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json
+            .map(|j| serde_json::from_str(&j))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_chain(&self, machine: &str, chain: &Chain) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO chains (machine, chain) VALUES (?1, ?2)
+             ON CONFLICT (machine) DO UPDATE SET chain = excluded.chain",
+            params![machine, serde_json::to_string(chain)?],
+        )?;
+        Ok(())
+    }
+
+    /// Raises the machine's `seq` to at least `seq` (what another host used before it).
+    pub fn seq_at_least(&self, machine: &str, seq: u64) -> anyhow::Result<()> {
+        let mut chain = self.chain(machine)?;
+        if chain.seq < seq {
+            chain.seq = seq;
+            self.set_chain(machine, &chain)?;
+        }
+        Ok(())
+    }
+
     pub fn transaction(&mut self) -> anyhow::Result<Txn<'_>> {
         Ok(Txn {
             tx: self.conn.transaction()?,
@@ -187,6 +245,8 @@ impl Txn<'_> {
     pub fn remove(&self, id: &str) -> anyhow::Result<()> {
         self.tx
             .execute("DELETE FROM machines WHERE id = ?1", [id])?;
+        self.tx
+            .execute("DELETE FROM chains WHERE machine = ?1", [id])?;
         Ok(())
     }
 

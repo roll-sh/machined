@@ -118,6 +118,8 @@ async fn receive<R: Runtime>(
     match serde_json::from_str::<ServerMessage>(text) {
         Ok(ServerMessage::Command(command)) => commands.send(command).await?,
         Ok(ServerMessage::Drain { drain }) => agent.set_draining(drain),
+        Ok(ServerMessage::Keys { keys }) => agent.receive_keys(keys),
+        Ok(ServerMessage::ReplicaUrl { object, url }) => agent.replica_url(object, url),
         // serde's message can quote the input, which may hold env values: log only where.
         Err(e) => warn!(
             category = ?e.classify(),

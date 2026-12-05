@@ -33,11 +33,10 @@ pub fn seal(dir: &Path) -> io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
+/// Removes the snapshot. On ZFS the dir is the checkpoint dataset's mountpoint: it's emptied,
+/// not removed.
 pub fn drop(dir: &Path) -> io::Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    crate::files::clear_dir(dir)
 }
 
 #[cfg(test)]

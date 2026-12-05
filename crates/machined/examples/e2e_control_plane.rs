@@ -174,6 +174,8 @@ impl Run {
             home: "/home/roll".into(),
             metadata: Default::default(),
             network: NetworkPolicy::Public,
+            address: None,
+            generation: 0,
         };
         let record = self
             .command(
@@ -298,6 +300,8 @@ impl Run {
                 home: "/home/roll".into(),
                 metadata: Default::default(),
                 network: network.clone(),
+                address: None,
+                generation: 0,
             };
             let record = self
                 .command(
@@ -557,6 +561,8 @@ fn vm_spec(id: &str, image: &str, network: NetworkPolicy, env: Env) -> MachineSp
         home: "/home/roll".into(),
         metadata: Default::default(),
         network,
+        address: None,
+        generation: 0,
     }
 }
 

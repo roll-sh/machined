@@ -18,7 +18,7 @@ use super::layout::{self, Boot, Layout};
 use super::{cpio, snapshot};
 use crate::image::registry::{Pulled, Registry};
 use crate::network::fabric::Fabric;
-use crate::network::setup;
+use crate::network::{self, setup};
 use crate::runtime::{HostStats, Machine, Observed, Result, Runtime, RuntimeError, SandboxUsage};
 use crate::{files, usage};
 
@@ -168,7 +168,8 @@ impl CloudHv {
     /// user.
     async fn home_disk(&self, machine: Machine<'_>) -> Result<()> {
         let disk = self.layout.home_disk(&machine.spec.id);
-        if disk.is_file() {
+        // A file, or (ZFS) a link to the machine's zvol, made with its filesystem already.
+        if std::fs::metadata(&disk).is_ok() {
             return Ok(());
         }
         std::fs::create_dir_all(self.layout.machine_dir(&machine.spec.id))
@@ -193,19 +194,18 @@ impl CloudHv {
 
     /// A fresh scratch disk (the overlay's upper layer): every cold boot starts from the image.
     async fn scratch_disk(&self, id: &str) -> Result<()> {
+        use std::os::unix::fs::FileTypeExt;
         let disk = self.layout.scratch_disk(id);
-        let _ = std::fs::remove_file(&disk);
-        sparse(&disk, self.opts.overlay_bytes)?;
-        mkfs(
-            &disk,
-            &[
-                "-L",
-                "machined-scratch",
-                "-E",
-                "lazy_itable_init=1,lazy_journal_init=1",
-            ],
-        )
-        .await
+        let zvol = std::fs::metadata(&disk).is_ok_and(|m| m.file_type().is_block_device());
+        let options = if zvol {
+            // A zvol: a new filesystem on it, without discarding every block first.
+            "lazy_itable_init=1,lazy_journal_init=1,nodiscard"
+        } else {
+            let _ = std::fs::remove_file(&disk);
+            sparse(&disk, self.opts.overlay_bytes)?;
+            "lazy_itable_init=1,lazy_journal_init=1"
+        };
+        mkfs(&disk, &["-L", "machined-scratch", "-E", options]).await
     }
 
     /// Makes the disks, the config disk and the network, then boots the VM.
@@ -221,7 +221,7 @@ impl CloudHv {
         layout::write_config_disk(&self.layout, id, &config)
             .map_err(internal("writing the config disk"))?;
         self.fabric.track(machine).await?;
-        setup::tap_up(machine.slot)
+        setup::tap_up(&network::tap_for(machine))
             .await
             .map_err(|e| RuntimeError::internal(format!("setting up the TAP: {e:#}")))?;
         let args = layout::boot_args(&Boot {
@@ -248,6 +248,19 @@ impl CloudHv {
 
     /// Starts `cloud-hypervisor` in the VM's cgroup and its own session, and waits for its API.
     async fn spawn(&self, machine: Machine<'_>, args: &[String]) -> Result<VmState> {
+        self.spawn_vmm(machine, args, false)
+            .await
+            .map(|state| state.unwrap_or(VmState::Created))
+    }
+
+    /// [`Self::spawn`]; with `empty`, a VMM with no VM yet (to receive one), waited for by its
+    /// `vmm.ping` instead of the VM's state.
+    async fn spawn_vmm(
+        &self,
+        machine: Machine<'_>,
+        args: &[String],
+        empty: bool,
+    ) -> Result<Option<VmState>> {
         let id = machine.spec.id.as_str();
         files::private_dir(&self.layout.vm_dir(id)).map_err(internal("making the VM's dir"))?;
         let _ = std::fs::remove_file(self.layout.api_socket(id));
@@ -288,8 +301,12 @@ impl CloudHv {
             if let Ok(Some(_)) = child.try_wait() {
                 return Err(self.vmm_error(id, "cloud-hypervisor exited"));
             }
-            if let Some(state) = self.state(id).await {
-                break state;
+            if empty {
+                if self.api(id).get("vmm.ping", API).await.is_ok() {
+                    break None;
+                }
+            } else if let Some(state) = self.state(id).await {
+                break Some(state);
             }
             if Instant::now() > deadline {
                 return Err(self.vmm_error(id, "cloud-hypervisor didn't answer in time"));
@@ -356,8 +373,8 @@ impl CloudHv {
         );
     }
 
-    async fn release_net(&self, slot: u32) {
-        setup::tap_down(slot).await;
+    async fn release_net(&self, machine: Machine<'_>) {
+        setup::tap_down(&network::tap_for(machine)).await;
     }
 }
 
@@ -397,7 +414,7 @@ impl Runtime for CloudHv {
             }
         }
         self.end_vmm(id).await;
-        self.release_net(machine.slot).await;
+        self.release_net(machine).await;
         Ok(())
     }
 
@@ -435,7 +452,7 @@ impl Runtime for CloudHv {
             );
         }
         self.end_vmm(id).await;
-        self.release_net(machine.slot).await;
+        self.release_net(machine).await;
         snapshot::seal(&dir).map_err(internal("marking the snapshot"))
     }
 
@@ -448,7 +465,7 @@ impl Runtime for CloudHv {
             return Err(RuntimeError::internal("there's no complete snapshot"));
         }
         for disk in [self.layout.home_disk(id), self.layout.config_disk(id)] {
-            if !disk.is_file() {
+            if std::fs::metadata(&disk).is_err() {
                 return Err(RuntimeError::internal(format!(
                     "{} is gone",
                     disk.display()
@@ -457,7 +474,7 @@ impl Runtime for CloudHv {
         }
         self.end_vmm(id).await;
         self.fabric.track(machine).await?;
-        setup::tap_up(machine.slot)
+        setup::tap_up(&network::tap_for(machine))
             .await
             .map_err(|e| RuntimeError::internal(format!("setting up the TAP: {e:#}")))?;
         let result = async {
@@ -478,7 +495,7 @@ impl Runtime for CloudHv {
         .await;
         if let Err(e) = result {
             self.end_vmm(id).await;
-            self.release_net(machine.slot).await;
+            self.release_net(machine).await;
             return Err(e);
         }
         // Memory was copied in whole: the snapshot isn't needed, and mustn't be restored twice.
@@ -494,7 +511,7 @@ impl Runtime for CloudHv {
         let id = machine.spec.id.as_str();
         self.end_vmm(id).await;
         self.drop_checkpoint(machine).await?;
-        self.release_net(machine.slot).await;
+        self.release_net(machine).await;
         self.fabric.untrack(id).await?;
         for dir in [self.layout.machine_dir(id), self.layout.vm_dir(id)] {
             match tokio::fs::remove_dir_all(&dir).await {
@@ -582,6 +599,92 @@ impl Runtime for CloudHv {
         std::fs::metadata(self.layout.home_disk(&machine.spec.id))
             .map(|m| m.blocks().saturating_mul(512))
             .unwrap_or(0)
+    }
+
+    /// The rootfs disk and the config disk, so a migration's VM finds them where its config
+    /// names them, and the network.
+    async fn prepare(&self, machine: Machine<'_>) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        let pulled = self.registry.pull(&machine.spec.image).await?;
+        self.rootfs_image(&pulled).await?;
+        let config = layout::guest_config(machine, &pulled.config)
+            .map_err(|e| RuntimeError::new(ErrorCode::Image, e))?;
+        files::private_dir(&self.layout.vm_dir(id)).map_err(internal("making the VM's dir"))?;
+        layout::write_config_disk(&self.layout, id, &config)
+            .map_err(internal("writing the config disk"))?;
+        self.fabric.track(machine).await
+    }
+
+    /// `vm.send-migration` to the UNIX socket (a move's relay listens there). Cloud Hypervisor
+    /// resumes the VM here when it fails; when it succeeds the VMM is ended.
+    async fn migrate_send(&self, machine: Machine<'_>, socket: &Path) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        let body = serde_json::json!({
+            "destination_url": format!("unix:{}", socket.display()),
+            "local": false,
+        });
+        self.api(id)
+            .put("vm.send-migration", Some(&body), SNAPSHOT_TIMEOUT)
+            .await
+            .map_err(|e| self.vmm_error(id, &format!("send-migration: {e}")))?;
+        self.end_vmm(id).await;
+        self.release_net(machine).await;
+        Ok(())
+    }
+
+    /// A VMM with no VM, then `vm.receive-migration` on the UNIX socket; the VM runs here
+    /// when it returns. Its disks, config disk and TAP must be ready (`prepare`, and the
+    /// datasets opened before the source's `state`).
+    async fn migrate_receive(&self, machine: Machine<'_>, socket: &Path) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        self.end_vmm(id).await;
+        self.scratch_ready(machine).await?;
+        setup::tap_up(&network::tap_for(machine))
+            .await
+            .map_err(|e| RuntimeError::internal(format!("setting up the TAP: {e:#}")))?;
+        let _ = std::fs::remove_file(socket);
+        let args = layout::vmm_only_args(&self.layout, id);
+        let result = async {
+            self.spawn_vmm(machine, &args, true).await?;
+            let body = serde_json::json!({ "receiver_url": format!("unix:{}", socket.display()) });
+            self.api(id)
+                .put("vm.receive-migration", Some(&body), SNAPSHOT_TIMEOUT)
+                .await
+                .map_err(|e| self.vmm_error(id, &format!("receive-migration: {e}")))?;
+            match self.state(id).await {
+                Some(VmState::Running) => Ok(()),
+                state => Err(self.vmm_error(id, &format!("the VM is {state:?} after migrating"))),
+            }
+        }
+        .await;
+        if result.is_err() {
+            self.end_vmm(id).await;
+            self.release_net(machine).await;
+        }
+        result
+    }
+
+    async fn paused(&self, machine: Machine<'_>) -> bool {
+        self.state(&machine.spec.id).await == Some(VmState::Paused)
+    }
+
+    async fn cpu_ms(&self, machine: Machine<'_>) -> Option<u64> {
+        usage::cgroup_stats(&layout::cgroup(&machine.spec.id)).map(|(_, cpu)| cpu)
+    }
+}
+
+impl CloudHv {
+    /// The scratch disk a migrated VM's config names: a zvol (its contents came with the
+    /// disk's increments) or a file that must exist.
+    async fn scratch_ready(&self, machine: Machine<'_>) -> Result<()> {
+        let disk = self.layout.scratch_disk(&machine.spec.id);
+        if std::fs::metadata(&disk).is_ok() {
+            return Ok(());
+        }
+        Err(RuntimeError::internal(format!(
+            "{} isn't here to migrate onto",
+            disk.display()
+        )))
     }
 }
 

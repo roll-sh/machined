@@ -151,6 +151,8 @@ mod tests {
             home: "/home/roll".into(),
             metadata: BTreeMap::new(),
             network: NetworkPolicy::Public,
+            address: None,
+            generation: 0,
         };
         let image = ImageConfig {
             entrypoint: Some(vec!["/init".into()]),

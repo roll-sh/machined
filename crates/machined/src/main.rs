@@ -62,6 +62,32 @@ struct RunArgs {
     /// The guest's init, a static Linux binary.
     #[arg(long, default_value = "/usr/local/lib/machined/machined-init")]
     vm_init: PathBuf,
+    /// Keep machines' disks as natively encrypted ZFS datasets under this dataset (made by the
+    /// installer, `mountpoint=none`). The host then snapshots and replicates them and takes
+    /// part in moves; the data dir needn't be on dm-crypt.
+    #[arg(long, env = "MACHINED_ZFS_ROOT")]
+    zfs_root: Option<String>,
+    /// The host's address on the fleet's private network (the vRack, or WireGuard on AWS).
+    /// The move listener binds there; without it the host takes no part in moves.
+    #[arg(long, env = "MACHINED_PRIVATE_ADDR")]
+    private_addr: Option<std::net::Ipv4Addr>,
+    #[arg(long, default_value_t = machined::config::DEFAULT_MOVE_PORT)]
+    move_port: u16,
+    /// Where move connections may come from: the private network's ranges.
+    #[arg(long, value_delimiter = ',', default_value = "10.0.0.0/8")]
+    fleet_network: Vec<machined::moves::Net>,
+    /// Snapshot and upload running machines this often (0: never).
+    #[arg(long, default_value_t = 60)]
+    replicate_every_secs: u64,
+    /// Memory images in flight during a move: tmpfs, so a cut-over never waits on a disk.
+    #[arg(long, default_value = "/dev/shm/machined-moves")]
+    move_dir: PathBuf,
+    /// The host is an AWS instance: watch the instance metadata service for a spot
+    /// interruption, and say `leaving` when one comes.
+    #[arg(long)]
+    aws: bool,
+    #[arg(long, default_value = "http://169.254.169.254")]
+    imds_url: String,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -90,6 +116,13 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     );
     config.enroll_token_file = args.enroll_token_file.clone();
     config.pressure_available_bytes = args.pressure_available_mb << 20;
+    config.private_addr = args.private_addr;
+    config.move_port = args.move_port;
+    config.fleet_networks = args.fleet_network.clone();
+    config.replicate_every = (args.replicate_every_secs > 0)
+        .then(|| std::time::Duration::from_secs(args.replicate_every_secs));
+    config.move_dir = args.move_dir.clone();
+    config.imds_url = args.aws.then(|| args.imds_url.clone());
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("creating {}", config.data_dir.display()))?;
     match args.runtime {
@@ -108,15 +141,39 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
     use machined::runtime::gvisor::{self, Gvisor};
     use machined::runtime::tiered::Tiered;
 
-    machined::disk::require_encrypted(&config.data_dir, args.allow_unencrypted)?;
-    let fabric = Arc::new(Fabric::new(args.dns));
-    let registry = Arc::new(Registry::new(config.data_dir.join("images"))?);
+    use machined::Parts;
+    use machined::storage::{Storage, zfs};
+
     let overlay_bytes = args.overlay_mb << 20;
+    let storage: Arc<dyn Storage> = match &args.zfs_root {
+        // Natively encrypted datasets, each with its machine's own key.
+        Some(root) => Arc::new(
+            zfs::Zfs::new(zfs::Layout {
+                root: root.clone(),
+                data_dir: config.data_dir.clone(),
+                overlay_bytes,
+            })
+            .await?,
+        ),
+        None => {
+            machined::disk::require_encrypted(&config.data_dir, args.allow_unencrypted)?;
+            Arc::new(machined::storage::Plain)
+        }
+    };
+    let private_iface = match args.private_addr {
+        Some(addr) => Some(machined::network::setup::iface_of(addr).await?),
+        None => None,
+    };
+    let fabric = Arc::new(Fabric::new(args.dns, private_iface));
+    let registry = Arc::new(Registry::new(config.data_dir.join("images"))?);
     let shared = Gvisor::new(
         gvisor::Options {
             state_dir: config.state_dir.clone(),
             data_dir: config.data_dir.clone(),
             overlay_bytes,
+            // A move sends the last sleep's checkpoint ahead as its memory base: it must be
+            // raw pages to diff against.
+            uncompressed_checkpoints: storage.replication(),
         },
         fabric.clone(),
         registry.clone(),
@@ -141,7 +198,11 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
     } else {
         None
     };
-    machined::run(config, Arc::new(Tiered::new(shared, vm))).await
+    let parts = Parts {
+        storage,
+        ..Parts::plain()
+    };
+    machined::run_with(config, Arc::new(Tiered::new(shared, vm)), parts).await
 }
 
 #[cfg(not(target_os = "linux"))]

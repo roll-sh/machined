@@ -52,7 +52,7 @@ impl<R: Runtime> Agent<R> {
                 }
                 m.record.state = MachineState::Stopped;
                 m.record.error = Some(host_error(ErrorCode::NoCapacity, message));
-                m.record.disk_used_bytes = self.runtime.disk_used(m.machine()).await;
+                m.record.disk_used_bytes = self.disk_used(&m).await;
                 self.store_record(&mut m, Cause::MemoryPressure)?;
                 stopped = true;
                 break;

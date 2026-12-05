@@ -4,6 +4,7 @@
 //! - `<data>/machines/<id>/home`: the home disk (uid 1000, an XFS project quota when possible);
 //! - `<data>/machines/<id>/overlay`: the capped file behind writes outside home;
 //! - `<data>/checkpoints/<id>`: a sleeping machine's memory (`complete` marks a usable one);
+//!   uncompressed on hosts that move machines, so the last one can be sent ahead as a base;
 //! - `<state>/bundles/<id>`: `config.json` (it holds env values, so it's in the state dir, 0600),
 //!   `resolv.conf`, and the machine's output.
 
@@ -22,7 +23,7 @@ use super::{HostStats, Machine, Observed, Result, Runtime, RuntimeError, Sandbox
 use crate::bundle::{self, GID, UID};
 use crate::image::registry::Registry;
 use crate::network::fabric::Fabric;
-use crate::network::setup;
+use crate::network::{self, setup};
 use crate::{disk, files, usage};
 use runsc::{Boot, Runsc};
 
@@ -36,6 +37,8 @@ pub struct Options {
     pub data_dir: PathBuf,
     /// The cap on each machine's writes outside home.
     pub overlay_bytes: u64,
+    /// Checkpoints as raw pages (`--compression=none`), so a move can diff against them.
+    pub uncompressed_checkpoints: bool,
 }
 
 pub struct Gvisor {
@@ -113,14 +116,14 @@ impl Gvisor {
     }
 
     /// Writes the bundle and a fresh netns for a boot or a restore.
-    async fn prepare(&self, machine: Machine<'_>) -> Result<PathBuf> {
+    async fn bundle(&self, machine: Machine<'_>) -> Result<PathBuf> {
         let id = &machine.spec.id;
         let pulled = self.registry.pull(&machine.spec.image).await?;
         let home = self.home(machine).await?;
         std::fs::create_dir_all(self.machine_dir(id).join("overlay"))
             .map_err(internal("making the overlay dir"))?;
         self.fabric.track(machine).await?;
-        setup::attach(id, machine.slot)
+        setup::attach(id, machine.slot, &network::port_net(machine))
             .await
             .map_err(|e| RuntimeError::internal(format!("setting up the network: {e:#}")))?;
         let bundle = self.bundle_dir(id);
@@ -163,7 +166,7 @@ impl Gvisor {
     async fn boot(&self, machine: Machine<'_>) -> Result<()> {
         let id = &machine.spec.id;
         self.remove_sandbox(id).await;
-        let bundle = self.prepare(machine).await?;
+        let bundle = self.bundle(machine).await?;
         let overlay = self.machine_dir(id).join("overlay");
         let output = bundle.join("output.log");
         let bundle_arg = bundle.to_string_lossy();
@@ -180,6 +183,57 @@ impl Gvisor {
             self.runsc.run(id, &["start", id], None, SHORT).await
         }
         .await;
+        if let Err(e) = result {
+            self.remove_sandbox(id).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// `runsc checkpoint` into `dir`: raw pages when `uncompressed`, the sandbox kept running
+    /// when `leave_running`.
+    async fn save(
+        &self,
+        id: &str,
+        dir: &Path,
+        uncompressed: bool,
+        leave_running: bool,
+    ) -> Result<()> {
+        let image_path = format!("--image-path={}", dir.display());
+        let mut args = vec!["checkpoint", image_path.as_str()];
+        if uncompressed {
+            args.push("--compression=none");
+        }
+        if leave_running {
+            args.push("--leave-running");
+        }
+        args.push(id);
+        self.runsc
+            .run(id, &args, None, CHECKPOINT_TIMEOUT)
+            .await
+            .map(drop)
+    }
+
+    /// `runsc restore` from the image in `dir` into a fresh sandbox; `background` starts it
+    /// while its pages still load.
+    async fn restore_from(&self, machine: Machine<'_>, dir: &Path, background: bool) -> Result<()> {
+        let id = &machine.spec.id;
+        self.remove_sandbox(id).await;
+        let bundle = self.bundle(machine).await?;
+        let overlay = self.machine_dir(id).join("overlay");
+        let output = bundle.join("output.log");
+        let boot = self.boot_options(&overlay, &output);
+        let image_path = format!("--image-path={}", dir.display());
+        let bundle_arg = format!("--bundle={}", bundle.display());
+        let mut args = vec!["restore", "--detach"];
+        if background {
+            args.push("--background");
+        }
+        args.extend([image_path.as_str(), bundle_arg.as_str(), id.as_str()]);
+        let result = self
+            .runsc
+            .run(id, &args, Some(&boot), CHECKPOINT_TIMEOUT)
+            .await;
         if let Err(e) = result {
             self.remove_sandbox(id).await;
             return Err(e);
@@ -246,22 +300,13 @@ impl Runtime for Gvisor {
     async fn checkpoint(&self, machine: Machine<'_>) -> Result<()> {
         let id = machine.spec.id.as_str();
         let dir = self.checkpoint_dir(id);
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+        files::clear_dir(&dir).map_err(internal("clearing the checkpoint dir"))?;
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(internal("making the checkpoint dir"))?;
-        let image_path = format!("--image-path={}", dir.display());
-        let result = self
-            .runsc
-            .run(
-                id,
-                &["checkpoint", &image_path, id],
-                None,
-                CHECKPOINT_TIMEOUT,
-            )
-            .await;
-        if let Err(e) = result {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
+        let compression = self.opts.uncompressed_checkpoints;
+        if let Err(e) = self.save(id, &dir, compression, false).await {
+            let _ = files::clear_dir(&dir);
             return Err(e);
         }
         self.remove_sandbox(id).await;
@@ -272,31 +317,11 @@ impl Runtime for Gvisor {
     }
 
     async fn restore(&self, machine: Machine<'_>) -> Result<()> {
-        let id = &machine.spec.id;
-        let dir = self.checkpoint_dir(id);
+        let dir = self.checkpoint_dir(&machine.spec.id);
         if !dir.join(COMPLETE).exists() {
             return Err(RuntimeError::internal("there's no complete checkpoint"));
         }
-        self.remove_sandbox(id).await;
-        let bundle = self.prepare(machine).await?;
-        let overlay = self.machine_dir(id).join("overlay");
-        let output = bundle.join("output.log");
-        let boot = self.boot_options(&overlay, &output);
-        let image_path = format!("--image-path={}", dir.display());
-        let bundle_arg = format!("--bundle={}", bundle.display());
-        let result = self
-            .runsc
-            .run(
-                id,
-                &["restore", "--detach", &image_path, &bundle_arg, id],
-                Some(&boot),
-                CHECKPOINT_TIMEOUT,
-            )
-            .await;
-        if let Err(e) = result {
-            self.remove_sandbox(id).await;
-            return Err(e);
-        }
+        self.restore_from(machine, &dir, false).await?;
         // The sandbox may still be reading the image in the background; the files go with the
         // next sleep, stop or delete. Without the marker the checkpoint no longer counts.
         let _ = tokio::fs::remove_file(dir.join(COMPLETE)).await;
@@ -304,18 +329,16 @@ impl Runtime for Gvisor {
     }
 
     async fn drop_checkpoint(&self, machine: Machine<'_>) -> Result<()> {
-        match tokio::fs::remove_dir_all(self.checkpoint_dir(&machine.spec.id)).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(RuntimeError::internal(
-                format!("removing the checkpoint: {e}"),
-            )),
-            _ => Ok(()),
-        }
+        // On ZFS the dir is the checkpoint dataset's mountpoint: emptied, not removed.
+        files::clear_dir(&self.checkpoint_dir(&machine.spec.id))
+            .map_err(internal("removing the checkpoint"))
     }
 
     async fn delete(&self, machine: Machine<'_>) -> Result<()> {
         let (id, slot) = (machine.spec.id.as_str(), machine.slot);
         self.remove_sandbox(id).await;
         self.drop_checkpoint(machine).await?;
+        let _ = std::fs::remove_dir(self.checkpoint_dir(id));
         setup::detach(id, slot).await;
         self.fabric.untrack(id).await?;
         let dir = self.machine_dir(id);
@@ -397,5 +420,42 @@ impl Runtime for Gvisor {
         tokio::task::spawn_blocking(move || disk::used(&home))
             .await
             .unwrap_or(0)
+    }
+
+    async fn prepare(&self, machine: Machine<'_>) -> Result<()> {
+        self.registry.pull(&machine.spec.image).await?;
+        self.fabric.track(machine).await
+    }
+
+    async fn image(&self, machine: Machine<'_>, dir: &Path, leave_running: bool) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        self.save(id, dir, true, leave_running).await?;
+        if !leave_running {
+            self.remove_sandbox(id).await;
+        }
+        Ok(())
+    }
+
+    async fn restore_image(&self, machine: Machine<'_>, dir: &Path) -> Result<()> {
+        self.restore_from(machine, dir, true).await
+    }
+
+    /// The last sleep's checkpoint, while a restore left it (until the next sleep or stop),
+    /// when it's raw pages.
+    async fn last_image(&self, machine: Machine<'_>) -> Option<(PathBuf, std::time::SystemTime)> {
+        if !self.opts.uncompressed_checkpoints {
+            return None;
+        }
+        let dir = self.checkpoint_dir(&machine.spec.id);
+        let modified = std::fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .filter_map(|e| e.metadata().ok()?.modified().ok())
+            .max()?;
+        Some((dir, modified))
+    }
+
+    async fn cpu_ms(&self, machine: Machine<'_>) -> Option<u64> {
+        usage::cgroup_stats(&Self::cgroup(&machine.spec.id)).map(|(_, cpu)| cpu)
     }
 }

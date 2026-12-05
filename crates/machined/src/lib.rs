@@ -7,9 +7,13 @@ pub mod disk;
 pub mod enroll;
 pub mod files;
 pub mod image;
+pub mod keys;
 pub mod link;
+pub mod moves;
 pub mod network;
+pub mod quiet;
 pub mod runtime;
+pub mod storage;
 pub mod store;
 pub mod usage;
 
@@ -18,6 +22,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use tokio::task::JoinSet;
 
+pub use agent::Parts;
 pub use config::Config;
 use runtime::Runtime;
 
@@ -29,9 +34,51 @@ pub fn install_crypto() {
 /// Enrolls if needed, then runs the link, the usage loop and the commands until an error.
 /// Dropping the future stops everything it started.
 pub async fn run<R: Runtime>(config: Config, runtime: Arc<R>) -> anyhow::Result<()> {
+    run_with(config, runtime, Parts::plain()).await
+}
+
+/// [`run`], with the host's storage (ZFS datasets or not) and flow probe given. A host whose
+/// disks are datasets and that has a private address also replicates and takes part in moves.
+pub async fn run_with<R: Runtime>(
+    config: Config,
+    runtime: Arc<R>,
+    mut parts: Parts,
+) -> anyhow::Result<()> {
     install_crypto();
     files::private_dir(&config.state_dir)?;
-    let facts = usage::facts(&runtime.host().await, runtime.kind(), runtime.tiers());
+    let replication = parts.storage.replication();
+    parts.moves.replication = replication;
+    parts.moves.quota_enforced = parts.storage.quota_enforced();
+    // The move listener is bound before enrolling, so the facts carry its port and certificate.
+    let mover = match config.private_addr {
+        Some(addr) if replication => {
+            let identity =
+                moves::tls::Identity::load_or_create(&config.state_dir.join("move-tls"))?;
+            let listener = tokio::net::TcpListener::bind((addr, config.move_port))
+                .await
+                .with_context(|| format!("binding the move listener on {addr}"))?;
+            let port = listener.local_addr()?.port();
+            parts.moves.private_addr = Some(addr.to_string());
+            parts.moves.move_port = Some(port);
+            parts.moves.move_cert_sha256 = Some(identity.sha256.clone());
+            tracing::info!(%addr, port, "move listener");
+            Some((
+                listener,
+                tokio_rustls::TlsAcceptor::from(identity.server_config()?),
+            ))
+        }
+        Some(_) => {
+            tracing::warn!("a private address, but disks aren't ZFS datasets: no moves here");
+            None
+        }
+        None => None,
+    };
+    let facts = usage::facts(
+        &runtime.host().await,
+        runtime.kind(),
+        runtime.tiers(),
+        &parts.moves,
+    );
     let host = enroll::ensure(&config, facts).await?;
     tracing::info!(host_id = %host.host_id, runtime = ?runtime.kind(), "starting");
 
@@ -42,6 +89,7 @@ pub async fn run<R: Runtime>(config: Config, runtime: Arc<R>) -> anyhow::Result<
         runtime,
         store,
         host.host_id.clone(),
+        parts,
     )?);
     agent.reconcile().await?;
 
@@ -49,6 +97,23 @@ pub async fn run<R: Runtime>(config: Config, runtime: Arc<R>) -> anyhow::Result<
     let mut tasks = JoinSet::new();
     tasks.spawn(link::run(config.clone(), host, agent.clone(), commands_tx));
     tasks.spawn(agent.clone().usage_loop());
+    tasks.spawn(agent.clone().quiet_loop());
+    if let Some(every) = config.replicate_every
+        && replication
+    {
+        tasks.spawn(agent.clone().replicate_loop(every));
+    }
+    if let Some((listener, acceptor)) = mover {
+        tasks.spawn(moves::listen(
+            listener,
+            acceptor,
+            config.fleet_networks.clone(),
+            agent.clone(),
+        ));
+    }
+    if let Some(imds) = config.imds_url.clone() {
+        tasks.spawn(agent.clone().leaving_loop(imds));
+    }
 
     // Commands run in this set so that dropping `run` drops them too; a link that reconnects
     // doesn't cancel a command in flight.

@@ -2,31 +2,76 @@
 //! it up the link (when there is one).
 
 mod commands;
+mod moves;
 mod pressure;
+mod replicate;
+mod target;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use machined_proto::{
-    Cause, Command, ErrorCode, Hello, HostError, HostFacts, HostMessage, HostUsage, MachineRecord,
-    MachineState, MachineUsage, Outcome, PROTOCOL_VERSION, Reply, Usage,
+    Cause, Command, CommandKind, ErrorCode, Hello, HostError, HostFacts, HostMessage, HostUsage,
+    MachineKey, MachineRecord, MachineState, MachineUsage, MoveReport, Outcome, PROTOCOL_VERSION,
+    ReplicaObject, Reply, Secret, Usage,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::config::Config;
+use crate::keys::Keys;
+use crate::quiet::{self, Probe};
 use crate::runtime::{Machine, Observed, Runtime};
+use crate::storage::{Plain, Storage};
 use crate::store::{Store, Stored};
-use crate::usage;
+use crate::usage::{self, MoveFacts};
 
 const DRAINING: &str = "draining";
+/// How often running machines are sampled for `quiet`.
+const QUIET_SAMPLE: Duration = Duration::from_secs(5);
+
+/// What the agent runs with besides the runtime.
+pub struct Parts {
+    /// Where machines' disks live: encrypted ZFS datasets, or the runtimes' own files.
+    pub storage: Arc<dyn Storage>,
+    /// Where flows are seen (conntrack), for `quiet` and a move's gaps.
+    pub probe: Arc<dyn Probe>,
+    /// The host's part in moves, as its facts say.
+    pub moves: MoveFacts,
+}
+
+impl Parts {
+    /// No datasets and no moves: the host as it was before replication.
+    pub fn plain() -> Parts {
+        Parts {
+            storage: Arc::new(Plain),
+            probe: default_probe(),
+            moves: MoveFacts::default(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn default_probe() -> Arc<dyn Probe> {
+    Arc::new(quiet::Conntrack)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn default_probe() -> Arc<dyn Probe> {
+    Arc::new(quiet::FakeFlows::default())
+}
+
+type UploadKey = (String, u64, u64);
 
 pub struct Agent<R> {
     config: Config,
     runtime: Arc<R>,
+    storage: Arc<dyn Storage>,
+    probe: Arc<dyn Probe>,
+    move_facts: MoveFacts,
     host_id: String,
     incarnation: String,
     shared: Mutex<Shared>,
@@ -34,6 +79,20 @@ pub struct Agent<R> {
     /// One command at a time per machine; a repeated command id waits here for the first.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     cpu_seen: Mutex<HashMap<String, u64>>,
+    /// Disk keys, in memory only.
+    keys: Keys,
+    /// CPU and flow samples per machine, for `quiet`.
+    watch: Mutex<quiet::Watch>,
+    /// Replica uploads waiting for their URL.
+    uploads: Mutex<HashMap<UploadKey, oneshot::Sender<Secret>>>,
+    /// Moves this host expects: machine → SHA-256 of the source's one-use token.
+    incoming: Mutex<HashMap<String, String>>,
+    /// Moves in flight on either side, so `abort` reaches them past the machine's lock.
+    cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// Wakes the replication loop early (a machine went to sleep, the host is leaving).
+    replicate_now: tokio::sync::Notify,
+    leaving: AtomicBool,
+    http: reqwest::Client,
 }
 
 /// The store and the link's outbox sit under one lock, so records reach the link in the order
@@ -77,12 +136,21 @@ impl<R: Runtime> Agent<R> {
         runtime: Arc<R>,
         store: Store,
         host_id: String,
+        parts: Parts,
     ) -> anyhow::Result<Agent<R>> {
         let draining = store.flag(DRAINING)?;
         let incarnation = store.incarnation()?;
+        // Object storage over HTTPS; presigned URLs never redirect.
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok(Agent {
             config,
             runtime,
+            storage: parts.storage,
+            probe: parts.probe,
+            move_facts: parts.moves,
             host_id,
             incarnation,
             shared: Mutex::new(Shared {
@@ -92,7 +160,82 @@ impl<R: Runtime> Agent<R> {
             draining: AtomicBool::new(draining),
             locks: Mutex::default(),
             cpu_seen: Mutex::default(),
+            keys: Keys::default(),
+            watch: Mutex::default(),
+            uploads: Mutex::default(),
+            incoming: Mutex::default(),
+            cancels: Mutex::default(),
+            replicate_now: tokio::sync::Notify::new(),
+            leaving: AtomicBool::new(false),
+            http,
         })
+    }
+
+    /// Keys from the control plane. A key for an older generation than one held is ignored.
+    pub fn receive_keys(&self, keys: Vec<MachineKey>) {
+        for key in keys {
+            if let Err(e) = self.keys.put(&key) {
+                warn!(machine = %key.machine, error = %e, "a disk key machined can't use");
+            }
+        }
+    }
+
+    /// The URL for a replica upload a machine asked for.
+    pub fn replica_url(&self, object: ReplicaObject, url: Secret) {
+        let key = (object.machine, object.generation, object.seq);
+        let waiter = self
+            .uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        match waiter {
+            Some(tx) => {
+                let _ = tx.send(url);
+            }
+            None => warn!(machine = %key.0, seq = key.2, "a replica URL nothing waits for"),
+        }
+    }
+
+    /// Sends a message up the link, if there is one.
+    fn send(&self, message: HostMessage) {
+        self.shared().send(message);
+    }
+
+    /// What `abort` signals: a move in flight for the machine stops.
+    fn cancel_handle(&self, id: &str) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), tx);
+        rx
+    }
+
+    fn cancel_done(&self, id: &str) {
+        self.cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    fn cancel(&self, id: &str) {
+        if let Some(tx) = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+        {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Bytes the machine's home disk uses.
+    async fn disk_used(&self, m: &Stored) -> u64 {
+        if self.storage.replication() {
+            self.storage.used(&m.spec.id).await
+        } else {
+            self.runtime.disk_used(m.machine()).await
+        }
     }
 
     fn shared(&self) -> MutexGuard<'_, Shared> {
@@ -104,6 +247,7 @@ impl<R: Runtime> Agent<R> {
             &self.runtime.host().await,
             self.runtime.kind(),
             self.runtime.tiers(),
+            &self.move_facts,
         )
     }
 
@@ -158,6 +302,14 @@ impl<R: Runtime> Agent<R> {
         let observed = self.runtime.list().await?;
         for mut m in stored {
             let seen = observed.iter().find(|o| o.id == m.spec.id);
+            // A machine is never running in two places: a moved one stays stopped here.
+            if m.record.state == MachineState::Moved && seen.is_some_and(|o| o.running) {
+                warn!(machine = %m.spec.id, "a moved machine was running here; stopping it");
+                if let Err(e) = self.runtime.stop(m.machine()).await {
+                    warn!(machine = %m.spec.id, error = %e, "stopping a moved machine");
+                }
+                continue;
+            }
             if settle(&mut m.record, seen, "the host or machined restarted") {
                 info!(machine = %m.spec.id, state = ?m.record.state, "reconciled");
                 self.store_record(&mut m, Cause::HostRestart)?;
@@ -179,6 +331,10 @@ impl<R: Runtime> Agent<R> {
 
     /// Runs one command, at most once per id, and replies after its record is stored.
     pub async fn handle(&self, command: Command) {
+        // An abort reaches a move in flight, which holds the machine's lock until it ends.
+        if let CommandKind::Abort { machine } = &command.kind {
+            self.cancel(machine);
+        }
         let lock = self.machine_lock(command.kind.machine());
         let _guard = lock.lock().await;
         let stored_reply = self.shared().store.reply(&command.id);
@@ -197,7 +353,7 @@ impl<R: Runtime> Agent<R> {
         let op = commands::op_name(&command.kind);
         let machine = command.kind.machine().to_string();
         info!(command = %command.id, %machine, op, "command");
-        let (change, result) = match self.execute(&command.id, command.kind).await {
+        let ((change, result), moved) = match self.execute(&command.id, command.kind).await {
             Ok(done) => done,
             Err(e) => {
                 // The store failed: reply nothing, so the control plane asks again.
@@ -208,7 +364,15 @@ impl<R: Runtime> Agent<R> {
         if let Err(e) = &result {
             warn!(command = %command.id, %machine, op, code = ?e.code, error = %e.message, "command failed");
         }
-        if let Err(e) = self.finish(&command.id, change, result) {
+        if let Some(m) = &moved {
+            info!(
+                command = %command.id, %machine, base = ?m.base, catch_up_rounds = m.catch_up_rounds,
+                catch_up_bytes = m.catch_up_bytes, catch_up_ms = m.catch_up_ms, base_bytes = m.base_bytes,
+                gap_wait_ms = m.gap_wait_ms, in_gap = m.in_gap, pause_ms = m.pause_ms,
+                pause_bytes = m.pause_bytes, total_ms = m.total_ms, "move"
+            );
+        }
+        if let Err(e) = self.finish(&command.id, change, result, moved) {
             warn!(command = %command.id, error = %e, "storing the reply");
         }
     }
@@ -219,6 +383,7 @@ impl<R: Runtime> Agent<R> {
         command: &str,
         change: Change,
         result: Result<(), HostError>,
+        moved: Option<MoveReport>,
     ) -> anyhow::Result<()> {
         let mut shared = self.shared();
         let tx = shared.store.transaction()?;
@@ -244,6 +409,7 @@ impl<R: Runtime> Agent<R> {
                 },
                 Err(error) => Outcome::Error { error },
             },
+            moved,
         };
         tx.save_reply(&reply)?;
         tx.commit()?;
@@ -314,9 +480,59 @@ impl<R: Runtime> Agent<R> {
         }
     }
 
+    /// Every few seconds: each running machine's CPU and flows, for `quiet`.
+    pub async fn quiet_loop(self: Arc<Self>) -> anyhow::Result<()> {
+        let mut tick = tokio::time::interval(QUIET_SAMPLE);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let running: Vec<Stored> = self
+                .shared()
+                .store
+                .machines()?
+                .into_iter()
+                .filter(|m| m.record.state == MachineState::Running)
+                .collect();
+            let flows = self.probe.flows();
+            let now = Instant::now();
+            let mut samples = Vec::new();
+            for m in &running {
+                if let Some(cpu) = self.runtime.cpu_ms(m.machine()).await {
+                    let addr = crate::network::address(m.machine());
+                    samples.push((
+                        m.spec.id.clone(),
+                        quiet::Sample::take(now, cpu, addr, &flows),
+                    ));
+                }
+            }
+            let mut watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+            watch.retain(|id| samples.iter().any(|(s, _)| s == id));
+            for (id, sample) in samples {
+                watch.record(&id, sample);
+            }
+        }
+    }
+
     async fn usage(&self) -> Usage {
         let host = self.runtime.host().await;
         let sandboxes = self.runtime.usage().await;
+        let replica_seqs: HashMap<String, u64> = {
+            let shared = self.shared();
+            shared
+                .store
+                .machines()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|m| {
+                    let chain = shared.store.chain(&m.spec.id).ok()?;
+                    let (seq, _) = chain
+                        .last
+                        .filter(|_| chain.generation == m.spec.generation)?;
+                    Some((m.spec.id, seq))
+                })
+                .collect()
+        };
+        let watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen = self.cpu_seen.lock().unwrap_or_else(|e| e.into_inner());
         let machines = sandboxes
             .into_iter()
@@ -326,6 +542,8 @@ impl<R: Runtime> Agent<R> {
                     // A restarted sandbox counts from zero again.
                     cpu_ms: s.cpu_total_ms.checked_sub(before).unwrap_or(s.cpu_total_ms),
                     memory_bytes: s.memory_bytes,
+                    quiet: watch.quiet(&s.id),
+                    replica_seq: replica_seqs.get(&s.id).copied(),
                     id: s.id,
                 }
             })
@@ -374,7 +592,7 @@ impl<R: Runtime> Agent<R> {
                 && settle(&mut m.record, seen, "the machine's processes exited")
             {
                 info!(machine = %m.spec.id, "the machine exited");
-                m.record.disk_used_bytes = self.runtime.disk_used(m.machine()).await;
+                m.record.disk_used_bytes = self.disk_used(&m).await;
                 self.store_record(&mut m, Cause::Exited)?;
             }
         }
@@ -387,6 +605,8 @@ fn settle(record: &mut MachineRecord, seen: Option<&Observed>, why: &str) -> boo
     let running = seen.is_some_and(|o| o.running);
     let checkpoint = seen.is_some_and(|o| o.checkpoint);
     let (state, error) = match (record.state, running, checkpoint) {
+        // What a move left here: nothing runs, whatever the runtime holds.
+        (MachineState::Moved | MachineState::Incoming, _, _) => return false,
         (_, true, _) => (MachineState::Running, None),
         (MachineState::Running, false, _) => (
             MachineState::Stopped,

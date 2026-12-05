@@ -45,6 +45,11 @@ impl Api {
         Ok(info.state)
     }
 
+    /// `GET /api/v1/<action>`.
+    pub async fn get(&self, action: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+        self.request("GET", action, None, timeout).await
+    }
+
     /// `PUT /api/v1/<action>` with an optional JSON body.
     pub async fn put(
         &self,

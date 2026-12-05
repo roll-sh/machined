@@ -1,16 +1,19 @@
 //! One function per command: what it does to the runtime and to the machine's record.
 
+use std::sync::Arc;
+
 use machined_proto::{
-    CommandKind, Env, ErrorCode, HostError, MachineRecord, MachineSpec, MachineState, Tier,
-    WakeKind,
+    CommandKind, Env, ErrorCode, HostError, MachineRecord, MachineSpec, MachineState, MoveReport,
+    Tier, WakeKind,
 };
 use tracing::{info, warn};
 
 use super::{Agent, Change, host_error, settle};
+use crate::keys::DiskKey;
 use crate::runtime::{Runtime, RuntimeError, VM_OVERHEAD_MIB};
 use crate::store::Stored;
 
-type Done = (Change, Result<(), HostError>);
+pub(super) type Done = (Change, Result<(), HostError>);
 
 pub(super) fn op_name(kind: &CommandKind) -> &'static str {
     match kind {
@@ -20,18 +23,21 @@ pub(super) fn op_name(kind: &CommandKind) -> &'static str {
         CommandKind::Sleep { .. } => "sleep",
         CommandKind::Wake { .. } => "wake",
         CommandKind::Delete { .. } => "delete",
+        CommandKind::Prepare { .. } => "prepare",
+        CommandKind::SendTo { .. } => "send_to",
+        CommandKind::Abort { .. } => "abort",
     }
 }
 
-fn unchanged(m: Stored) -> Done {
+pub(super) fn unchanged(m: Stored) -> Done {
     (Change::Unchanged(Some(m.record)), Ok(()))
 }
 
-fn refuse(code: ErrorCode, message: impl Into<String>) -> Done {
+pub(super) fn refuse(code: ErrorCode, message: impl Into<String>) -> Done {
     (Change::Unchanged(None), Err(host_error(code, message)))
 }
 
-fn invalid(m: &Stored, op: &str) -> Done {
+pub(super) fn invalid(m: &Stored, op: &str) -> Done {
     let state = serde_json::to_value(m.record.state)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -45,43 +51,101 @@ fn invalid(m: &Stored, op: &str) -> Done {
 impl<R: Runtime> Agent<R> {
     /// Runs the command. `Err` only when the store fails; the command's own failure is the
     /// `Result` in [`Done`].
-    pub(super) async fn execute(&self, command: &str, kind: CommandKind) -> anyhow::Result<Done> {
-        if let CommandKind::Create { spec } = kind {
-            return self.create(command, *spec).await;
-        }
+    pub(super) async fn execute(
+        &self,
+        command: &str,
+        kind: CommandKind,
+    ) -> anyhow::Result<(Done, Option<MoveReport>)> {
+        let kind = match kind {
+            CommandKind::Create { spec } => return Ok((self.create(command, *spec).await?, None)),
+            CommandKind::Prepare {
+                spec,
+                replica,
+                incoming_move,
+            } => {
+                let done = self.prepare(command, *spec, replica, incoming_move).await?;
+                return Ok((done, None));
+            }
+            kind => kind,
+        };
         let id = kind.machine().to_string();
         let Some(m) = self.shared().store.machine(&id)? else {
-            return Ok(match kind {
-                CommandKind::Delete { .. } => (Change::Unchanged(None), Ok(())),
-                _ => refuse(ErrorCode::NotFound, format!("no machine {id} on this host")),
-            });
+            return Ok((
+                match kind {
+                    CommandKind::Delete { .. } | CommandKind::Abort { .. } => {
+                        (Change::Unchanged(None), Ok(()))
+                    }
+                    _ => refuse(ErrorCode::NotFound, format!("no machine {id} on this host")),
+                },
+                None,
+            ));
         };
         Ok(match kind {
-            CommandKind::Create { .. } => unreachable!("handled above"),
-            CommandKind::Start { env, .. } => self.start(m, env).await,
-            CommandKind::Stop { .. } => self.stop(m).await,
-            CommandKind::Sleep { .. } => self.sleep(m).await,
-            CommandKind::Wake { .. } => self.wake(m).await,
-            CommandKind::Delete { .. } => self.delete(m).await,
+            CommandKind::Create { .. } | CommandKind::Prepare { .. } => {
+                unreachable!("handled above")
+            }
+            CommandKind::Start { env, .. } => (self.start(m, env).await, None),
+            CommandKind::Stop { .. } => (self.stop(m).await, None),
+            CommandKind::Sleep { .. } => (self.sleep(m).await, None),
+            CommandKind::Wake { .. } => (self.wake(m).await, None),
+            CommandKind::Delete { .. } => (self.delete(m).await, None),
+            CommandKind::Abort { .. } => (self.abort(m).await, None),
+            CommandKind::SendTo {
+                target,
+                deadline_secs,
+                ..
+            } => {
+                let (done, report) = self.send_to(m, target, deadline_secs).await;
+                (done, Some(report))
+            }
         })
     }
 
-    async fn create(&self, command: &str, spec: MachineSpec) -> anyhow::Result<Done> {
-        if let Some(m) = self.shared().store.machine(&spec.id)? {
-            return Ok(unchanged(m));
+    /// The machine's disk key, when its disks are encrypted datasets (`None` when they aren't).
+    pub(super) fn key_for(&self, spec: &MachineSpec) -> Result<Option<Arc<DiskKey>>, HostError> {
+        if !self.storage.replication() {
+            return Ok(None);
         }
+        match self.keys.get(&spec.id, spec.generation) {
+            Some(key) => Ok(Some(key)),
+            None => Err(host_error(
+                ErrorCode::NoKey,
+                format!(
+                    "no disk key for {} at generation {} has come",
+                    spec.id, spec.generation
+                ),
+            )),
+        }
+    }
+
+    /// Mounts the machine's datasets (made when there are none), with its key. Nothing to do
+    /// when disks aren't datasets.
+    pub(super) async fn open_disks(&self, m: &Stored) -> Result<(), HostError> {
+        let Some(key) = self.key_for(&m.spec)? else {
+            return Ok(());
+        };
+        let result = if self.storage.exists(&m.spec.id).await {
+            self.storage.open(m.machine(), &key).await
+        } else {
+            self.storage.create(m.machine(), &key).await
+        };
+        result.map_err(HostError::from)
+    }
+
+    /// The capacity checks a new machine passes here. `Some` is the refusal.
+    pub(super) async fn admit(&self, spec: &MachineSpec) -> Option<Done> {
         if self.draining() {
-            return Ok(refuse(
+            return Some(refuse(
                 ErrorCode::Draining,
                 "the host is draining and takes no new machines",
             ));
         }
         if let Err(message) = spec.validate() {
-            return Ok(refuse(ErrorCode::InvalidSpec, message));
+            return Some(refuse(ErrorCode::InvalidSpec, message));
         }
         // Never on another runtime: a tier is a promise about isolation and price.
         if !self.runtime.tiers().contains(&spec.tier) {
-            return Ok(refuse(
+            return Some(refuse(
                 ErrorCode::NoCapacity,
                 format!("this host doesn't run {} machines", spec.tier.as_str()),
             ));
@@ -93,7 +157,7 @@ impl<R: Runtime> Agent<R> {
             Tier::Vm => (spec.size.memory_mb + VM_OVERHEAD_MIB) << 20,
         };
         if host.memory_available_bytes < self.config.pressure_available_bytes + reserved {
-            return Ok(refuse(
+            return Some(refuse(
                 ErrorCode::NoCapacity,
                 format!(
                     "the host has {} MiB of memory available",
@@ -102,7 +166,7 @@ impl<R: Runtime> Agent<R> {
             ));
         }
         if host.disk_free_bytes < u64::from(spec.size.disk_gb) << 30 {
-            return Ok(refuse(
+            return Some(refuse(
                 ErrorCode::NoCapacity,
                 format!(
                     "the host has {} GiB of disk free",
@@ -110,34 +174,49 @@ impl<R: Runtime> Agent<R> {
                 ),
             ));
         }
-        let mut m = Stored {
-            record: MachineRecord {
-                id: spec.id.clone(),
-                seq: 0,
-                state: MachineState::Creating,
-                image: spec.image.clone(),
-                size: spec.size,
-                tier: spec.tier,
-                last_wake: None,
-                disk_used_bytes: 0,
-                error: None,
-                last_cause: None,
-                updated_at: String::new(),
-            },
-            spec,
-            slot: 0,
-        };
+        if let Err(e) = self.key_for(spec) {
+            return Some((Change::Unchanged(None), Err(e)));
+        }
+        None
+    }
+
+    async fn create(&self, command: &str, spec: MachineSpec) -> anyhow::Result<Done> {
+        if let Some(m) = self.shared().store.machine(&spec.id)? {
+            if spec.generation < m.spec.generation {
+                return Ok(stale(&m, spec.generation));
+            }
+            return Ok(unchanged(m));
+        }
+        if let Some(refused) = self.admit(&spec).await {
+            return Ok(refused);
+        }
+        let mut m = new_machine(spec, MachineState::Creating);
         if !self.store_new(&mut m, command)? {
             return Ok(refuse(ErrorCode::NoCapacity, "the host has no free slots"));
         }
-        let result = self.runtime.create(m.machine()).await;
+        let result = match self.open_disks(&m).await {
+            Ok(()) => self.runtime.create(m.machine()).await,
+            Err(e) => Err(RuntimeError::new(e.code, e.message)),
+        };
         if result.is_err() {
             // Take down whatever was made; the failed record stays until a delete.
-            if let Err(e) = self.runtime.delete(m.machine()).await {
+            if let Err(e) = self.erase(&m).await {
                 warn!(machine = %m.spec.id, error = %e, "cleaning up a failed create");
             }
         }
         Ok(self.finish_op(m, result, MachineState::Running, None).await)
+    }
+
+    /// Stops the machine and erases everything it has here: sandbox, datasets, disks, network.
+    pub(super) async fn erase(&self, m: &Stored) -> Result<(), RuntimeError> {
+        // Datasets are mounted where the runtime keeps its files: stop, unmount, then erase.
+        if self.storage.replication() {
+            self.runtime.stop(m.machine()).await?;
+            self.storage.destroy(&m.spec.id).await?;
+        }
+        self.runtime.delete(m.machine()).await?;
+        let _ = std::fs::remove_dir_all(self.config.move_dir.join(&m.spec.id));
+        Ok(())
     }
 
     async fn start(&self, mut m: Stored, env: Option<Env>) -> Done {
@@ -152,11 +231,17 @@ impl<R: Runtime> Agent<R> {
                     _ => unchanged(m),
                 };
             }
-            MachineState::Stopped | MachineState::Failed => {}
-            MachineState::Sleeping | MachineState::Creating => return invalid(&m, "start"),
+            // A prepared machine starts from what it received (a restore is a cold boot).
+            MachineState::Stopped | MachineState::Failed | MachineState::Incoming => {}
+            MachineState::Sleeping | MachineState::Creating | MachineState::Moved => {
+                return invalid(&m, "start");
+            }
         }
         if let Some(env) = env {
             m.spec.env = env;
+        }
+        if let Err(e) = self.open_disks(&m).await {
+            return (Change::Unchanged(Some(m.record)), Err(e));
         }
         let result = self.runtime.start(m.machine()).await;
         self.finish_op(m, result, MachineState::Running, None).await
@@ -164,7 +249,9 @@ impl<R: Runtime> Agent<R> {
 
     async fn stop(&self, m: Stored) -> Done {
         let result = match m.record.state {
-            MachineState::Stopped => return unchanged(m),
+            MachineState::Stopped | MachineState::Incoming | MachineState::Moved => {
+                return unchanged(m);
+            }
             MachineState::Sleeping => self.runtime.drop_checkpoint(m.machine()).await,
             _ => self.runtime.stop(m.machine()).await,
         };
@@ -178,15 +265,27 @@ impl<R: Runtime> Agent<R> {
             _ => return invalid(&m, "sleep"),
         }
         let result = self.runtime.checkpoint(m.machine()).await;
-        self.finish_op(m, result, MachineState::Sleeping, None)
-            .await
+        let slept = result.is_ok();
+        let done = self
+            .finish_op(m, result, MachineState::Sleeping, None)
+            .await;
+        if slept {
+            // The checkpoint goes up to object storage now.
+            self.replicate_now.notify_one();
+        }
+        done
     }
 
     async fn wake(&self, m: Stored) -> Done {
         match m.record.state {
             MachineState::Running => return unchanged(m),
-            MachineState::Creating => return invalid(&m, "wake"),
+            MachineState::Creating | MachineState::Incoming | MachineState::Moved => {
+                return invalid(&m, "wake");
+            }
             MachineState::Sleeping => {
+                if let Err(e) = self.open_disks(&m).await {
+                    return (Change::Unchanged(Some(m.record)), Err(e));
+                }
                 match self.runtime.restore(m.machine()).await {
                     Ok(()) => {
                         return self
@@ -202,7 +301,11 @@ impl<R: Runtime> Agent<R> {
                 }
             }
             // Stopped, or failed: there's no checkpoint, so waking is a cold boot.
-            MachineState::Stopped | MachineState::Failed => {}
+            MachineState::Stopped | MachineState::Failed => {
+                if let Err(e) = self.open_disks(&m).await {
+                    return (Change::Unchanged(Some(m.record)), Err(e));
+                }
+            }
         }
         let result = self.runtime.start(m.machine()).await;
         self.finish_op(m, result, MachineState::Running, Some(WakeKind::ColdBoot))
@@ -210,9 +313,10 @@ impl<R: Runtime> Agent<R> {
     }
 
     async fn delete(&self, m: Stored) -> Done {
-        match self.runtime.delete(m.machine()).await {
+        match self.erase(&m).await {
             Ok(()) => {
                 info!(machine = %m.spec.id, "deleted");
+                self.keys.forget(&m.spec.id);
                 (Change::Removed(m.spec.id), Ok(()))
             }
             Err(e) => self.finish_op(m, Err(e), MachineState::Stopped, None).await,
@@ -221,7 +325,7 @@ impl<R: Runtime> Agent<R> {
 
     /// On success, moves the record to `state`. On failure, the record follows what the
     /// runtime shows (a create that failed is `failed`), and the reply carries the error.
-    async fn finish_op(
+    pub(super) async fn finish_op(
         &self,
         mut m: Stored,
         result: Result<(), RuntimeError>,
@@ -250,7 +354,40 @@ impl<R: Runtime> Agent<R> {
                 Err(error)
             }
         };
-        m.record.disk_used_bytes = self.runtime.disk_used(m.machine()).await;
+        m.record.disk_used_bytes = self.disk_used(&m).await;
         (Change::Put(Box::new(m)), result)
     }
+}
+
+/// A record for a machine new to this host.
+pub(super) fn new_machine(spec: MachineSpec, state: MachineState) -> Stored {
+    Stored {
+        record: MachineRecord {
+            id: spec.id.clone(),
+            seq: 0,
+            state,
+            image: spec.image.clone(),
+            size: spec.size,
+            tier: spec.tier,
+            last_wake: None,
+            disk_used_bytes: 0,
+            error: None,
+            last_cause: None,
+            generation: spec.generation,
+            updated_at: String::new(),
+        },
+        spec,
+        slot: 0,
+    }
+}
+
+/// A command for an older placement than the one held here.
+pub(super) fn stale(m: &Stored, generation: u64) -> Done {
+    refuse(
+        ErrorCode::InvalidState,
+        format!(
+            "this host holds {} at generation {}, newer than {generation}",
+            m.spec.id, m.spec.generation
+        ),
+    )
 }

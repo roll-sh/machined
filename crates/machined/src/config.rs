@@ -1,7 +1,11 @@
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use machined_proto::USAGE_INTERVAL_SECS;
+
+pub const DEFAULT_MOVE_PORT: u16 = 7443;
+pub const REPLICATE_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -17,6 +21,19 @@ pub struct Config {
     pub pressure_available_bytes: u64,
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
+    /// The host's address on the fleet's private network; the move listener binds there.
+    /// `None`: the host takes no part in moves.
+    pub private_addr: Option<Ipv4Addr>,
+    /// The move listener's port (0: any, for tests; facts carry the one bound).
+    pub move_port: u16,
+    /// Where move connections may come from (the private network's ranges).
+    pub fleet_networks: Vec<crate::moves::Net>,
+    /// How often running machines are snapshotted and uploaded. `None`: never.
+    pub replicate_every: Option<Duration>,
+    /// Memory images in flight during a move (tmpfs: they're RAM-speed and never hit disk).
+    pub move_dir: PathBuf,
+    /// The instance metadata service to watch for a spot interruption (AWS hosts only).
+    pub imds_url: Option<String>,
 }
 
 impl Config {
@@ -30,6 +47,12 @@ impl Config {
             pressure_available_bytes: 1 << 30,
             backoff_base: Duration::from_millis(500),
             backoff_cap: Duration::from_secs(30),
+            private_addr: None,
+            move_port: DEFAULT_MOVE_PORT,
+            fleet_networks: vec![crate::moves::Net(Ipv4Addr::new(10, 0, 0, 0), 8)],
+            replicate_every: None,
+            move_dir: PathBuf::from("/dev/shm/machined-moves"),
+            imds_url: None,
         }
     }
 }

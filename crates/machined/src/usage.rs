@@ -6,7 +6,22 @@ use machined_proto::{HostFacts, RuntimeKind, Tier};
 
 use crate::runtime::HostStats;
 
-pub fn facts(host: &HostStats, runtime: RuntimeKind, tiers: Vec<Tier>) -> HostFacts {
+/// What the host says about its part in replication and moves.
+#[derive(Clone, Debug, Default)]
+pub struct MoveFacts {
+    pub private_addr: Option<String>,
+    pub move_port: Option<u16>,
+    pub move_cert_sha256: Option<String>,
+    pub replication: bool,
+    pub quota_enforced: bool,
+}
+
+pub fn facts(
+    host: &HostStats,
+    runtime: RuntimeKind,
+    tiers: Vec<Tier>,
+    moves: &MoveFacts,
+) -> HostFacts {
     HostFacts {
         cpus: host.cpus,
         memory_bytes: host.memory_total_bytes,
@@ -18,7 +33,11 @@ pub fn facts(host: &HostStats, runtime: RuntimeKind, tiers: Vec<Tier>) -> HostFa
         runtime,
         tiers,
         machined_version: env!("CARGO_PKG_VERSION").to_string(),
-        disk_quota_enforced: host.disk_quota_enforced,
+        disk_quota_enforced: host.disk_quota_enforced || moves.quota_enforced,
+        private_addr: moves.private_addr.clone(),
+        move_port: moves.move_port,
+        move_cert_sha256: moves.move_cert_sha256.clone(),
+        replication: moves.replication,
     }
 }
 
