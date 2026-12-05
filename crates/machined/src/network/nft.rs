@@ -17,7 +17,9 @@ pub enum Egress {
 #[derive(Clone, Debug)]
 pub struct MachineNet {
     pub ip: Ipv4Addr,
-    pub veth: String,
+    /// The machine's port on the bridge: a sandbox's veth (`mh<slot>`) or a VM's TAP
+    /// (`mt<slot>`). The rules are the same for both.
+    pub port: String,
     pub egress: Egress,
 }
 
@@ -123,8 +125,8 @@ table bridge machined {{
     for m in rules.machines {
         let _ = writeln!(
             out,
-            "        iifname \"{veth}\" ether type ip ip saddr != {ip} drop\n        iifname \"{veth}\" ether type arp arp saddr ip != {ip} drop",
-            veth = m.veth,
+            "        iifname \"{port}\" ether type ip ip saddr != {ip} drop\n        iifname \"{port}\" ether type arp arp saddr ip != {ip} drop",
+            port = m.port,
             ip = m.ip
         );
     }
@@ -152,17 +154,17 @@ mod tests {
         let machines = [
             MachineNet {
                 ip: Ipv4Addr::new(10, 200, 0, 2),
-                veth: "mh2".into(),
+                port: "mh2".into(),
                 egress: Egress::Public,
             },
             MachineNet {
                 ip: Ipv4Addr::new(10, 200, 0, 3),
-                veth: "mh3".into(),
+                port: "mh3".into(),
                 egress: Egress::Allow,
             },
             MachineNet {
                 ip: Ipv4Addr::new(10, 200, 0, 4),
-                veth: "mh4".into(),
+                port: "mh4".into(),
                 egress: Egress::None,
             },
         ];
@@ -203,5 +205,49 @@ mod tests {
         has(r#"iifname "mbr0" ip saddr @egress_allow tcp dport 15443 accept"#);
         has("        iifname \"mbr0\" drop\n");
         assert!(rules.starts_with("table inet machined\ndelete table inet machined\n"));
+    }
+
+    #[test]
+    fn a_vms_tap_gets_the_rules_a_sandboxs_veth_does() {
+        let host_addrs = [Ipv4Addr::new(51, 38, 1, 2)];
+        let resolvers = [Ipv4Addr::new(1, 1, 1, 1)];
+        let render_with = |port: fn(u32) -> String| {
+            let machines: Vec<MachineNet> =
+                [(2, Egress::Public), (3, Egress::Allow), (4, Egress::None)]
+                    .into_iter()
+                    .map(|(slot, egress)| MachineNet {
+                        ip: crate::network::ip(slot),
+                        port: port(slot),
+                        egress,
+                    })
+                    .collect();
+            render(&Ruleset {
+                host_addrs: &host_addrs,
+                resolvers: &resolvers,
+                machines: &machines,
+            })
+        };
+        let veths = render_with(crate::network::host_veth);
+        let taps = render_with(crate::network::tap);
+        // Each TAP may speak only as its own VM's address, as each veth does.
+        for (slot, ip) in [(2, "10.200.0.2"), (3, "10.200.0.3"), (4, "10.200.0.4")] {
+            let tap = crate::network::tap(slot);
+            for line in [
+                format!(r#"iifname "{tap}" ether type ip ip saddr != {ip} drop"#),
+                format!(r#"iifname "{tap}" ether type arp arp saddr ip != {ip} drop"#),
+            ] {
+                assert!(taps.contains(&line), "missing {line:?} in\n{taps}");
+            }
+        }
+        // Otherwise the very same ruleset: policies key on addresses, isolation on the bridge.
+        let veths_as_taps = (2..=4).fold(veths, |r, slot| {
+            r.replace(
+                &format!("\"{}\"", crate::network::host_veth(slot)),
+                &format!("\"{}\"", crate::network::tap(slot)),
+            )
+        });
+        assert_eq!(veths_as_taps, taps);
+        assert!(taps.contains("set egress_none { type ipv4_addr; elements = { 10.200.0.4 } }"));
+        assert!(taps.contains(r#"meta ibrname "mbr0" drop"#));
     }
 }

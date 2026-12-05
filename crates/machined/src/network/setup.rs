@@ -9,7 +9,7 @@ use anyhow::{Context, bail};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use super::{BRIDGE, GATEWAY, PREFIX, host_veth, ip, netns};
+use super::{BRIDGE, GATEWAY, PREFIX, host_veth, ip, netns, tap};
 
 async fn run(program: &str, args: &[&str]) -> anyhow::Result<String> {
     let out = Command::new(program)
@@ -99,6 +99,22 @@ pub async fn attach(id: &str, slot: u32) -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// A fresh TAP for a VM's network device, on the bridge and isolated like a veth. The VMM
+/// opens it by name; the guest configures its own address (from the kernel command line).
+pub async fn tap_up(slot: u32) -> anyhow::Result<()> {
+    tap_down(slot).await;
+    let tap = tap(slot);
+    run("ip", &["tuntap", "add", "dev", &tap, "mode", "tap"]).await?;
+    run("ip", &["link", "set", &tap, "master", BRIDGE]).await?;
+    run("ip", &["link", "set", &tap, "up"]).await?;
+    run("bridge", &["link", "set", "dev", &tap, "isolated", "on"]).await?;
+    Ok(())
+}
+
+pub async fn tap_down(slot: u32) {
+    let _ = run("ip", &["link", "del", &tap(slot)]).await;
 }
 
 pub async fn detach(id: &str, slot: u32) {

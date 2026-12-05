@@ -10,20 +10,19 @@
 mod runsc;
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
-use machined_proto::{NetworkPolicy, RuntimeKind, Tier};
+use machined_proto::{RuntimeKind, Tier};
 use tracing::{info, warn};
 
 use super::{HostStats, Machine, Observed, Result, Runtime, RuntimeError, SandboxUsage};
 use crate::bundle::{self, GID, UID};
 use crate::image::registry::Registry;
-use crate::network::nft::{self, Egress, MachineNet};
-use crate::network::{self, proxy, setup};
+use crate::network::fabric::Fabric;
+use crate::network::setup;
 use crate::{disk, files, usage};
 use runsc::{Boot, Runsc};
 
@@ -37,38 +36,13 @@ pub struct Options {
     pub data_dir: PathBuf,
     /// The cap on each machine's writes outside home.
     pub overlay_bytes: u64,
-    pub dns: Vec<Ipv4Addr>,
-}
-
-struct Net {
-    slot: u32,
-    egress: Egress,
-    domains: Vec<String>,
-}
-
-impl Net {
-    fn of(machine: Machine<'_>) -> Net {
-        let (egress, domains) = match &machine.spec.network {
-            NetworkPolicy::Public => (Egress::Public, vec![]),
-            NetworkPolicy::Allow { domains } => (Egress::Allow, domains.clone()),
-            NetworkPolicy::None => (Egress::None, vec![]),
-        };
-        Net {
-            slot: machine.slot,
-            egress,
-            domains,
-        }
-    }
 }
 
 pub struct Gvisor {
     opts: Options,
     runsc: Runsc,
     registry: Registry,
-    nets: Mutex<HashMap<String, Net>>,
-    /// Serializes rendering and applying the ruleset.
-    firewall: tokio::sync::Mutex<()>,
-    allowed: proxy::Allowed,
+    fabric: Arc<Fabric>,
 }
 
 fn internal(context: &str) -> impl Fn(std::io::Error) -> RuntimeError + '_ {
@@ -76,7 +50,7 @@ fn internal(context: &str) -> impl Fn(std::io::Error) -> RuntimeError + '_ {
 }
 
 impl Gvisor {
-    pub async fn new(opts: Options) -> anyhow::Result<Gvisor> {
+    pub async fn new(opts: Options, fabric: Arc<Fabric>) -> anyhow::Result<Gvisor> {
         let runsc = Runsc::new(&opts.state_dir)?;
         let registry = Registry::new(opts.data_dir.join("images"))?;
         for dir in ["machines", "checkpoints"] {
@@ -87,9 +61,7 @@ impl Gvisor {
             opts,
             runsc,
             registry,
-            nets: Mutex::default(),
-            firewall: tokio::sync::Mutex::default(),
-            allowed: proxy::Allowed::default(),
+            fabric,
         })
     }
 
@@ -107,57 +79,6 @@ impl Gvisor {
 
     fn cgroup(id: &str) -> String {
         format!("/machined/{id}")
-    }
-
-    /// Records the machine's policy and applies the whole ruleset.
-    async fn track(&self, machine: Machine<'_>) -> Result<()> {
-        self.nets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(machine.spec.id.clone(), Net::of(machine));
-        self.apply_firewall().await
-    }
-
-    async fn untrack(&self, id: &str) -> Result<()> {
-        self.nets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
-        self.apply_firewall().await
-    }
-
-    async fn apply_firewall(&self) -> Result<()> {
-        let _guard = self.firewall.lock().await;
-        let (machines, allowed): (Vec<MachineNet>, HashMap<Ipv4Addr, Vec<String>>) = {
-            let nets = self.nets.lock().unwrap_or_else(|e| e.into_inner());
-            let machines = nets
-                .values()
-                .map(|n| MachineNet {
-                    ip: network::ip(n.slot),
-                    veth: network::host_veth(n.slot),
-                    egress: n.egress,
-                })
-                .collect();
-            let allowed = nets
-                .values()
-                .filter(|n| n.egress == Egress::Allow)
-                .map(|n| (network::ip(n.slot), n.domains.clone()))
-                .collect();
-            (machines, allowed)
-        };
-        let host_addrs = setup::host_addrs()
-            .await
-            .map_err(|e| RuntimeError::internal(format!("reading host addresses: {e:#}")))?;
-        let rules = nft::render(&nft::Ruleset {
-            host_addrs: &host_addrs,
-            resolvers: &self.opts.dns,
-            machines: &machines,
-        });
-        setup::apply(&rules)
-            .await
-            .map_err(|e| RuntimeError::internal(format!("applying the firewall: {e:#}")))?;
-        *self.allowed.write().unwrap_or_else(|e| e.into_inner()) = allowed;
-        Ok(())
     }
 
     /// The home disk, made once with its quota.
@@ -195,7 +116,7 @@ impl Gvisor {
         let home = self.home(machine).await?;
         std::fs::create_dir_all(self.machine_dir(id).join("overlay"))
             .map_err(internal("making the overlay dir"))?;
-        self.track(machine).await?;
+        self.fabric.track(machine).await?;
         setup::attach(id, machine.slot)
             .await
             .map_err(|e| RuntimeError::internal(format!("setting up the network: {e:#}")))?;
@@ -203,8 +124,8 @@ impl Gvisor {
         files::private_dir(&bundle).map_err(internal("making the bundle"))?;
         let resolv_conf = bundle.join("resolv.conf");
         let resolvers: String = self
-            .opts
-            .dns
+            .fabric
+            .dns()
             .iter()
             .map(|r| format!("nameserver {r}\n"))
             .collect();
@@ -282,19 +203,7 @@ impl Runtime for Gvisor {
     }
 
     async fn adopt(&self, machines: &[Machine<'_>]) -> Result<()> {
-        setup::bridge()
-            .await
-            .map_err(|e| RuntimeError::internal(format!("setting up the bridge: {e:#}")))?;
-        {
-            let mut nets = self.nets.lock().unwrap_or_else(|e| e.into_inner());
-            for m in machines {
-                nets.insert(m.spec.id.clone(), Net::of(*m));
-            }
-        }
-        self.apply_firewall().await?;
-        proxy::start(self.allowed.clone())
-            .await
-            .map_err(|e| RuntimeError::internal(format!("starting the SNI proxy: {e:#}")))
+        self.fabric.adopt(machines).await
     }
 
     async fn create(&self, machine: Machine<'_>) -> Result<()> {
@@ -405,7 +314,7 @@ impl Runtime for Gvisor {
         self.remove_sandbox(id).await;
         self.drop_checkpoint(machine).await?;
         setup::detach(id, slot).await;
-        self.untrack(id).await?;
+        self.fabric.untrack(id).await?;
         let dir = self.machine_dir(id);
         disk::clear_quota(&dir.join("home"), slot).await;
         for path in [dir, self.bundle_dir(id)] {
@@ -463,7 +372,7 @@ impl Runtime for Gvisor {
         };
         let mut out = Vec::new();
         for c in listed.into_iter().filter(|c| c.status == "running") {
-            let (memory_bytes, cpu_total_ms) = match cgroup_stats(&c.id) {
+            let (memory_bytes, cpu_total_ms) = match usage::cgroup_stats(&Self::cgroup(&c.id)) {
                 Some(stats) => stats,
                 None => self.runsc.stats(&c.id).await.unwrap_or((0, 0)),
             };
@@ -486,19 +395,4 @@ impl Runtime for Gvisor {
             .await
             .unwrap_or(0)
     }
-}
-
-/// Memory and CPU (ms) from the sandbox's cgroup v2 files.
-fn cgroup_stats(id: &str) -> Option<(u64, u64)> {
-    let dir = Path::new("/sys/fs/cgroup").join(Gvisor::cgroup(id).trim_start_matches('/'));
-    let memory = std::fs::read_to_string(dir.join("memory.current"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    let cpu = std::fs::read_to_string(dir.join("cpu.stat")).ok()?;
-    let usec: u64 = cpu
-        .lines()
-        .find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse().ok())?;
-    Some((memory, usec / 1000))
 }

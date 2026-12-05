@@ -65,6 +65,23 @@ pub fn read_host(data_dir: &Path) -> HostStats {
     }
 }
 
+/// Memory and CPU time (ms) from a cgroup v2 group's files (`cgroup` from the root, like
+/// `/machined/<id>`).
+#[cfg(target_os = "linux")]
+pub fn cgroup_stats(cgroup: &str) -> Option<(u64, u64)> {
+    let dir = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
+    let memory = std::fs::read_to_string(dir.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let cpu = std::fs::read_to_string(dir.join("cpu.stat")).ok()?;
+    let usec: u64 = cpu
+        .lines()
+        .find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse().ok())?;
+    Some((memory, usec / 1000))
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn meminfo_kib(meminfo: &str, key: &str) -> u64 {
     meminfo

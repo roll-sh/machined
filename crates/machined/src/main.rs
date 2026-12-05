@@ -91,12 +91,15 @@ async fn gvisor(
     dns: Vec<std::net::Ipv4Addr>,
 ) -> anyhow::Result<()> {
     machined::disk::require_encrypted(&config.data_dir, allow_unencrypted)?;
-    let runtime = runtime::gvisor::Gvisor::new(runtime::gvisor::Options {
-        state_dir: config.state_dir.clone(),
-        data_dir: config.data_dir.clone(),
-        overlay_bytes: overlay_mb << 20,
-        dns,
-    })
+    let fabric = Arc::new(machined::network::fabric::Fabric::new(dns));
+    let runtime = runtime::gvisor::Gvisor::new(
+        runtime::gvisor::Options {
+            state_dir: config.state_dir.clone(),
+            data_dir: config.data_dir.clone(),
+            overlay_bytes: overlay_mb << 20,
+        },
+        fabric,
+    )
     .await?;
     machined::run(config, Arc::new(runtime)).await
 }
