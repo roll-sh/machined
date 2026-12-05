@@ -1,0 +1,411 @@
+//! Where a VM's files live, and the command lines and config that boot it. No I/O.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+use machined_init::{CONFIG_SERIAL, GuestConfig, HOME_SERIAL, ROOT_SERIAL, SCRATCH_SERIAL};
+
+use crate::bundle::{self, GID, UID};
+use crate::image::ImageConfig;
+use crate::network;
+use crate::runtime::{Machine, VM_OVERHEAD_MIB};
+
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub state: PathBuf,
+    pub data: PathBuf,
+}
+
+impl Layout {
+    /// Cloud Hypervisor's options are comma-separated `key=value` lists, so no path may hold
+    /// a comma or an `=`; machine ids can't, and the dirs are checked here once.
+    pub fn new(state: PathBuf, data: PathBuf) -> Result<Layout, String> {
+        for dir in [&state, &data] {
+            let s = dir.to_string_lossy();
+            if s.contains(',') || s.contains('=') {
+                return Err(format!(
+                    "{s}: Cloud Hypervisor can't take a path with a comma or ="
+                ));
+            }
+        }
+        Ok(Layout { state, data })
+    }
+
+    /// Per machine, in the state dir (0700): the config disk, API socket, pid and console.
+    pub fn vm_dir(&self, id: &str) -> PathBuf {
+        self.state.join("vm").join(id)
+    }
+
+    pub fn config_disk(&self, id: &str) -> PathBuf {
+        self.vm_dir(id).join("config.img")
+    }
+
+    pub fn api_socket(&self, id: &str) -> PathBuf {
+        self.vm_dir(id).join("api.sock")
+    }
+
+    pub fn pid_file(&self, id: &str) -> PathBuf {
+        self.vm_dir(id).join("pid")
+    }
+
+    /// The guest's own output (its console). It may print anything, env values included.
+    pub fn console(&self, id: &str) -> PathBuf {
+        self.vm_dir(id).join("console.log")
+    }
+
+    pub fn logs(&self) -> PathBuf {
+        self.state.join("vm-logs")
+    }
+
+    /// The VMM's log: errors come from here, never from the console.
+    pub fn log(&self, id: &str) -> PathBuf {
+        self.logs().join(format!("{id}.log"))
+    }
+
+    pub fn machine_dir(&self, id: &str) -> PathBuf {
+        self.data.join("machines").join(id)
+    }
+
+    pub fn home_disk(&self, id: &str) -> PathBuf {
+        self.machine_dir(id).join("home.ext4")
+    }
+
+    pub fn scratch_disk(&self, id: &str) -> PathBuf {
+        self.machine_dir(id).join("scratch.ext4")
+    }
+
+    pub fn snapshot(&self, id: &str) -> PathBuf {
+        self.data.join("checkpoints").join(id)
+    }
+
+    pub fn initramfs(&self) -> PathBuf {
+        self.data.join("vm").join("initramfs.cpio")
+    }
+}
+
+/// `/machined/<id>`: the VMM's cgroup, capped at the VM's memory plus [`VM_OVERHEAD_MIB`].
+pub fn cgroup(id: &str) -> String {
+    format!("/machined/{id}")
+}
+
+pub fn memory_max(machine: Machine<'_>) -> u64 {
+    (machine.spec.size.memory_mb + VM_OVERHEAD_MIB) << 20
+}
+
+/// The guest kernel's command line: the console, no reboot loop on a panic (the VMM exits on
+/// a reset), and the network from the slot (`ip=`, which the kernel sets up itself; the
+/// resolvers land in `/proc/net/pnp`, which init copies to resolv.conf).
+pub fn kernel_cmdline(slot: u32, dns: &[Ipv4Addr]) -> String {
+    let mask = Ipv4Addr::from(u32::MAX << (32 - u32::from(network::PREFIX)));
+    let mut ip = format!(
+        "ip={}::{}:{mask}::eth0:off",
+        network::ip(slot),
+        network::GATEWAY
+    );
+    for resolver in dns.iter().take(2) {
+        ip.push_str(&format!(":{resolver}"));
+    }
+    format!("console=hvc0 quiet panic=-1 {ip}")
+}
+
+pub struct Boot<'a> {
+    pub layout: &'a Layout,
+    pub machine: Machine<'a>,
+    pub kernel: &'a Path,
+    pub rootfs_image: &'a Path,
+    pub dns: &'a [Ipv4Addr],
+}
+
+fn path(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// What every VMM is started with: its API socket and its own log.
+fn vmm_args(layout: &Layout, id: &str) -> Vec<String> {
+    vec![
+        "--api-socket".into(),
+        format!("path={}", path(&layout.api_socket(id))),
+        "--log-file".into(),
+        path(&layout.log(id)),
+    ]
+}
+
+/// `cloud-hypervisor` arguments for a cold boot. Nothing here is secret: env values are on the
+/// config disk only, never on a command line.
+pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
+    let (layout, spec, slot) = (boot.layout, boot.machine.spec, boot.machine.slot);
+    let id = spec.id.as_str();
+    let mut args = vmm_args(layout, id);
+    let disk = |p: &Path, serial: &str, readonly: bool| {
+        let ro = if readonly { ",readonly=on" } else { "" };
+        format!("path={}{ro},serial={serial}", path(p))
+    };
+    args.extend([
+        "--kernel".into(),
+        path(boot.kernel),
+        "--initramfs".into(),
+        path(&layout.initramfs()),
+        "--cmdline".into(),
+        kernel_cmdline(slot, boot.dns),
+        "--cpus".into(),
+        format!("boot={}", spec.size.vcpus),
+        "--memory".into(),
+        format!("size={}M", spec.size.memory_mb),
+        "--disk".into(),
+        disk(boot.rootfs_image, ROOT_SERIAL, true),
+        disk(&layout.scratch_disk(id), SCRATCH_SERIAL, false),
+        disk(&layout.home_disk(id), HOME_SERIAL, false),
+        disk(&layout.config_disk(id), CONFIG_SERIAL, true),
+        "--net".into(),
+        format!("tap={},mac={}", network::tap(slot), network::mac(slot)),
+        "--console".into(),
+        format!("file={}", path(&layout.console(id))),
+        "--serial".into(),
+        "off".into(),
+        "--rng".into(),
+        "src=/dev/urandom".into(),
+        "--guest-reset-action".into(),
+        "exit-vmm".into(),
+    ]);
+    args
+}
+
+/// `cloud-hypervisor` arguments to restore a snapshot: the VM's config (disks, TAP, sizes)
+/// comes from the snapshot itself; it's resumed through the API once restored.
+pub fn restore_args(layout: &Layout, id: &str) -> Vec<String> {
+    let mut args = vmm_args(layout, id);
+    args.extend([
+        "--restore".into(),
+        format!("source_url=file://{}", path(&layout.snapshot(id))),
+    ]);
+    args
+}
+
+/// What the guest's init runs: the image's or the spec's command, as uid 1000, with the same
+/// env a sandbox gets.
+pub fn guest_config(machine: Machine<'_>, image: &ImageConfig) -> Result<GuestConfig, String> {
+    let spec = machine.spec;
+    Ok(GuestConfig {
+        hostname: spec.id.clone(),
+        home: spec.home.clone(),
+        uid: UID,
+        gid: GID,
+        command: bundle::args(spec, image)?,
+        env: bundle::env_pairs(spec, image),
+    })
+}
+
+/// Writes the config disk, 0600 in the machine's private dir in the state dir: the only file
+/// on the host that holds the VM's env values.
+pub fn write_config_disk(layout: &Layout, id: &str, config: &GuestConfig) -> std::io::Result<()> {
+    let disk = machined_init::encode(config).map_err(std::io::Error::other)?;
+    crate::files::private_dir(&layout.state.join("vm"))?;
+    crate::files::private_dir(&layout.vm_dir(id))?;
+    crate::files::write_private(&layout.config_disk(id), &disk)
+}
+
+/// How big the read-only ext4 of an image's rootfs is, from the bytes its files take and how
+/// many entries it has: room for ext4's own metadata and an inode for every entry.
+pub fn rootfs_image_size(used_bytes: u64, entries: u64) -> (u64, u64) {
+    let inodes = entries + entries / 4 + 1024;
+    let bytes = used_bytes + used_bytes / 8 + inodes * 256 + (64 << 20);
+    (bytes.next_multiple_of(1 << 20), inodes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use std::os::unix::fs::PermissionsExt;
+
+    use machined_proto::{Env, MachineSpec, NetworkPolicy, Size, Tier};
+
+    use super::*;
+
+    const SECRET: &str = "s3cr3t-vm-env";
+
+    fn spec() -> MachineSpec {
+        MachineSpec {
+            id: "m_vm".into(),
+            image: "alpine@sha256:00".into(),
+            size: Size {
+                vcpus: 2,
+                memory_mb: 4096,
+                disk_gb: 8,
+            },
+            tier: Tier::Vm,
+            env: Env(BTreeMap::from([("TOKEN".into(), SECRET.into())])),
+            command: vec!["/bin/sh".into(), "-c".into(), "sleep 1".into()],
+            home: "/home/roll".into(),
+            metadata: BTreeMap::new(),
+            network: NetworkPolicy::Public,
+        }
+    }
+
+    fn layout() -> Layout {
+        Layout::new("/var/lib/machined".into(), "/srv/machined".into()).unwrap()
+    }
+
+    fn value_after<'a>(args: &'a [String], flag: &str) -> &'a str {
+        let i = args.iter().position(|a| a == flag).unwrap();
+        &args[i + 1]
+    }
+
+    #[test]
+    fn boot_args_size_the_vm_and_attach_its_disks_and_tap() {
+        let (layout, spec) = (layout(), spec());
+        let args = boot_args(&Boot {
+            layout: &layout,
+            machine: Machine {
+                spec: &spec,
+                slot: 258,
+            },
+            kernel: Path::new("/usr/local/lib/machined/vmlinux"),
+            rootfs_image: Path::new("/srv/machined/images/ab/rootfs.ext4"),
+            dns: &[Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)],
+        });
+        assert_eq!(value_after(&args, "--cpus"), "boot=2");
+        assert_eq!(value_after(&args, "--memory"), "size=4096M");
+        assert_eq!(
+            value_after(&args, "--api-socket"),
+            "path=/var/lib/machined/vm/m_vm/api.sock"
+        );
+        assert_eq!(
+            value_after(&args, "--log-file"),
+            "/var/lib/machined/vm-logs/m_vm.log"
+        );
+        assert_eq!(
+            value_after(&args, "--kernel"),
+            "/usr/local/lib/machined/vmlinux"
+        );
+        assert_eq!(
+            value_after(&args, "--initramfs"),
+            "/srv/machined/vm/initramfs.cpio"
+        );
+        assert_eq!(
+            value_after(&args, "--cmdline"),
+            "console=hvc0 quiet panic=-1 \
+             ip=10.200.1.2::10.200.0.1:255.255.0.0::eth0:off:1.1.1.1:8.8.8.8"
+        );
+        let i = args.iter().position(|a| a == "--disk").unwrap();
+        assert_eq!(
+            args[i + 1..i + 5],
+            [
+                "path=/srv/machined/images/ab/rootfs.ext4,readonly=on,serial=machined-root",
+                "path=/srv/machined/machines/m_vm/scratch.ext4,serial=machined-scratch",
+                "path=/srv/machined/machines/m_vm/home.ext4,serial=machined-home",
+                "path=/var/lib/machined/vm/m_vm/config.img,readonly=on,serial=machined-config",
+            ]
+        );
+        assert_eq!(
+            value_after(&args, "--net"),
+            "tap=mt258,mac=52:54:0a:c8:01:02"
+        );
+        assert_eq!(
+            value_after(&args, "--console"),
+            "file=/var/lib/machined/vm/m_vm/console.log"
+        );
+        assert_eq!(value_after(&args, "--guest-reset-action"), "exit-vmm");
+        // Env values never go on a command line (ps shows it to every user on the host).
+        assert!(!args.join(" ").contains(SECRET));
+    }
+
+    #[test]
+    fn restore_args_take_everything_from_the_snapshot() {
+        assert_eq!(
+            restore_args(&layout(), "m_vm"),
+            [
+                "--api-socket",
+                "path=/var/lib/machined/vm/m_vm/api.sock",
+                "--log-file",
+                "/var/lib/machined/vm-logs/m_vm.log",
+                "--restore",
+                "source_url=file:///srv/machined/checkpoints/m_vm",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cmdline_takes_up_to_two_resolvers() {
+        assert!(
+            kernel_cmdline(2, &[]).ends_with("ip=10.200.0.2::10.200.0.1:255.255.0.0::eth0:off")
+        );
+        let three = [Ipv4Addr::new(1, 1, 1, 1); 3];
+        assert!(kernel_cmdline(2, &three).ends_with(":off:1.1.1.1:1.1.1.1"));
+    }
+
+    #[test]
+    fn env_values_go_only_on_the_config_disk_in_the_state_dir() {
+        let (layout, spec) = (layout(), spec());
+        let image = ImageConfig {
+            entrypoint: None,
+            cmd: Some(vec!["/bin/true".into()]),
+            env: Some(vec!["PATH=/opt/bin".into()]),
+        };
+        let config = guest_config(
+            Machine {
+                spec: &spec,
+                slot: 2,
+            },
+            &image,
+        )
+        .unwrap();
+        assert_eq!(config.command, ["/bin/sh", "-c", "sleep 1"]);
+        assert_eq!((config.uid, config.gid), (1000, 1000));
+        assert!(config.env.contains(&("TOKEN".into(), SECRET.into())));
+        assert!(config.env.contains(&("HOME".into(), "/home/roll".into())));
+        assert!(!format!("{config:?}").contains(SECRET));
+        // The only file that holds it is in the state dir; disks in the data dir don't.
+        assert!(layout.config_disk("m_vm").starts_with(&layout.state));
+        for disk in [layout.home_disk("m_vm"), layout.scratch_disk("m_vm")] {
+            assert!(disk.starts_with(&layout.data));
+        }
+
+        // Written for real: 0600 in a 0700 dir under the state dir, and nowhere else.
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("state"), dir.path().join("data")).unwrap();
+        std::fs::create_dir_all(&layout.data).unwrap();
+        write_config_disk(&layout, "m_vm", &config).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&layout.config_disk("m_vm")), 0o600);
+        assert_eq!(mode(&layout.vm_dir("m_vm")), 0o700);
+        let holding: Vec<PathBuf> = walk(dir.path())
+            .into_iter()
+            .filter(|f| {
+                let bytes = std::fs::read(f).unwrap();
+                bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes())
+            })
+            .collect();
+        assert_eq!(holding, [layout.config_disk("m_vm")]);
+        let disk = std::fs::read(layout.config_disk("m_vm")).unwrap();
+        assert_eq!(machined_init::decode(&disk).unwrap(), config);
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(walk(&path));
+            } else {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    #[test]
+    fn paths_cloud_hypervisor_would_misparse_are_refused() {
+        assert!(Layout::new("/var/lib/a,b".into(), "/srv".into()).is_err());
+        assert!(Layout::new("/var/lib".into(), "/srv/x=y".into()).is_err());
+    }
+
+    #[test]
+    fn the_rootfs_image_has_room_for_its_files_and_inodes() {
+        let (bytes, inodes) = rootfs_image_size(100 << 20, 5000);
+        assert!(bytes >= (100 << 20) + (64 << 20));
+        assert_eq!(bytes % (1 << 20), 0);
+        assert!(inodes > 5000);
+    }
+}

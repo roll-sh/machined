@@ -1,0 +1,676 @@
+//! The VM tier on Linux: one `cloud-hypervisor` process per running VM, in its own cgroup and
+//! session (it outlives a machined restart, which finds it again by its API socket).
+
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use machined_proto::{ErrorCode, RuntimeKind, Tier};
+use tracing::{info, warn};
+
+use super::api::{Api, VmState};
+use super::layout::{self, Boot, Layout};
+use super::{cpio, snapshot};
+use crate::image::registry::{Pulled, Registry};
+use crate::network::fabric::Fabric;
+use crate::network::setup;
+use crate::runtime::{HostStats, Machine, Observed, Result, Runtime, RuntimeError, SandboxUsage};
+use crate::{files, usage};
+
+const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// After the power button: the guest's init gives the command 10 s, then powers off.
+const STOP_TIMEOUT: Duration = Duration::from_secs(25);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(600);
+const API: Duration = Duration::from_secs(10);
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+pub struct Options {
+    pub state_dir: PathBuf,
+    pub data_dir: PathBuf,
+    /// The cap on each VM's writes outside home (its scratch disk).
+    pub overlay_bytes: u64,
+    /// `cloud-hypervisor`.
+    pub binary: PathBuf,
+    /// The guest kernel (`vmlinux` on x86_64, `Image` on aarch64).
+    pub kernel: PathBuf,
+    /// `machined-init`, a static Linux binary: the guest's PID 1.
+    pub init: PathBuf,
+}
+
+pub struct CloudHv {
+    opts: Options,
+    layout: Layout,
+    registry: Arc<Registry>,
+    fabric: Arc<Fabric>,
+    /// One build at a time per image's ext4.
+    images: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+fn internal(context: &str) -> impl Fn(std::io::Error) -> RuntimeError + '_ {
+    move |e| RuntimeError::internal(format!("{context}: {e}"))
+}
+
+impl CloudHv {
+    /// Why this host can't run the VM tier, if it can't.
+    pub fn unavailable(opts: &Options) -> Option<String> {
+        if !Path::new("/dev/kvm").exists() {
+            return Some("there's no /dev/kvm".into());
+        }
+        for (what, path) in [
+            ("cloud-hypervisor", &opts.binary),
+            ("the guest kernel", &opts.kernel),
+            ("machined-init", &opts.init),
+        ] {
+            if !path.is_file() {
+                return Some(format!("{what} isn't at {}", path.display()));
+            }
+        }
+        let on_path = |name: &str| {
+            std::env::var_os("PATH")
+                .is_some_and(|p| std::env::split_paths(&p).any(|dir| dir.join(name).is_file()))
+        };
+        if !on_path("mkfs.ext4") {
+            return Some("mkfs.ext4 isn't on PATH (e2fsprogs)".into());
+        }
+        None
+    }
+
+    pub async fn new(
+        opts: Options,
+        fabric: Arc<Fabric>,
+        registry: Arc<Registry>,
+    ) -> anyhow::Result<CloudHv> {
+        let layout = Layout::new(opts.state_dir.clone(), opts.data_dir.clone())
+            .map_err(anyhow::Error::msg)?;
+        for dir in ["machines", "checkpoints", "vm"] {
+            std::fs::create_dir_all(opts.data_dir.join(dir))?;
+        }
+        files::private_dir(&opts.state_dir.join("vm"))?;
+        files::private_dir(&layout.logs())?;
+        // The initramfs is rebuilt from the installed init at every start.
+        let init = std::fs::read(&opts.init)?;
+        let initramfs = layout.initramfs();
+        let tmp = initramfs.with_extension("tmp");
+        std::fs::write(&tmp, cpio::initramfs(&init))?;
+        std::fs::rename(&tmp, &initramfs)?;
+        info!(kernel = %opts.kernel.display(), "the vm tier is on");
+        Ok(CloudHv {
+            opts,
+            layout,
+            registry,
+            fabric,
+            images: Mutex::default(),
+        })
+    }
+
+    fn api(&self, id: &str) -> Api {
+        Api::new(&self.layout.api_socket(id))
+    }
+
+    /// The VM's state, or `None` when no VMM answers.
+    async fn state(&self, id: &str) -> Option<VmState> {
+        self.api(id).state(API).await.ok()
+    }
+
+    /// The image's rootfs as a read-only ext4, built once per digest.
+    async fn rootfs_image(&self, pulled: &Pulled) -> Result<PathBuf> {
+        let image = pulled.rootfs.with_file_name("rootfs.ext4");
+        let lock = {
+            let mut images = self.images.lock().unwrap_or_else(|e| e.into_inner());
+            images.entry(image.clone()).or_default().clone()
+        };
+        let _guard = lock.lock().await;
+        if image.is_file() {
+            return Ok(image);
+        }
+        let rootfs = pulled.rootfs.clone();
+        let (used, entries) = tokio::task::spawn_blocking(move || count(&rootfs))
+            .await
+            .map_err(|e| RuntimeError::internal(e.to_string()))?;
+        let (bytes, inodes) = layout::rootfs_image_size(used, entries);
+        let tmp = image.with_extension(format!("{}.tmp", fastrand::u64(..)));
+        let result = async {
+            sparse(&tmp, bytes)?;
+            mkfs(
+                &tmp,
+                &[
+                    "-O",
+                    "^has_journal",
+                    "-N",
+                    &inodes.to_string(),
+                    "-L",
+                    "machined-root",
+                    "-d",
+                    &pulled.rootfs.to_string_lossy(),
+                ],
+            )
+            .await?;
+            std::fs::rename(&tmp, &image).map_err(internal("storing the rootfs image"))
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(RuntimeError::new(
+                ErrorCode::Image,
+                format!("building the image's disk: {e}"),
+            ));
+        }
+        info!(image = %image.display(), mib = bytes >> 20, "built a rootfs disk");
+        Ok(image)
+    }
+
+    /// The home disk, made once: a sparse ext4 of `disk_gb`, its root owned by the machine's
+    /// user.
+    async fn home_disk(&self, machine: Machine<'_>) -> Result<()> {
+        let disk = self.layout.home_disk(&machine.spec.id);
+        if disk.is_file() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(self.layout.machine_dir(&machine.spec.id))
+            .map_err(internal("making the machine's dir"))?;
+        let tmp = disk.with_extension("tmp");
+        let owner = format!(
+            "root_owner={}:{},lazy_itable_init=1,lazy_journal_init=1",
+            crate::bundle::UID,
+            crate::bundle::GID
+        );
+        let result = async {
+            sparse(&tmp, u64::from(machine.spec.size.disk_gb) << 30)?;
+            mkfs(&tmp, &["-L", "machined-home", "-E", &owner]).await?;
+            std::fs::rename(&tmp, &disk).map_err(internal("storing the home disk"))
+        }
+        .await;
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// A fresh scratch disk (the overlay's upper layer): every cold boot starts from the image.
+    async fn scratch_disk(&self, id: &str) -> Result<()> {
+        let disk = self.layout.scratch_disk(id);
+        let _ = std::fs::remove_file(&disk);
+        sparse(&disk, self.opts.overlay_bytes)?;
+        mkfs(
+            &disk,
+            &[
+                "-L",
+                "machined-scratch",
+                "-E",
+                "lazy_itable_init=1,lazy_journal_init=1",
+            ],
+        )
+        .await
+    }
+
+    /// Makes the disks, the config disk and the network, then boots the VM.
+    async fn boot(&self, machine: Machine<'_>) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        self.end_vmm(id).await;
+        let pulled = self.registry.pull(&machine.spec.image).await?;
+        let rootfs = self.rootfs_image(&pulled).await?;
+        self.home_disk(machine).await?;
+        self.scratch_disk(id).await?;
+        let config = layout::guest_config(machine, &pulled.config)
+            .map_err(|e| RuntimeError::new(ErrorCode::Image, e))?;
+        layout::write_config_disk(&self.layout, id, &config)
+            .map_err(internal("writing the config disk"))?;
+        self.fabric.track(machine).await?;
+        setup::tap_up(machine.slot)
+            .await
+            .map_err(|e| RuntimeError::internal(format!("setting up the TAP: {e:#}")))?;
+        let args = layout::boot_args(&Boot {
+            layout: &self.layout,
+            machine,
+            kernel: &self.opts.kernel,
+            rootfs_image: &rootfs,
+            dns: self.fabric.dns(),
+        });
+        let result = async {
+            match self.spawn(machine, &args).await? {
+                VmState::Running => Ok(()),
+                state => Err(RuntimeError::internal(format!(
+                    "the VM is {state:?} after booting"
+                ))),
+            }
+        }
+        .await;
+        if result.is_err() {
+            self.end_vmm(id).await;
+        }
+        result
+    }
+
+    /// Starts `cloud-hypervisor` in the VM's cgroup and its own session, and waits for its API.
+    async fn spawn(&self, machine: Machine<'_>, args: &[String]) -> Result<VmState> {
+        let id = machine.spec.id.as_str();
+        files::private_dir(&self.layout.vm_dir(id)).map_err(internal("making the VM's dir"))?;
+        let _ = std::fs::remove_file(self.layout.api_socket(id));
+        let log_path = self.layout.log(id);
+        let _ = std::fs::remove_file(&log_path);
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(internal("opening the VMM's log"))?;
+        let procs = cgroup_prepare(id, layout::memory_max(machine))?;
+        let procs_fd = procs.as_raw_fd();
+        let mut command = std::process::Command::new(&self.opts.binary);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(internal("the VMM's log"))?)
+            .stderr(log);
+        // SAFETY: only async-signal-safe calls between fork and exec: its own session (so it
+        // outlives machined), then into its cgroup before it allocates guest memory.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 || libc::write(procs_fd, b"0".as_ptr().cast(), 1) != 1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = tokio::process::Command::from(command)
+            .spawn()
+            .map_err(internal("starting cloud-hypervisor"))?;
+        drop(procs);
+        let pid = child.id().unwrap_or(0);
+        files::write_private(&self.layout.pid_file(id), pid.to_string().as_bytes())
+            .map_err(internal("writing the VMM's pid"))?;
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        let state = loop {
+            if let Ok(Some(_)) = child.try_wait() {
+                return Err(self.vmm_error(id, "cloud-hypervisor exited"));
+            }
+            if let Some(state) = self.state(id).await {
+                break state;
+            }
+            if Instant::now() > deadline {
+                return Err(self.vmm_error(id, "cloud-hypervisor didn't answer in time"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // Reap it whenever it exits; a machined restart leaves that to init.
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        Ok(state)
+    }
+
+    /// An error from the VMM's own log (never the guest's console).
+    fn vmm_error(&self, id: &str, what: &str) -> RuntimeError {
+        RuntimeError::internal(format!("{what}: {}", last_error(&self.layout.log(id))))
+    }
+
+    /// The VMM's pid, if it's still the VMM this machine's API socket belongs to.
+    fn vmm_pid(&self, id: &str) -> Option<i32> {
+        let pid: i32 = std::fs::read_to_string(self.layout.pid_file(id))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let socket = self.layout.api_socket(id);
+        let ours = String::from_utf8_lossy(&cmdline).contains(&*socket.to_string_lossy());
+        (ours && !zombie(pid)).then_some(pid)
+    }
+
+    /// Waits up to `limit` for the VMM to exit.
+    async fn exited_within(&self, id: &str, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if self.vmm_pid(id).is_none() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.vmm_pid(id).is_none()
+    }
+
+    /// Kills the VMM if there is one, and takes down what a running VM holds (TAP, cgroup,
+    /// socket). Disks, the config disk and snapshots stay.
+    async fn end_vmm(&self, id: &str) {
+        if let Some(pid) = self.vmm_pid(id) {
+            // SAFETY: a plain syscall on a pid checked to be this machine's VMM.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            if !self.exited_within(id, Duration::from_secs(5)).await {
+                warn!(machine = id, pid, "the VMM didn't exit after SIGKILL");
+            }
+        }
+        self.release(id).await;
+    }
+
+    async fn release(&self, id: &str) {
+        for path in [self.layout.api_socket(id), self.layout.pid_file(id)] {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir(
+            Path::new(CGROUP_ROOT).join(layout::cgroup(id).trim_start_matches('/')),
+        );
+    }
+
+    async fn release_net(&self, slot: u32) {
+        setup::tap_down(slot).await;
+    }
+}
+
+impl Runtime for CloudHv {
+    /// Facts name the runtime of the shared tier ([`super::super::tiered::Tiered`] asks that
+    /// one); a host's VMs show in `facts.tiers`, not here.
+    fn kind(&self) -> RuntimeKind {
+        RuntimeKind::Gvisor
+    }
+
+    fn tiers(&self) -> Vec<Tier> {
+        vec![Tier::Vm]
+    }
+
+    async fn adopt(&self, machines: &[Machine<'_>]) -> Result<()> {
+        self.fabric.adopt(machines).await
+    }
+
+    async fn create(&self, machine: Machine<'_>) -> Result<()> {
+        self.boot(machine).await
+    }
+
+    async fn start(&self, machine: Machine<'_>) -> Result<()> {
+        self.boot(machine).await
+    }
+
+    /// The ACPI power button (the guest's init stops the command, then powers off), then
+    /// SIGKILL if the VM is still there.
+    async fn stop(&self, machine: Machine<'_>) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        if self.vmm_pid(id).is_some() {
+            if let Err(e) = self.api(id).put("vm.power-button", None, API).await {
+                warn!(machine = id, error = %e, "the power button");
+            }
+            if !self.exited_within(id, STOP_TIMEOUT).await {
+                warn!(machine = id, "the VM didn't power off; killing its VMM");
+            }
+        }
+        self.end_vmm(id).await;
+        self.release_net(machine.slot).await;
+        Ok(())
+    }
+
+    /// Pause, snapshot to the checkpoints dir, end the VMM, then mark the snapshot complete.
+    /// A failed snapshot resumes the VM.
+    async fn checkpoint(&self, machine: Machine<'_>) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        let api = self.api(id);
+        if self.state(id).await != Some(VmState::Running) {
+            return Err(RuntimeError::internal("no running VM to snapshot"));
+        }
+        let dir = self.layout.snapshot(id);
+        snapshot::begin(&dir).map_err(internal("making the snapshot dir"))?;
+        let taken = async {
+            api.put("vm.pause", None, API).await?;
+            let url = serde_json::json!({ "destination_url": format!("file://{}", dir.display()) });
+            api.put("vm.snapshot", Some(&url), SNAPSHOT_TIMEOUT).await?;
+            Ok::<_, String>(())
+        }
+        .await;
+        if let Err(e) = taken {
+            let _ = snapshot::drop(&dir);
+            if let Err(resume) = api.put("vm.resume", None, API).await {
+                warn!(machine = id, error = %resume, "resuming after a failed snapshot");
+            }
+            return Err(self.vmm_error(id, &format!("snapshot: {e}")));
+        }
+        if let Err(e) = api.put("vmm.shutdown", None, API).await {
+            warn!(machine = id, error = %e, "shutting the VMM down after its snapshot");
+        }
+        if !self.exited_within(id, Duration::from_secs(10)).await {
+            warn!(
+                machine = id,
+                "the VMM didn't exit after its snapshot; killing it"
+            );
+        }
+        self.end_vmm(id).await;
+        self.release_net(machine.slot).await;
+        snapshot::seal(&dir).map_err(internal("marking the snapshot"))
+    }
+
+    /// Restores the snapshot into a new VMM and resumes it; the snapshot is dropped once its
+    /// memory is back. Any failure leaves no VMM, and the agent cold-boots instead.
+    async fn restore(&self, machine: Machine<'_>) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        let dir = self.layout.snapshot(id);
+        if !snapshot::usable(&dir) {
+            return Err(RuntimeError::internal("there's no complete snapshot"));
+        }
+        for disk in [self.layout.home_disk(id), self.layout.config_disk(id)] {
+            if !disk.is_file() {
+                return Err(RuntimeError::internal(format!(
+                    "{} is gone",
+                    disk.display()
+                )));
+            }
+        }
+        self.end_vmm(id).await;
+        self.fabric.track(machine).await?;
+        setup::tap_up(machine.slot)
+            .await
+            .map_err(|e| RuntimeError::internal(format!("setting up the TAP: {e:#}")))?;
+        let result = async {
+            let state = self
+                .spawn(machine, &layout::restore_args(&self.layout, id))
+                .await?;
+            if state != VmState::Running {
+                self.api(id)
+                    .put("vm.resume", None, API)
+                    .await
+                    .map_err(|e| self.vmm_error(id, &e))?;
+            }
+            match self.state(id).await {
+                Some(VmState::Running) => Ok(()),
+                state => Err(self.vmm_error(id, &format!("the VM is {state:?} after restoring"))),
+            }
+        }
+        .await;
+        if let Err(e) = result {
+            self.end_vmm(id).await;
+            self.release_net(machine.slot).await;
+            return Err(e);
+        }
+        // Memory was copied in whole: the snapshot isn't needed, and mustn't be restored twice.
+        snapshot::drop(&dir).map_err(internal("dropping the restored snapshot"))
+    }
+
+    async fn drop_checkpoint(&self, machine: Machine<'_>) -> Result<()> {
+        snapshot::drop(&self.layout.snapshot(&machine.spec.id))
+            .map_err(internal("removing the snapshot"))
+    }
+
+    async fn delete(&self, machine: Machine<'_>) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        self.end_vmm(id).await;
+        self.drop_checkpoint(machine).await?;
+        self.release_net(machine.slot).await;
+        self.fabric.untrack(id).await?;
+        for dir in [self.layout.machine_dir(id), self.layout.vm_dir(id)] {
+            match tokio::fs::remove_dir_all(&dir).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(RuntimeError::internal(format!(
+                        "erasing {}: {e}",
+                        dir.display()
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let _ = std::fs::remove_file(self.layout.log(id));
+        Ok(())
+    }
+
+    async fn list(&self) -> Result<Vec<Observed>> {
+        let mut observed: HashMap<String, Observed> = HashMap::new();
+        let vms = self.opts.state_dir.join("vm");
+        for entry in std::fs::read_dir(&vms)
+            .map_err(internal("listing VMs"))?
+            .flatten()
+        {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let running = self.state(&id).await == Some(VmState::Running);
+            observed.insert(
+                id.clone(),
+                Observed {
+                    id,
+                    running,
+                    checkpoint: false,
+                },
+            );
+        }
+        let snapshots = self.opts.data_dir.join("checkpoints");
+        for entry in std::fs::read_dir(&snapshots)
+            .map_err(internal("listing snapshots"))?
+            .flatten()
+        {
+            if !snapshot::usable(&entry.path()) {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            observed
+                .entry(id.clone())
+                .or_insert(Observed {
+                    id,
+                    running: false,
+                    checkpoint: false,
+                })
+                .checkpoint = true;
+        }
+        Ok(observed.into_values().collect())
+    }
+
+    /// Memory is the VMM's (its cgroup: guest memory it touched plus its own), CPU from
+    /// `cpu.stat`.
+    async fn usage(&self) -> Vec<SandboxUsage> {
+        let Ok(listed) = self.list().await else {
+            return vec![];
+        };
+        listed
+            .into_iter()
+            .filter(|o| o.running)
+            .filter_map(|o| {
+                let (memory_bytes, cpu_total_ms) = usage::cgroup_stats(&layout::cgroup(&o.id))?;
+                Some(SandboxUsage {
+                    id: o.id,
+                    memory_bytes,
+                    cpu_total_ms,
+                })
+            })
+            .collect()
+    }
+
+    async fn host(&self) -> HostStats {
+        usage::read_host(&self.opts.data_dir)
+    }
+
+    /// The home disk's allocated blocks (the file is sparse; its size is the quota).
+    async fn disk_used(&self, machine: Machine<'_>) -> u64 {
+        std::fs::metadata(self.layout.home_disk(&machine.spec.id))
+            .map(|m| m.blocks().saturating_mul(512))
+            .unwrap_or(0)
+    }
+}
+
+/// The VMM's cgroup, `memory.max` set, with controllers on above it; its `cgroup.procs` open
+/// for the child to move itself into.
+fn cgroup_prepare(id: &str, memory_max: u64) -> Result<std::fs::File> {
+    let root = Path::new(CGROUP_ROOT);
+    let parent = root.join("machined");
+    let dir = root.join(layout::cgroup(id).trim_start_matches('/'));
+    std::fs::create_dir_all(&dir).map_err(internal("making the VM's cgroup"))?;
+    for at in [root, parent.as_path()] {
+        for controller in ["+memory", "+cpu", "+pids"] {
+            // Already on, or not offered: either way the write below says if memory isn't.
+            let _ = std::fs::write(at.join("cgroup.subtree_control"), controller);
+        }
+    }
+    std::fs::write(dir.join("memory.max"), memory_max.to_string())
+        .map_err(internal("setting the VM's memory.max"))?;
+    let _ = std::fs::write(dir.join("memory.swap.max"), "0");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("cgroup.procs"))
+        .map_err(internal("opening the VM's cgroup"))
+}
+
+fn zombie(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            let after = s.rsplit_once(')')?.1;
+            after.split_whitespace().next().map(|state| state == "Z")
+        })
+        .unwrap_or(true)
+}
+
+fn sparse(path: &Path, bytes: u64) -> Result<()> {
+    let file = std::fs::File::create(path).map_err(internal("making a disk"))?;
+    file.set_len(bytes).map_err(internal("sizing a disk"))
+}
+
+/// `mkfs.ext4` on a file: no mount, no root needed.
+async fn mkfs(image: &Path, args: &[&str]) -> Result<()> {
+    let out = tokio::process::Command::new("mkfs.ext4")
+        .args(["-q", "-F", "-m", "0", "-t", "ext4"])
+        .args(args)
+        .arg(image)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(internal("running mkfs.ext4"))?;
+    if !out.status.success() {
+        return Err(RuntimeError::internal(format!(
+            "mkfs.ext4: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Bytes the tree's files take on disk and how many entries it has, never following symlinks.
+fn count(root: &Path) -> (u64, u64) {
+    let (mut bytes, mut entries) = (0u64, 0u64);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            entries += 1;
+            bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
+            if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    (bytes, entries)
+}
+
+/// The last error line the VMM logged, or its last line.
+fn last_error(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| l.contains("ERROR") || l.contains("Error") || l.contains("error"))
+        .unwrap_or_else(|| text.lines().last().unwrap_or("no log"));
+    let start = line.len().saturating_sub(600);
+    let start = (start..line.len())
+        .find(|&i| line.is_char_boundary(i))
+        .unwrap_or(0);
+    line[start..].to_string()
+}

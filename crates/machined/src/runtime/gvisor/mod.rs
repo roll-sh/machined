@@ -41,7 +41,7 @@ pub struct Options {
 pub struct Gvisor {
     opts: Options,
     runsc: Runsc,
-    registry: Registry,
+    registry: Arc<Registry>,
     fabric: Arc<Fabric>,
 }
 
@@ -50,9 +50,12 @@ fn internal(context: &str) -> impl Fn(std::io::Error) -> RuntimeError + '_ {
 }
 
 impl Gvisor {
-    pub async fn new(opts: Options, fabric: Arc<Fabric>) -> anyhow::Result<Gvisor> {
+    pub async fn new(
+        opts: Options,
+        fabric: Arc<Fabric>,
+        registry: Arc<Registry>,
+    ) -> anyhow::Result<Gvisor> {
         let runsc = Runsc::new(&opts.state_dir)?;
-        let registry = Registry::new(opts.data_dir.join("images"))?;
         for dir in ["machines", "checkpoints"] {
             std::fs::create_dir_all(opts.data_dir.join(dir))?;
         }

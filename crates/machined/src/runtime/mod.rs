@@ -1,6 +1,7 @@
 //! What runs machines. [`fake::Fake`] for tests; [`gvisor::Gvisor`] (Linux) for `shared`
 //! machines and [`cloudhv`] (Linux) for `vm` ones, joined by [`tiered::Tiered`].
 
+pub mod cloudhv;
 pub mod fake;
 #[cfg(target_os = "linux")]
 pub mod gvisor;

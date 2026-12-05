@@ -27,7 +27,7 @@ pub struct Inputs<'a> {
 }
 
 /// The process's argv: the spec's command, or the image's entrypoint and cmd.
-fn args(spec: &MachineSpec, image: &ImageConfig) -> Result<Vec<String>, String> {
+pub(crate) fn args(spec: &MachineSpec, image: &ImageConfig) -> Result<Vec<String>, String> {
     let args: Vec<String> = if spec.command.is_empty() {
         let entrypoint = image.entrypoint.iter().flatten();
         entrypoint
@@ -44,7 +44,7 @@ fn args(spec: &MachineSpec, image: &ImageConfig) -> Result<Vec<String>, String> 
 }
 
 /// The image's env, then `HOME`, then the spec's env, each overriding the one before.
-fn env(spec: &MachineSpec, image: &ImageConfig) -> Vec<String> {
+pub(crate) fn env_pairs(spec: &MachineSpec, image: &ImageConfig) -> Vec<(String, String)> {
     let mut vars: Vec<(String, String)> = Vec::new();
     let mut set = |name: &str, value: &str| match vars.iter_mut().find(|(n, _)| n == name) {
         Some(var) => var.1 = value.to_string(),
@@ -60,7 +60,14 @@ fn env(spec: &MachineSpec, image: &ImageConfig) -> Vec<String> {
     for (name, value) in &spec.env.0 {
         set(name, value);
     }
-    vars.into_iter().map(|(n, v)| format!("{n}={v}")).collect()
+    vars
+}
+
+fn env(spec: &MachineSpec, image: &ImageConfig) -> Vec<String> {
+    env_pairs(spec, image)
+        .into_iter()
+        .map(|(n, v)| format!("{n}={v}"))
+        .collect()
 }
 
 pub fn config(inputs: &Inputs<'_>) -> Result<Value, String> {

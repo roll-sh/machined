@@ -8,7 +8,7 @@ use machined::{Config, runtime};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Runs machines (gVisor sandboxes) for the machines control plane"
+    about = "Runs machines (gVisor sandboxes and Cloud Hypervisor VMs) for the machines control plane"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -49,6 +49,19 @@ struct RunArgs {
     /// DNS resolvers machines use (public addresses).
     #[arg(long, value_delimiter = ',', default_value = "1.1.1.1,8.8.8.8")]
     dns: Vec<std::net::Ipv4Addr>,
+    /// Run `vm` machines too (Cloud Hypervisor microVMs), when the host has /dev/kvm,
+    /// cloud-hypervisor, the guest kernel and machined-init; otherwise it says why and runs
+    /// `shared` machines only.
+    #[arg(long, env = "MACHINED_VM")]
+    vm: bool,
+    #[arg(long, default_value = "/usr/local/bin/cloud-hypervisor")]
+    cloud_hypervisor: PathBuf,
+    /// The guest kernel (vmlinux on x86_64, Image on aarch64).
+    #[arg(long, default_value = "/usr/local/lib/machined/vmlinux")]
+    vm_kernel: PathBuf,
+    /// The guest's init, a static Linux binary.
+    #[arg(long, default_value = "/usr/local/lib/machined/machined-init")]
+    vm_init: PathBuf,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -70,41 +83,68 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(args: RunArgs) -> anyhow::Result<()> {
-    let mut config = Config::new(args.control_plane, args.state_dir, args.data_dir);
-    config.enroll_token_file = args.enroll_token_file;
+    let mut config = Config::new(
+        args.control_plane.clone(),
+        args.state_dir.clone(),
+        args.data_dir.clone(),
+    );
+    config.enroll_token_file = args.enroll_token_file.clone();
     config.pressure_available_bytes = args.pressure_available_mb << 20;
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("creating {}", config.data_dir.display()))?;
     match args.runtime {
         RuntimeArg::Fake => machined::run(config, Arc::new(runtime::fake::Fake::new())).await,
-        RuntimeArg::Gvisor => {
-            gvisor(config, args.allow_unencrypted, args.overlay_mb, args.dns).await
-        }
+        RuntimeArg::Gvisor => real(config, args).await,
     }
 }
 
+/// gVisor for `shared` machines, and Cloud Hypervisor for `vm` ones when the tier is on, over
+/// one network fabric and one image cache.
 #[cfg(target_os = "linux")]
-async fn gvisor(
-    config: Config,
-    allow_unencrypted: bool,
-    overlay_mb: u64,
-    dns: Vec<std::net::Ipv4Addr>,
-) -> anyhow::Result<()> {
-    machined::disk::require_encrypted(&config.data_dir, allow_unencrypted)?;
-    let fabric = Arc::new(machined::network::fabric::Fabric::new(dns));
-    let runtime = runtime::gvisor::Gvisor::new(
-        runtime::gvisor::Options {
+async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
+    use machined::image::registry::Registry;
+    use machined::network::fabric::Fabric;
+    use machined::runtime::cloudhv::{self, CloudHv};
+    use machined::runtime::gvisor::{self, Gvisor};
+    use machined::runtime::tiered::Tiered;
+
+    machined::disk::require_encrypted(&config.data_dir, args.allow_unencrypted)?;
+    let fabric = Arc::new(Fabric::new(args.dns));
+    let registry = Arc::new(Registry::new(config.data_dir.join("images"))?);
+    let overlay_bytes = args.overlay_mb << 20;
+    let shared = Gvisor::new(
+        gvisor::Options {
             state_dir: config.state_dir.clone(),
             data_dir: config.data_dir.clone(),
-            overlay_bytes: overlay_mb << 20,
+            overlay_bytes,
         },
-        fabric,
+        fabric.clone(),
+        registry.clone(),
     )
     .await?;
-    machined::run(config, Arc::new(runtime)).await
+    let vm = if args.vm {
+        let opts = cloudhv::Options {
+            state_dir: config.state_dir.clone(),
+            data_dir: config.data_dir.clone(),
+            overlay_bytes,
+            binary: args.cloud_hypervisor,
+            kernel: args.vm_kernel,
+            init: args.vm_init,
+        };
+        match CloudHv::unavailable(&opts) {
+            None => Some(CloudHv::new(opts, fabric, registry).await?),
+            Some(why) => {
+                tracing::warn!("the vm tier is asked for but off: {why}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    machined::run(config, Arc::new(Tiered::new(shared, vm))).await
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn gvisor(_: Config, _: bool, _: u64, _: Vec<std::net::Ipv4Addr>) -> anyhow::Result<()> {
-    anyhow::bail!("the gvisor runtime runs on Linux only; use --runtime fake")
+async fn real(_: Config, _: RunArgs) -> anyhow::Result<()> {
+    anyhow::bail!("the gvisor and vm runtimes run on Linux only; use --runtime fake")
 }
