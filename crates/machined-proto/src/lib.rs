@@ -195,7 +195,9 @@ pub enum ServerMessage {
     /// (for every machine the host holds at its current generation) and before any command
     /// that needs one. A host keeps keys in memory only; a machine whose key hasn't come can't
     /// be made, started or received (`no_key`).
-    Keys { keys: Vec<MachineKey> },
+    Keys {
+        keys: Vec<MachineKey>,
+    },
     /// Where to upload one replica object (answers [`HostMessage::ReplicaUpload`]). A presigned
     /// `PUT`, valid for an hour.
     ReplicaUrl {

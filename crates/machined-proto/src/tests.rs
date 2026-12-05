@@ -291,7 +291,10 @@ fn the_wire_matches_the_fixtures() {
             }],
         },
     );
-    check("replica_upload", HostMessage::ReplicaUpload(object(43, Some(42))));
+    check(
+        "replica_upload",
+        HostMessage::ReplicaUpload(object(43, Some(42))),
+    );
     check(
         "replica_url",
         ServerMessage::ReplicaUrl {
@@ -299,7 +302,10 @@ fn the_wire_matches_the_fixtures() {
             url: Secret("https://r2.example/put?sig=z".into()),
         },
     );
-    check("replica_stored", HostMessage::ReplicaStored(object(43, Some(42))));
+    check(
+        "replica_stored",
+        HostMessage::ReplicaStored(object(43, Some(42))),
+    );
     check(
         "leaving",
         HostMessage::Leaving {
@@ -460,5 +466,12 @@ fn a_spec_address_must_be_a_fleet_machine_address() {
     ] {
         assert!(with(bad).is_err(), "{bad} was accepted");
     }
-    assert!(MachineSpec { address: None, ..spec() }.validate().is_ok());
+    assert!(
+        MachineSpec {
+            address: None,
+            ..spec()
+        }
+        .validate()
+        .is_ok()
+    );
 }
