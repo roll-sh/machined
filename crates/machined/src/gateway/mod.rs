@@ -82,8 +82,6 @@ pub struct GatewayConfig {
     pub vip: Ipv4Addr,
     /// This gateway's own private address.
     pub private_addr: Ipv4Addr,
-    /// The pair's WireGuard port on the public address.
-    pub wireguard_port: u16,
 }
 
 /// What the gateway keeps across restarts.
@@ -167,7 +165,7 @@ impl Gateway {
                 public_key: wg.public_key().await?,
                 endpoint: Some(format!(
                     "{}:{}",
-                    self.config.interfaces.public_addr, self.config.wireguard_port
+                    self.config.interfaces.public_addr, self.config.interfaces.wireguard_port
                 )),
             }),
             None => None,

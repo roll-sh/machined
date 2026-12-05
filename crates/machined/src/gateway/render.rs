@@ -34,8 +34,10 @@ pub struct Interfaces {
     pub public_gateway: Option<Ipv4Addr>,
     /// The private network's interface (the vRack): hosts send fleet traffic here.
     pub private_iface: String,
-    /// The WireGuard interface AWS hosts' tunnels end on, if any.
+    /// The WireGuard interface AWS hosts' tunnels end on, if any, and its port on the public
+    /// address.
     pub wireguard_iface: Option<String>,
+    pub wireguard_port: u16,
 }
 
 impl Interfaces {
@@ -60,7 +62,12 @@ fn fleet() -> String {
 /// - each forward's public port goes to its machine, with the client's own address;
 /// - fleet addresses never reach each other, nor any private address, through the gateway;
 /// - hosts' own private traffic passes between the vRack and WireGuard (moves to and from
-///   AWS hosts); nothing else is forwarded.
+///   AWS hosts); nothing else is forwarded;
+/// - a packet of a connection the gateway doesn't know is dropped, never answered: a TCP
+///   packet that isn't a SYN (a new fleet connection starts with one), and anything to the
+///   public address but WireGuard and ping. Right after a failover, until `conntrackd` has put
+///   the peer's connections in this kernel, their packets are only lost (and resent), never
+///   reset or NATed afresh.
 pub fn ruleset(ifs: &Interfaces, forwards: &[(PortForward, Ipv4Addr)]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "table inet {TABLE}\ndelete table inet {TABLE}\n");
@@ -92,15 +99,30 @@ pub fn ruleset(ifs: &Interfaces, forwards: &[(PortForward, Ipv4Addr)]) -> String
     }
     let inside = ifs.inside();
     let pub_if = &ifs.public_iface;
+    let wireguard = match ifs.wireguard_iface {
+        Some(_) => format!(
+            "        ip daddr {public} udp dport {} accept\n",
+            ifs.wireguard_port
+        ),
+        None => String::new(),
+    };
     let _ = write!(
         out,
         r#"    }}
+
+    chain input {{
+        type filter hook input priority filter; policy accept;
+        ip daddr {public} ct state established,related accept
+{wireguard}        ip daddr {public} icmp type echo-request accept
+        ip daddr {public} drop
+    }}
 
     chain forward {{
         type filter hook forward priority filter; policy drop;
         meta nfproto ipv6 drop
         ip saddr @fleet ip daddr @fleet drop
         ct state established,related accept
+        tcp flags & (fin | syn | rst | ack) != syn drop
         iifname {inside} ip saddr @fleet oifname "{pub_if}" ip daddr != @private accept
         oifname {inside} ip daddr @fleet ct status dnat accept
         iifname {inside} oifname {inside} ip saddr != @fleet ip daddr != @fleet ip saddr @private ip daddr @private accept
@@ -292,7 +314,6 @@ General {{
     LockFile {lock}
     UNIX {{
         Path {socket}
-        Backlog 20
     }}
     NetlinkBufferSize 2097152
     NetlinkBufferSizeMaxGrowth 8388608
@@ -332,6 +353,7 @@ mod tests {
             public_gateway: Some(Ipv4Addr::new(203, 0, 113, 14)),
             private_iface: "vrack0".into(),
             wireguard_iface: Some("wg-roll".into()),
+            wireguard_port: 51820,
         }
     }
 
@@ -361,7 +383,9 @@ mod tests {
         // No traffic between fleet addresses, before anything is accepted.
         let isolation = "ip saddr @fleet ip daddr @fleet drop";
         has(isolation);
-        assert!(rules.find(isolation) < rules.find("ct state established,related accept"));
+        assert!(
+            rules.find(isolation) < rules.find("\n        ct state established,related accept")
+        );
         has("policy drop;");
         // Inbound: the forward's port, to the machine's /32, unNATed.
         has("ip daddr 203.0.113.10 tcp dport 20007 dnat ip to 10.64.0.7:8080");
@@ -371,6 +395,15 @@ mod tests {
             r#"iifname { "vrack0", "wg-roll" } oifname { "vrack0", "wg-roll" } ip saddr != @fleet ip daddr != @fleet ip saddr @private ip daddr @private accept"#,
         );
         has("meta nfproto ipv6 drop");
+        // A connection it doesn't know (a failover before conntrackd's commit) is never reset
+        // or NATed afresh: dropped, so TCP resends it.
+        let unknown = "tcp flags & (fin | syn | rst | ack) != syn drop";
+        has(unknown);
+        assert!(rules.find("\n        ct state established,related accept") < rules.find(unknown));
+        assert!(rules.find(unknown) < rules.find("ip saddr @fleet oifname"));
+        has("ip daddr 203.0.113.10 ct state established,related accept");
+        has("ip daddr 203.0.113.10 udp dport 51820 accept");
+        has("ip daddr 203.0.113.10 drop");
 
         let plain = ruleset(
             &Interfaces {
@@ -381,6 +414,7 @@ mod tests {
             &[],
         );
         assert!(plain.contains(r#"iifname { "vrack0" } ip saddr @fleet oifname "eth0""#));
+        assert!(!plain.contains("udp dport 51820"));
         assert!(!plain.contains("dnat ip to"));
     }
 

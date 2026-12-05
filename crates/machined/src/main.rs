@@ -276,10 +276,10 @@ async fn gateway(args: GatewayRunArgs) -> anyhow::Result<()> {
             public_gateway: args.public_gateway,
             private_iface,
             wireguard_iface: args.wireguard_iface.clone(),
+            wireguard_port: args.wireguard_port,
         },
         vip: args.net.vip.0,
         private_addr: args.net.private_addr,
-        wireguard_port: args.wireguard_port,
     };
     let wireguard = args.wireguard_iface.clone().map(|iface| {
         Arc::new(machined::wireguard::Wg { iface }) as Arc<dyn machined::wireguard::Wireguard>
