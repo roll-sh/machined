@@ -17,6 +17,8 @@ fn spec() -> MachineSpec {
             disk_gb: 8,
         },
         tier: Tier::Shared,
+        address: Some("10.64.0.7".into()),
+        generation: 3,
         env: Env(BTreeMap::from([(
             "ROLL_AGENT_TOKEN".into(),
             "rlm_secret".into(),
@@ -44,6 +46,7 @@ fn record() -> MachineRecord {
         disk_used_bytes: 1_048_576,
         error: None,
         last_cause: Some(Cause::Idle),
+        generation: 3,
         updated_at: "2026-12-05T10:00:00Z".into(),
     }
 }
@@ -57,6 +60,9 @@ fn facts() -> HostFacts {
         kernel: "6.8.0".into(),
         runtime: RuntimeKind::Gvisor,
         tiers: vec![Tier::Shared, Tier::Vm],
+        private_addr: Some("10.0.3.7".into()),
+        move_cert_sha256: Some("ab".repeat(32)),
+        replication: true,
         machined_version: "0.1.0".into(),
         disk_quota_enforced: true,
     }
@@ -163,6 +169,8 @@ fn the_wire_matches_the_fixtures() {
                 id: "m_0123456789abcdefghijklmnop".into(),
                 memory_bytes: 900 << 20,
                 cpu_ms: 1200,
+                quiet: true,
+                replica_seq: Some(42),
             }],
         }),
     );
@@ -186,6 +194,102 @@ fn the_wire_matches_the_fixtures() {
                 }),
             },
         }),
+    );
+    let object = |seq, base_seq| ReplicaObject {
+        machine: "m_0123456789abcdefghijklmnop".into(),
+        generation: 3,
+        seq,
+        base_seq,
+        bytes: 1 << 20,
+        sha256: Some("cd".repeat(32)),
+    };
+    check(
+        "command_prepare",
+        ServerMessage::Command(Command {
+            id: "c_7".into(),
+            kind: CommandKind::Prepare {
+                spec: Box::new(MachineSpec {
+                    generation: 4,
+                    ..spec()
+                }),
+                replica: vec![
+                    ReplicaPart {
+                        object: object(40, None),
+                        url: Secret("https://r2.example/full?sig=x".into()),
+                    },
+                    ReplicaPart {
+                        object: object(42, Some(40)),
+                        url: Secret("https://r2.example/inc?sig=y".into()),
+                    },
+                ],
+                incoming_move: Some(IncomingMove {
+                    from_host: "h_1".into(),
+                    token_sha256: "ef".repeat(32),
+                }),
+            },
+        }),
+    );
+    check(
+        "command_send_to",
+        ServerMessage::Command(Command {
+            id: "c_8".into(),
+            kind: CommandKind::SendTo {
+                machine: "m_0123456789abcdefghijklmnop".into(),
+                target: MoveTarget {
+                    host_id: "h_2".into(),
+                    addr: "10.0.3.8:7443".into(),
+                    cert_sha256: "ab".repeat(32),
+                    token: Secret("mv_once".into()),
+                },
+                deadline_secs: 600,
+            },
+        }),
+    );
+    check(
+        "command_abort",
+        ServerMessage::Command(Command {
+            id: "c_9".into(),
+            kind: CommandKind::Abort {
+                machine: "m_0123456789abcdefghijklmnop".into(),
+            },
+        }),
+    );
+    check(
+        "keys",
+        ServerMessage::Keys {
+            keys: vec![MachineKey {
+                machine: "m_0123456789abcdefghijklmnop".into(),
+                generation: 3,
+                key: Secret("c2VjcmV0LWtleS1ieXRlcy0zMi1ieXRlcy1sb25nISE=".into()),
+            }],
+        },
+    );
+    check("replica_upload", HostMessage::ReplicaUpload(object(43, Some(42))));
+    check(
+        "replica_url",
+        ServerMessage::ReplicaUrl {
+            object: object(43, Some(42)),
+            url: Secret("https://r2.example/put?sig=z".into()),
+        },
+    );
+    check("replica_stored", HostMessage::ReplicaStored(object(43, Some(42))));
+    check(
+        "leaving",
+        HostMessage::Leaving {
+            at: "2026-12-05T10:02:00Z".into(),
+        },
+    );
+    check(
+        "record_moved_in",
+        HostMessage::Record {
+            record: MachineRecord {
+                state: MachineState::Running,
+                generation: 4,
+                last_cause: Some(Cause::MovedIn),
+                ..record()
+            },
+            cause: Cause::MovedIn,
+        },
     );
     check(
         "command_start",
@@ -235,6 +339,19 @@ fn older_peers_parse_with_defaults() {
     v.as_object_mut().unwrap().remove("last_cause");
     let r = serde_json::from_value::<MachineRecord>(v).unwrap();
     assert_eq!((r.tier, r.last_cause), (Tier::Shared, None));
+    // From before moves: no address, generation 0, no replication.
+    let mut v = serde_json::to_value(spec()).unwrap();
+    for k in ["address", "generation"] {
+        v.as_object_mut().unwrap().remove(k);
+    }
+    let s = serde_json::from_value::<MachineSpec>(v).unwrap();
+    assert_eq!((s.address, s.generation), (None, 0));
+    let mut v = serde_json::to_value(facts()).unwrap();
+    for k in ["private_addr", "move_cert_sha256", "replication"] {
+        v.as_object_mut().unwrap().remove(k);
+    }
+    let f = serde_json::from_value::<HostFacts>(v).unwrap();
+    assert_eq!((f.private_addr, f.replication), (None, false));
 }
 
 #[test]
@@ -251,7 +368,39 @@ fn debug_never_prints_secrets() {
             host_token: "mh_secret".into()
         }
     );
-    for secret in ["rlm_secret", "me_once", "mh_secret"] {
+    let printed = format!(
+        "{printed} {:?} {:?} {:?}",
+        MachineKey {
+            machine: "m_1".into(),
+            generation: 1,
+            key: Secret("disk_key_secret".into()),
+        },
+        MoveTarget {
+            host_id: "h_2".into(),
+            addr: "10.0.3.8:7443".into(),
+            cert_sha256: "ab".into(),
+            token: Secret("mv_secret".into()),
+        },
+        ReplicaPart {
+            object: ReplicaObject {
+                machine: "m_1".into(),
+                generation: 1,
+                seq: 1,
+                base_seq: None,
+                bytes: 1,
+                sha256: None,
+            },
+            url: Secret("https://r2.example/?sig=url_secret".into()),
+        },
+    );
+    for secret in [
+        "rlm_secret",
+        "me_once",
+        "mh_secret",
+        "disk_key_secret",
+        "mv_secret",
+        "url_secret",
+    ] {
         assert!(
             !printed.contains(secret),
             "{secret} leaked into Debug: {printed}"

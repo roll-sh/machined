@@ -89,9 +89,22 @@ pub struct HostFacts {
     #[serde(default = "Tier::shared_only")]
     pub tiers: Vec<Tier>,
     pub machined_version: String,
-    /// Whether the data dir's filesystem enforces each home disk's quota (XFS project quotas).
-    /// When it doesn't, a machine can fill the disk past its `disk_gb`.
+    /// Whether the data dir's filesystem enforces each home disk's quota (XFS project quotas,
+    /// or a ZFS `refquota`). When it doesn't, a machine can fill the disk past its `disk_gb`.
     pub disk_quota_enforced: bool,
+    /// The host's address on the fleet's private network (OVH vRack, or WireGuard for an AWS
+    /// host). Moves reach the host's move listener there. `None`: the host takes no part in
+    /// moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_addr: Option<String>,
+    /// SHA-256 (lowercase hex) of the certificate the move listener presents; a source host
+    /// pins it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_cert_sha256: Option<String>,
+    /// Whether machines' disks are encrypted ZFS datasets here, so the host snapshots them,
+    /// uploads replicas and takes part in moves. Older hosts: `false`.
+    #[serde(default)]
+    pub replication: bool,
 }
 
 /// How a machine is isolated, and so how it's packed and priced.
@@ -149,6 +162,19 @@ pub enum HostMessage {
     /// Resource use, every [`USAGE_INTERVAL_SECS`] seconds. The scheduler places by this, not by
     /// machines' nominal sizes.
     Usage(Usage),
+    /// The host has a replica object to upload (a snapshot's increment, or a full send) and
+    /// asks where: the control plane answers [`ServerMessage::ReplicaUrl`]. Asking again for the
+    /// same machine, generation and `seq` gets a fresh URL for the same object.
+    ReplicaUpload(ReplicaObject),
+    /// The object is uploaded: the control plane adds it to the machine's chain. Repeatable.
+    ReplicaStored(ReplicaObject),
+    /// The provider takes this host away soon (an AWS spot interruption: about two minutes).
+    /// The control plane moves or restores its machines elsewhere; the host uploads a last
+    /// increment of each meanwhile.
+    Leaving {
+        /// RFC 3339: when the provider takes it.
+        at: String,
+    },
 }
 
 /// Control plane → host.
@@ -161,6 +187,69 @@ pub enum ServerMessage {
     Drain {
         drain: bool,
     },
+    /// Disk keys for machines this host holds or is about to receive. Sent after every `hello`
+    /// (for every machine the host holds at its current generation) and before any command
+    /// that needs one. A host keeps keys in memory only; a machine whose key hasn't come can't
+    /// be made, started or received (`no_key`).
+    Keys { keys: Vec<MachineKey> },
+    /// Where to upload one replica object (answers [`HostMessage::ReplicaUpload`]). A presigned
+    /// `PUT`, valid for an hour.
+    ReplicaUrl {
+        object: ReplicaObject,
+        url: Secret,
+    },
+}
+
+/// A machine's 32-byte disk key (base64), and the generation it's for.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MachineKey {
+    pub machine: MachineId,
+    pub generation: u64,
+    pub key: Secret,
+}
+
+impl fmt::Debug for MachineKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MachineKey")
+            .field("machine", &self.machine)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A value nothing may print: a key, a token, a presigned URL. `Debug` shows `<redacted>`.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// One object of a machine's replica chain in object storage: a raw (still encrypted) ZFS send
+/// of the machine's datasets, full (`base_seq` is `None`) or the increment since `base_seq`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplicaObject {
+    pub machine: MachineId,
+    pub generation: u64,
+    /// Rises with every snapshot of this machine, across generations.
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_seq: Option<u64>,
+    pub bytes: u64,
+    /// SHA-256 (lowercase hex) of the object's bytes. Set on `replica_stored`; on an upload
+    /// request it's the expected value, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// An object to fetch when receiving a machine: a presigned `GET`, valid for an hour.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplicaPart {
+    pub object: ReplicaObject,
+    pub url: Secret,
 }
 
 pub const USAGE_INTERVAL_SECS: u64 = 10;
@@ -196,6 +285,9 @@ pub enum Cause {
     HostRestart,
     /// The host put an idle machine to sleep.
     Idle,
+    /// A move's target started the machine from what its source sent (the record is the
+    /// target's, under the move's generation).
+    MovedIn,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -233,7 +325,54 @@ pub enum CommandKind {
     /// cold-boots. On a running machine it's a no-op success.
     Wake { machine: MachineId },
     /// Stop the machine and erase its disk and checkpoint. Deleting an unknown id succeeds.
+    /// A move's source gets this once the target holds the machine.
     Delete { machine: MachineId },
+    /// Make the machine here without starting it (`incoming`): the image pulled, its datasets
+    /// received from `replica` (oldest first; empty for a machine with none yet), its network
+    /// ready. For a move's target, `incoming_move` says who'll send the rest; a restore after a
+    /// lost host is a `prepare` and then a `start` (a cold boot). The same id at the same
+    /// generation is a no-op; at a newer generation it replaces what's held.
+    Prepare {
+        spec: Box<MachineSpec>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replica: Vec<ReplicaPart>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incoming_move: Option<IncomingMove>,
+    },
+    /// Move a running or sleeping machine to `target` (the source's side; the target got a
+    /// `prepare` first): send disk increments while it runs, a memory base (shared tier), then
+    /// cut over at the first quiet gap, or at `deadline_secs` from now whatever it's doing. A
+    /// VM migrates live. The reply comes once the target has the machine running, or the move
+    /// failed and the machine runs here again (`move_failed`). After a successful reply the
+    /// machine is `moved` here (stopped, data kept) until a `delete`, or an `abort` resumes it.
+    SendTo {
+        machine: MachineId,
+        target: MoveTarget,
+        deadline_secs: u32,
+    },
+    /// Cancel a move. A target discards what it received; a source whose machine is `moved`
+    /// resumes it (from the cut-over checkpoint, or a cold boot). Anywhere else it's a no-op.
+    Abort { machine: MachineId },
+}
+
+/// Where a source sends a machine.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MoveTarget {
+    pub host_id: String,
+    /// `ip:port` of the target's move listener on the private network.
+    pub addr: String,
+    /// The certificate the target must present (its facts' `move_cert_sha256`).
+    pub cert_sha256: String,
+    /// One-use; the target checks it against `incoming_move.token_sha256`.
+    pub token: Secret,
+}
+
+/// What a target expects from a move's source.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IncomingMove {
+    pub from_host: String,
+    /// SHA-256 (lowercase hex) of the source's one-use token.
+    pub token_sha256: String,
 }
 
 impl CommandKind {
@@ -244,7 +383,10 @@ impl CommandKind {
             | CommandKind::Stop { machine }
             | CommandKind::Sleep { machine }
             | CommandKind::Wake { machine }
-            | CommandKind::Delete { machine } => machine,
+            | CommandKind::Delete { machine }
+            | CommandKind::SendTo { machine, .. }
+            | CommandKind::Abort { machine } => machine,
+            CommandKind::Prepare { spec, .. } => &spec.id,
         }
     }
 }
@@ -281,6 +423,10 @@ pub struct HostError {
 pub enum ErrorCode {
     /// The host can't fit the machine right now (memory or disk). Place it elsewhere.
     NoCapacity,
+    /// The machine's disk key hasn't come ([`ServerMessage::Keys`]).
+    NoKey,
+    /// A move didn't complete; the machine runs where it was.
+    MoveFailed,
     /// The host is draining.
     Draining,
     NotFound,
@@ -319,6 +465,17 @@ pub struct MachineSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
     pub network: NetworkPolicy,
+    /// The machine's fleet-wide address (in `10.64.0.0/10`), kept for its life wherever it
+    /// runs, so its connections and URLs survive a move. `None` (older control planes): an
+    /// address from the host's slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Which placement of the machine this is: the control plane raises it for every move
+    /// and every restore elsewhere. A host refuses anything for an older generation than it
+    /// holds, and records carry it, so a host that comes back after its machines moved can't
+    /// run them.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 impl MachineSpec {
@@ -428,6 +585,9 @@ pub struct MachineRecord {
     /// wanted even though it arrives only in `hello`. `None` from older hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cause: Option<Cause>,
+    /// The spec's generation this host holds.
+    #[serde(default)]
+    pub generation: u64,
     /// RFC 3339.
     pub updated_at: String,
 }
@@ -442,6 +602,11 @@ pub enum MachineState {
     /// No processes and no checkpoint; the next start is a cold boot.
     Stopped,
     Failed,
+    /// Prepared here for a move or a restore; not started.
+    Incoming,
+    /// Sent to a move's target, which runs it now; stopped here, data kept until `delete`
+    /// (or `abort` resumes it).
+    Moved,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -477,6 +642,13 @@ pub struct MachineUsage {
     pub memory_bytes: u64,
     /// CPU time used since the last report, in milliseconds.
     pub cpu_ms: u64,
+    /// Under 2% of a vCPU and no traffic on any flow but its long-lived idle ones for the last
+    /// 30 s: a move now goes unnoticed.
+    #[serde(default)]
+    pub quiet: bool,
+    /// The newest snapshot of it in object storage (`replica_stored`), when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_seq: Option<u64>,
 }
 
 #[cfg(test)]

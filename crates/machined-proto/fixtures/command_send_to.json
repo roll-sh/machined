@@ -1,0 +1,13 @@
+{
+  "type": "command",
+  "id": "c_8",
+  "op": "send_to",
+  "machine": "m_0123456789abcdefghijklmnop",
+  "target": {
+    "host_id": "h_2",
+    "addr": "10.0.3.8:7443",
+    "cert_sha256": "abababababababababababababababababababababababababababababababab",
+    "token": "mv_once"
+  },
+  "deadline_secs": 600
+}

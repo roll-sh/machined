@@ -12,6 +12,9 @@
       "vm"
     ],
     "machined_version": "0.1.0",
-    "disk_quota_enforced": true
+    "disk_quota_enforced": true,
+    "private_addr": "10.0.3.7",
+    "move_cert_sha256": "abababababababababababababababababababababababababababababababab",
+    "replication": true
   }
 }

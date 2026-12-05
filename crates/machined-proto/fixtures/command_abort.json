@@ -1,0 +1,6 @@
+{
+  "type": "command",
+  "id": "c_9",
+  "op": "abort",
+  "machine": "m_0123456789abcdefghijklmnop"
+}

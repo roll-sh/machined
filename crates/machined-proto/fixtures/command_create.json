@@ -20,6 +20,8 @@
     },
     "network": {
       "egress": "public"
-    }
+    },
+    "address": "10.64.0.7",
+    "generation": 3
   }
 }
