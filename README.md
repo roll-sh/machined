@@ -23,7 +23,14 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
 - `crates/machined-proto`: the wire with the control plane (no I/O). Its fixtures pin the JSON
   shape; `MACHINED_FIXTURES=write cargo test -p machined-proto` regenerates them after a
   deliberate change, and the control plane updates in the same change.
-- `crates/machined`: the daemon.
+- `crates/machined`: the daemon. By concern:
+  - `link.rs` (the WebSocket, 1 MiB frames, jittered backoff), `enroll.rs`;
+  - `store.rs` (SQLite: machines with their spec and env, `seq`, command replies);
+  - `agent/` (commands, startup reconcile, exits, memory pressure, usage);
+  - `runtime/` (`fake.rs` for tests; `gvisor/` on Linux: `runsc` driven directly);
+  - `image/` (registry pulls by digest, the hostile-layer unpacker), `bundle.rs` (`config.json`);
+  - `network/` (netns and veth per machine, the nftables ruleset, the SNI proxy), `disk.rs`,
+    `usage.rs`.
 
 ## How it works
 
@@ -38,7 +45,8 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
 - **Lifecycle.** `create` → `running`; `stop` → `stopped` (disk kept); `sleep` → `sleeping`
   (memory checkpoint on the host's NVMe, `runsc checkpoint`); `wake` restores it
   (`runsc restore`), or cold-boots on the same disk when the checkpoint can't be used, and says
-  which in `last_wake`; `delete` erases the disk and the checkpoint.
+  which in `last_wake` (waking a stopped machine cold-boots it); `delete` erases the disk and
+  the checkpoint.
 - **Memory isn't reserved.** gVisor shares host memory across machines. A machine's size is a
   limit. machined reports real use every 10 s and the scheduler places by it. Under memory
   pressure machined stops the heaviest machines first and says so in their records.
@@ -50,6 +58,32 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
   - A home disk per machine with a hard quota, and a capped writable OS layer.
   - Env values reach the machine's process only; they're never logged, never in a record, and
     stored only inside the state dir.
+- **One gVisor sandbox per machine, driven through `runsc`** (no Docker or containerd), with
+  `--platform=systrap --network=sandbox --net-raw=false --host-uds=none` and
+  `--overlay2=root:dir=<data>/machines/<id>/overlay,size=<--overlay-mb>`: the image's rootfs
+  (shared, content-addressed by digest) is never written; writes outside home go to a
+  file-backed upper layer in the machine's own directory, capped by `size`. Each runsc call
+  logs to `<state>/runsc-logs/<id>.log`; errors come from there, never from the machine's own
+  output. The process runs as uid 1000 with no capabilities, `noNewPrivileges`, cgroup limits
+  from its size (`memory.max`, a CPU quota of `vcpus`, a pids cap) at `/machined/<id>`, and
+  the home disk bind-mounted at `spec.home`.
+- **Slots.** Each machine holds a slot (2–65533, stored): its address is 10.200.x.y from it, its
+  host veth is `mh<slot>`, and its XFS quota project is 100000 + slot.
+- **Network.** A fresh netns (`machined-<id>`) per boot or restore (runsc takes the interface
+  over), a veth on bridge `mbr0` (10.200.0.1/16, ports isolated), masquerade out, IPv4 only.
+  One nftables ruleset (`table inet machined`, `table bridge machined`) is rendered whole from
+  the machines and replaced atomically with `nft -f` on every change. It drops traffic between
+  machines (bridged and routed), to private, CGNAT, link-local, loopback, multicast and
+  reserved ranges and the host's own addresses, all IPv6, and a port speaking for another
+  machine's address. `none` drops all egress. `allow` redirects TCP 443 to machined's SNI proxy
+  on 10.200.0.1:15443, which reads the ClientHello's name, matches it against the list, resolves
+  it itself and splices to a public address; DNS to the configured resolvers (`--dns`) is the
+  only other traffic `allow` machines have.
+- **Disk layout.** `<data>/images/<digest>/{rootfs,config.json}`, `<data>/machines/<id>/{home,
+  overlay}`, `<data>/checkpoints/<id>` (a `complete` marker makes it usable),
+  `<state>/bundles/<id>/config.json` (it holds env values: state dir, 0600). Home quotas are XFS
+  project quotas when the data dir's filesystem has them (`prjquota`); otherwise machined logs,
+  per machine, that the quota is not enforced.
 - **Disks are encrypted at rest** (LUKS2 on the data volume, key fetched at boot, never on the
   disk). That's the installer's job, not machined's; machined refuses to start on a data dir that
   isn't on an encrypted device unless `--allow-unencrypted` (development).
@@ -62,3 +96,26 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
   and runs on macOS with the fake runtime.
 - No test needs root, gVisor or the network. Real gVisor runs in the Docker e2e (`scripts/e2e.sh`).
 - Run `cargo clippy --all-targets -- -D warnings` and `cargo test` before you finish.
+
+## Running it
+
+- `machined run --control-plane <url> --state-dir <dir> --data-dir <dir> [--enroll-token-file
+  <f>] [--runtime gvisor|fake] [--allow-unencrypted]`. `deploy/install.sh` installs it on Ubuntu
+  24.04 with a pinned, checksum-checked gVisor release (runsc and its `gvisor-bin/` sidecars),
+  and `deploy/machined.service` runs it (`KillMode=process`: sandboxes outlive a restart, and
+  machined finds them again).
+- `scripts/e2e.sh` runs real gVisor in a privileged Docker container: Linux clippy, then one
+  machine through create → sleep → wake (restored) → a broken checkpoint (cold boot) → delete,
+  and three machines probing the egress policies from inside.
+
+## Next
+
+- LUKS on the data volume in the installer (key fetched at boot); machined already refuses an
+  unencrypted data dir.
+- Registry credentials (pulls are anonymous), zstd layers, and garbage-collecting unused
+  rootfs caches.
+- A cap and rotation for each machine's output file (`<state>/bundles/<id>/output.log`).
+- Setuid and setgid bits are dropped when unpacking: nothing in a machine runs as root.
+- The SNI proxy doesn't exclude the host's own public addresses when a name resolves to them,
+  and DNS from `allow` machines is open to the configured resolvers (a possible side channel).
+- Cgroup v2 only; `runsc events` is the fallback when the cgroup files aren't readable.
