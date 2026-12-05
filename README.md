@@ -41,7 +41,11 @@ user: each one is a machine running `roll agent up`.
     elsewhere), `keys.rs` (disk keys, in memory only), `quiet.rs` (cgroup CPU and conntrack);
   - `moves/` (the move listener's TLS, bounded frames, memory diffs, Cloud Hypervisor's
     migration protocol and its relay) and `agent/{moves,target,replicate}.rs` (a move's source,
-    its target, replication and the spot interruption watch).
+    its target, replication and the spot interruption watch);
+  - `gateway/` (the gateway role: `table.rs`, routes by generation; `render.rs`, the
+    ruleset, keepalived.conf and conntrackd.conf; `mod.rs`, the link's `Peer` and the kernel),
+    `network/gateway.rs` (a host's policy routing to the gateways) and `wireguard.rs` (a
+    WireGuard interface's peers, through `wg`).
 - `crates/machined-init`: a `vm` machine's PID 1 (static, musl), and the config disk's format
   it shares with machined.
 
@@ -229,8 +233,65 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
   a cold boot) and answers `move_failed`. Once the target was told to start it, a failure is
   in doubt: the machine stays `moved` (never running in two places) and `abort` resumes it.
   `abort` on a target discards what it received.
+
+  A sleeping or stopped machine moves with `send_to` too, without a gap or a memory diff: its
+  catch-up, then the last increment (and a sleeping one's checkpoint), and it arrives as it
+  left (`moved_in`, still asleep or stopped). An `abort` puts a moved machine back as it was:
+  a stopped one stays stopped.
 - **Spot interruptions** (`--aws`): machined polls IMDSv2's `spot/instance-action`; on one it
   says `leaving { at }` (again every 30 s) and pushes a last increment of every machine at once.
+
+## Gateways
+
+A fleet machine's traffic leaves through its site's **egress gateway pair**, not its host
+(docs/moves.md §1), so its connections and its public address survive a move: the gateways
+NAT it to one public address (an OVH Additional IP), and only the route to the machine's
+`/32` changes when it moves. Measured by `scripts/e2e-gateway.sh` (below).
+
+```
+ internet ── 203.0.113.10 (keepalived moves it) ── gateway 1 ═ conntrackd ═ gateway 2
+                                                      │  VIP 10.x.255.1 (private)  │
+            10.64.0.7/32 via host A ── private network (vRack) ── WireGuard to AWS hosts
+```
+
+- **The role.** `machined gateway run` enrolls as role `gateway` (facts: `role`, `gateway`
+  {site, public and private addresses, VIP}, `wireguard` {public key, endpoint}, runtime
+  `none`), keeps the same link as a host and runs no machines (a command answers
+  `invalid_state`).
+- **Routes.** After `hello` the control plane sends the site's whole table (`routes`,
+  `full: true`), then deltas: per machine, its fleet address, a `generation`, `via` (the host's
+  private address; none withdraws it) and inbound port `forwards`. The newest generation wins,
+  a withdrawal stays as a tombstone so a late copy can't bring a route back, and an address
+  belongs to one machine at a time. Each update is answered with `routes_applied`: every
+  machine's generation now held and an `error` when the kernel refused, sent only once the
+  kernel has the routes. The table is saved (`<state>/gateway.json`), so a restarted gateway
+  routes before the link is back, and it reconciles the kernel every 30 s. A `via` must be a
+  private address outside the fleet's range.
+- **NAT.** `table inet machined_gateway`: the fleet's traffic is `snat`ed to the public address
+  (not masqueraded, so a failover keeps the ports), forwards are DNATed to the machine with the
+  client's own address kept, and nothing goes from one fleet address to another, nor from the
+  private network to the fleet except as forwards and replies. A flow the gateway doesn't know
+  is dropped, never answered: after a failover, a packet that beats conntrackd's commit is
+  retransmitted instead of reset. The public address answers only replies, WireGuard and ping.
+- **The pair.** keepalived (unicast VRRP, both BACKUP with `nopreempt`) moves the VIP and the
+  public address together; conntrackd (FTFW over UDP 3780) keeps the other's connections, and
+  `deploy/gateway-failover.sh` commits them into the kernel when a gateway becomes primary.
+  `machined gateway config --peer … --router-id … [--priority]` renders both configs.
+- **Hosts.** `machined run --gateway <vip>` (needs `--private-addr`): fleet sources from `mbr0`
+  go to the VIP by policy routing (`ip rule priority 1064 from 10.64.0.0/10 iif mbr0 lookup
+  1064`), fleet machines aren't masqueraded and go out only towards the private interface, and in
+  from it only from public sources (what the gateways forward, the client's address kept), so
+  no other host or host's machine reaches a machine directly. Slot
+  machines (10.200/16) keep leaving through the host. `--via-gateway <cidr>,…` routes private
+  ranges only the gateways reach (the AWS tunnels from OVH, the vRack from AWS). Without
+  `--gateway` nothing changes.
+- **AWS hosts** reach their site over WireGuard (`--wireguard`; the installer's `--aws`): the
+  key is made on the host (0600) and only its public key leaves, in the facts. The control
+  plane sends `peers`: to the AWS host, the pair (one shared key, endpoint
+  `<public>:51820`, allowed `0.0.0.0/0`); to the gateways, each AWS host (its key and tunnel
+  `/32`). A gateway adds a machine's `/32` to an AWS host's allowed IPs while its route is via
+  that host's tunnel address. machined never reads a private key (`wg show <if> public-key`
+  and `peers` only).
 
 ## Rules
 
@@ -293,6 +354,28 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
   move, switches the fleet address's route on `moved_in`, and fails on a missed target, a reset,
   a gap in the stream's counter or a second boot. It needs `/dev/zfs` where Docker runs (exit 77
   without it) and `/dev/kvm` for the VM row.
+- Gateways: `machined gateway run --control-plane <url> --site <name> --public-iface <if>
+  --public-addr <ip> --private-addr <ip> --vip <ip/len> [--public-gateway <ip>]
+  [--wireguard-iface wg-roll] [--wireguard-port 51820]` (each also from `MACHINED_*`),
+  and `machined gateway config` with the same addresses plus `--peer`, `--router-id`,
+  `--priority` (100; the higher starts primary) and `--vrid` (64). `install.sh --role gateway
+  --site … --private-addr <ip/len> --private-iface … --vip … --peer … --router-id …
+  --public-iface … --public-addr … [--public-gateway …]` installs keepalived, conntrackd,
+  WireGuard (`wg-roll`, port 51820; the second gateway takes the first's key from
+  `MACHINED_WIREGUARD_KEY`, never an argument), the configs, `gateway-failover` and
+  `deploy/machined-gateway.service`. Hosts: `install.sh --gateway <vip> [--via-gateway <cidr>]`,
+  and on AWS `--aws --private-addr <tunnel ip>` (wg-roll with a key made there).
+- `scripts/e2e-gateway.sh` runs the gateways for real in a privileged container: network
+  namespaces for two hosts (real `Fabric`s with `--gateway`), a keepalived + conntrackd pair,
+  an internet server, and a fleet machine; the control plane is
+  `crates/machined/examples/e2e_gateway.rs`. It checks inbound forwards (the client's own
+  address seen), isolation (fleet to fleet, through the public address, another host), moves
+  the machine's namespace to the other host and switches its route (waiting for both
+  gateways' acks, then a late older generation), kills the primary gateway, and holds one TCP
+  stream from the machine across both: it fails on a reset, a second connection or a changed
+  source. Last run: the route switch taken by both gateways in 7 ms (handover 166 ms after the
+  move started), the failover in 618 ms with 3 connections synced, and 758 lines on one
+  connection from 198.51.100.10 with the longest gap 845 ms.
 - `scripts/e2e-vm.sh` does the same with real VMs (one VM through create → sleep → wake
   (restored) → a broken snapshot (cold boot) → stop → delete; three VMs probing the policies),
   in a privileged container with `/dev/kvm` and the installer's pins. It needs KVM where Docker
@@ -308,14 +391,20 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
     established TCP connections, `runsc checkpoint --leave-running` on a busy sandbox, Cloud
     Hypervisor's `send-migration`/`receive-migration` over the relay, and ZFS's raw receives of
     each other's increments across hosts.
-  - The egress gateways (docs/moves.md §1) are the fleet's, not machined's, and don't exist
-    yet: a fleet machine's traffic still leaves through the host's default route (masqueraded
-    when that's the public interface), so its outbound connections don't survive a move until
-    hosts route fleet sources to the gateways (`ip rule iif mbr0 from 10.64.0.0/10`). Inbound
-    must come from the gateways unNATed: a machine can't send to a private address, a reply
-    included.
-  - WireGuard to the fleet for AWS hosts (the installer takes the address, not the tunnel).
+  - The control plane's half of the gateways (enrolling them, the route table, waiting for
+    `routes_applied` in a handover, `peers`) is in the machines repo.
   - Moves of `incoming` machines that never arrive aren't swept: the control plane aborts them.
+
+- Gateways:
+  - An `allow`-policy machine's HTTPS goes through its host's SNI proxy, so it leaves from the
+    host and doesn't survive a move; only the fleet's other traffic goes through the gateways.
+  - WireGuard has no shared session state: after a failover an AWS host's tunnel is back when
+    it next handshakes (up to about 15 s), so its machines' connections stall that long.
+  - The WireGuard tunnels and the installer's gateway mode haven't run for real (the e2e has
+    no AWS host; `install.sh --role gateway` ran in a container with systemd stubbed).
+  - OVH: the Additional IP block must be routed to the vRack for keepalived to move it.
+  - The gateway's input chain guards only the public address; its private side is the vRack's.
+  - Cloudflare (inbound HTTP) is out of scope here.
 
 - LUKS on the data volume in the installer (key fetched at boot); machined already refuses an
   unencrypted data dir.
