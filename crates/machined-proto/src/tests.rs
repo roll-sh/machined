@@ -61,6 +61,7 @@ fn facts() -> HostFacts {
         runtime: RuntimeKind::Gvisor,
         tiers: vec![Tier::Shared, Tier::Vm],
         private_addr: Some("10.0.3.7".into()),
+        move_port: Some(7443),
         move_cert_sha256: Some("ab".repeat(32)),
         replication: true,
         machined_version: "0.1.0".into(),
@@ -140,6 +141,31 @@ fn the_wire_matches_the_fixtures() {
             outcome: Outcome::Ok {
                 record: Some(record()),
             },
+            moved: None,
+        }),
+    );
+    check(
+        "reply_moved",
+        HostMessage::Reply(Reply {
+            command: "c_8".into(),
+            outcome: Outcome::Ok {
+                record: Some(MachineRecord {
+                    state: MachineState::Moved,
+                    ..record()
+                }),
+            },
+            moved: Some(MoveReport {
+                base: MoveBase::LeaveRunning,
+                catch_up_rounds: 2,
+                catch_up_bytes: 300 << 20,
+                catch_up_ms: 4100,
+                base_bytes: 900 << 20,
+                gap_wait_ms: 2300,
+                in_gap: true,
+                pause_ms: 640,
+                pause_bytes: 48 << 20,
+                total_ms: 9800,
+            }),
         }),
     );
     check(
@@ -152,6 +178,7 @@ fn the_wire_matches_the_fixtures() {
                     message: "4096 MB won't fit".into(),
                 },
             },
+            moved: None,
         }),
     );
     check(
@@ -407,4 +434,31 @@ fn debug_never_prints_secrets() {
         );
     }
     assert!(printed.contains("ROLL_AGENT_TOKEN"));
+}
+
+#[test]
+fn a_spec_address_must_be_a_fleet_machine_address() {
+    let with = |address: &str| {
+        MachineSpec {
+            address: Some(address.into()),
+            ..spec()
+        }
+        .validate()
+    };
+    assert!(with("10.64.0.7").is_ok());
+    assert!(with("10.127.255.254").is_ok());
+    for bad in [
+        "10.64.0.0",
+        "10.64.0.1",
+        "10.127.255.255",
+        "10.128.0.2",
+        "10.200.0.2",
+        "192.168.1.2",
+        "10.64.0.7/32",
+        "fd00::7",
+        "",
+    ] {
+        assert!(with(bad).is_err(), "{bad} was accepted");
+    }
+    assert!(MachineSpec { address: None, ..spec() }.validate().is_ok());
 }

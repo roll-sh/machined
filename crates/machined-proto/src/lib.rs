@@ -97,6 +97,10 @@ pub struct HostFacts {
     /// moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_addr: Option<String>,
+    /// The port of the move listener on `private_addr`: a move's [`MoveTarget::addr`] is
+    /// `private_addr:move_port`. Set exactly when `private_addr` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_port: Option<u16>,
     /// SHA-256 (lowercase hex) of the certificate the move listener presents; a source host
     /// pins it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -396,6 +400,44 @@ pub struct Reply {
     pub command: CommandId,
     #[serde(flatten)]
     pub outcome: Outcome,
+    /// A `send_to`'s phases, whether it succeeded or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<MoveReport>,
+}
+
+/// How a move went, measured on its source: what the machine noticed is `pause_ms`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct MoveReport {
+    /// What the target started from: `sleep` (the machine's last sleep checkpoint), `leave_running`
+    /// (a memory image taken while it ran), `live` (a VM, migrated live), or `disk` (a sleeping
+    /// machine: its checkpoint went with its disk).
+    pub base: MoveBase,
+    /// Disk increments sent while the machine ran, and their bytes.
+    pub catch_up_rounds: u32,
+    pub catch_up_bytes: u64,
+    pub catch_up_ms: u64,
+    /// The memory base sent while the machine ran (shared tier).
+    pub base_bytes: u64,
+    /// How long the source waited for a quiet gap before cutting over.
+    pub gap_wait_ms: u64,
+    /// Whether the cut-over started in a gap (else at the deadline).
+    pub in_gap: bool,
+    /// From the machine stopping (or the VM pausing) here to it running on the target.
+    pub pause_ms: u64,
+    /// Bytes sent during the pause: the last disk increment, and the memory diff or the VM's
+    /// last dirty pages.
+    pub pause_bytes: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveBase {
+    #[default]
+    Sleep,
+    LeaveRunning,
+    Live,
+    Disk,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -519,8 +561,33 @@ impl MachineSpec {
                 self.home
             ));
         }
+        if let Some(address) = &self.address
+            && fleet_address(address).is_none()
+        {
+            return Err(format!(
+                "{address} isn't a machine address: an IPv4 in {FLEET_NETWORK}/{FLEET_PREFIX} \
+                 past {FLEET_GATEWAY}"
+            ));
+        }
         Ok(())
     }
+}
+
+/// The fleet's machine addresses: [`MachineSpec::address`] is one of these.
+pub const FLEET_NETWORK: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 64, 0, 0);
+pub const FLEET_PREFIX: u8 = 10;
+/// Every host's bridge answers on this address: it's each fleet machine's next hop, so it's
+/// never a machine's. The network's own address (10.64.0.0) isn't either.
+pub const FLEET_GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 64, 0, 1);
+
+/// The address if it's a usable machine address: in the fleet's network, past the gateway,
+/// and not its broadcast address.
+pub fn fleet_address(address: &str) -> Option<std::net::Ipv4Addr> {
+    let ip: std::net::Ipv4Addr = address.parse().ok()?;
+    let mask = u32::MAX << (32 - u32::from(FLEET_PREFIX));
+    let n = u32::from(ip);
+    let inside = n & mask == u32::from(FLEET_NETWORK);
+    (inside && n > u32::from(FLEET_GATEWAY) && n != u32::from(FLEET_NETWORK) | !mask).then_some(ip)
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
