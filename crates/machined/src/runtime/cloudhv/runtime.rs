@@ -692,7 +692,7 @@ impl CloudHv {
 /// for the child to move itself into.
 fn cgroup_prepare(id: &str, memory_max: u64) -> Result<std::fs::File> {
     let root = Path::new(CGROUP_ROOT);
-    let parent = root.join("machined");
+    let parent = root.join(crate::config::cgroup_parent());
     let dir = root.join(layout::cgroup(id).trim_start_matches('/'));
     std::fs::create_dir_all(&dir).map_err(internal("making the VM's cgroup"))?;
     for at in [root, parent.as_path()] {

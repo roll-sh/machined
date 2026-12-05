@@ -88,6 +88,10 @@ struct RunArgs {
     aws: bool,
     #[arg(long, default_value = "http://169.254.169.254")]
     imds_url: String,
+    /// The cgroup (from the root) machines' cgroups go under; another for each machined
+    /// sharing a host's cgroups (the moves e2e runs two).
+    #[arg(long, default_value = "machined")]
+    cgroup_parent: String,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -123,6 +127,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         .then(|| std::time::Duration::from_secs(args.replicate_every_secs));
     config.move_dir = args.move_dir.clone();
     config.imds_url = args.aws.then(|| args.imds_url.clone());
+    machined::config::set_cgroup_parent(&args.cgroup_parent);
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("creating {}", config.data_dir.display()))?;
     match args.runtime {

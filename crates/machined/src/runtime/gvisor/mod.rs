@@ -84,7 +84,7 @@ impl Gvisor {
     }
 
     fn cgroup(id: &str) -> String {
-        format!("/machined/{id}")
+        crate::config::cgroup(id)
     }
 
     /// The home disk, made once with its quota.

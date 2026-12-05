@@ -64,3 +64,21 @@ pub fn backoff(base: Duration, cap: Duration, attempt: u32) -> Duration {
     let millis = ceiling.as_millis().max(1) as u64;
     Duration::from_millis(fastrand::u64(millis / 2..=millis))
 }
+
+static CGROUP_PARENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Puts machines' cgroups under `/<parent>` instead of `/machined` (two machineds on one host,
+/// as `scripts/e2e-moves.sh` runs them). Only the first call counts.
+pub fn set_cgroup_parent(parent: &str) {
+    let _ = CGROUP_PARENT.set(parent.trim_matches('/').to_string());
+}
+
+/// The parent of every machine's cgroup, from the cgroup root.
+pub fn cgroup_parent() -> &'static str {
+    CGROUP_PARENT.get().map_or("machined", String::as_str)
+}
+
+/// A machine's cgroup, from the cgroup root (`/machined/<id>`).
+pub fn cgroup(id: &str) -> String {
+    format!("/{}/{id}", cgroup_parent())
+}

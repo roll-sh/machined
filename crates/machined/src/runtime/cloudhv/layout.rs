@@ -86,7 +86,7 @@ impl Layout {
 
 /// `/machined/<id>`: the VMM's cgroup, capped at the VM's memory plus [`VM_OVERHEAD_MIB`].
 pub fn cgroup(id: &str) -> String {
-    format!("/machined/{id}")
+    crate::config::cgroup(id)
 }
 
 pub fn memory_max(machine: Machine<'_>) -> u64 {
