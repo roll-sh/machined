@@ -1,20 +1,22 @@
 # machined
 
-The agent on each server of roll's machine fleet. It runs **machines** (isolated Linux sandboxes,
-gVisor) for the control plane, [`machines`](https://github.com/roll-sh/machines), which serves
-machines.roll.sh. roll's agent sandboxes are its first user: each one is a machine running
-`roll agent up`.
+The agent on each server of roll's machine fleet. It runs **machines** for the control plane,
+[`machines`](https://github.com/roll-sh/machines), which serves machines.roll.sh, in two tiers:
+`shared` machines are gVisor sandboxes (memory not reserved), `vm` machines are Cloud Hypervisor
+microVMs (their own kernel, native Docker, memory reserved). roll's agent sandboxes are its first
+user: each one is a machine running `roll agent up`.
 
 ```
  machines.roll.sh (control plane)            one server (OVH eco, or AWS overflow)
  ┌───────────────────────────┐   WebSocket  ┌─────────────────────────────────────────┐
  │ scheduler, API, OVH, R2   │◀─────────────│ machined                                │
- │                           │  dialled by  │  ├─ link: hello, records, replies, usage │
- └───────────────────────────┘  the host    │  ├─ store: state dir (SQLite, 0600)     │
-                                            │  ├─ runtime: runsc (gVisor) │ fake      │
-                                            │  ├─ images: OCI pull → rootfs cache     │
-                                            │  ├─ disks: home per machine, quota       │
-                                            │  └─ network: netns + nftables per machine│
+ │                           │  dialled by  │ ├─ link: hello, records, replies, usage │
+ └───────────────────────────┘  the host    │ ├─ store: state dir (SQLite, 0600)      │
+                                            │ ├─ runtimes: runsc (shared tier),       │
+                                            │ │   cloud-hypervisor (vm tier) │ fake   │
+                                            │ ├─ images: OCI pull → rootfs cache      │
+                                            │ ├─ disks: home per machine, quota       │
+                                            │ └─ network: bridge, nftables, TAP/veth  │
                                             └─────────────────────────────────────────┘
 ```
 
@@ -27,10 +29,14 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
   - `link.rs` (the WebSocket, 1 MiB frames, jittered backoff), `enroll.rs`;
   - `store.rs` (SQLite: machines with their spec and env, `seq`, command replies);
   - `agent/` (commands, startup reconcile, exits, memory pressure, usage);
-  - `runtime/` (`fake.rs` for tests; `gvisor/` on Linux: `runsc` driven directly);
+  - `runtime/` (`fake.rs` for tests, both tiers; `tiered.rs`, which sends each machine to its
+    tier's runtime; on Linux `gvisor/` (`runsc` driven directly) and `cloudhv/`
+    (`cloud-hypervisor` and its API socket driven directly));
   - `image/` (registry pulls by digest, the hostile-layer unpacker), `bundle.rs` (`config.json`);
-  - `network/` (netns and veth per machine, the nftables ruleset, the SNI proxy), `disk.rs`,
-    `usage.rs`.
+  - `network/` (the fabric both runtimes share: bridge, the nftables ruleset over every port,
+    veth or TAP, the SNI proxy), `disk.rs`, `usage.rs`.
+- `crates/machined-init`: a `vm` machine's PID 1 (static, musl), and the config disk's format
+  it shares with machined.
 
 ## How it works
 
@@ -40,7 +46,9 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
   host holds, whether it's draining, and its `incarnation`.
 - **machined owns the truth for its host.** It stores every machine's record and sends each change
   (`record`, with a rising `seq` and its `cause`: the command that made it, or `exited`,
-  `memory_pressure`, `host_restart`, `idle`). The control plane only asks. `seq` is numbered by
+  `memory_pressure`, `host_restart`, `idle`). The cause is stored on the record too
+  (`last_cause`), so a `hello` carries why each machine is as it is, including a stop the host
+  made while the link was down. The control plane only asks. `seq` is numbered by
   the state database, and the `incarnation` (128 random bits, hex) is made with it: a host that
   loses its state starts `seq` again under a new incarnation, and the control plane takes its
   records afresh.
@@ -49,6 +57,10 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
   (an id it can't put in a path, an image not pinned by a valid `sha256:` digest, a zero size, a
   home that isn't absolute or has `..`) is `invalid_spec`; the control plane checks the same
   rules before sending one.
+- **Tiers.** `facts.tiers` says what the host runs: `[shared]`, or `[shared, vm]` with the VM
+  tier on. A create for a tier the host doesn't run answers `no_capacity` ("this host doesn't
+  run vm machines") and never runs on the other runtime. A VM's memory plus 160 MiB must also
+  fit above the pressure floor; the control plane reserves the same.
 - **Lifecycle.** `create` → `running`; `stop` → `stopped` (disk kept); `sleep` → `sleeping`
   (memory checkpoint on the host's NVMe, `runsc checkpoint`); `wake` restores it
   (`runsc restore`), or cold-boots on the same disk when the checkpoint can't be used, and says
@@ -57,10 +69,11 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
   `start` on a running one) is a no-op success; `start` on a running machine still stores a given
   `env` for its next boot, so a rotated secret isn't lost. `start` on a sleeping machine is
   `invalid_state` (`wake` it).
-- **Memory isn't reserved.** gVisor shares host memory across machines. A machine's size is a
-  limit. machined reports real use every 10 s and the scheduler places by it. Under memory
-  pressure machined stops the heaviest machines first and says so in their records (`error`,
-  and the cause `memory_pressure`).
+- **A shared machine's memory isn't reserved.** gVisor shares host memory across machines. A
+  machine's size is a limit. machined reports real use every 10 s and the scheduler places by
+  it. Under memory pressure machined stops the heaviest shared machines first (VMs only when no
+  shared machine is left: their memory is reserved and counted) and says so in their records
+  (`error`, and the cause `memory_pressure`).
 - **Isolation, always on:**
   - gVisor (`runsc`, systrap platform), every machine its own sandbox, non-root inside.
   - A network namespace per machine on a bridge where machines can't reach each other, and an
@@ -78,12 +91,45 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
   output. The process runs as uid 1000 with no capabilities, `noNewPrivileges`, cgroup limits
   from its size (`memory.max`, a CPU quota of `vcpus`, a pids cap) at `/machined/<id>`, and
   the home disk bind-mounted at `spec.home`.
+- **The VM tier: one Cloud Hypervisor microVM per machine**, driven through `cloud-hypervisor`
+  and its HTTP API socket (no libvirt; `ch-remote` is only for people):
+  - **Boot**: `--kernel <vmlinux> --initramfs <machined-init> --cpus boot=<vcpus> --memory
+    size=<memory_mb>M`, four virtio disks the guest finds by serial (never by order), a
+    virtio-net on the machine's TAP, the console to a file in the state dir, and
+    `--guest-reset-action exit-vmm`. The VMM runs in its own session (it outlives a machined
+    restart, which finds it again by its API socket) and in cgroup `/machined/<id>` with
+    `memory.max` = memory + 160 MiB, entered before it allocates guest memory. Usage is that
+    cgroup's `memory.current` (guest memory the VM touched plus the VMM's own) and `cpu.stat`.
+  - **The guest**: the pinned kernel configures eth0 from `ip=` on its command line (address
+    from the slot, the gateway, up to two resolvers). `machined-init` mounts the image
+    read-only under an overlay whose upper layer is the scratch disk, mounts the home disk at
+    `spec.home` (`discard`, so deletes give blocks back to the sparse file), writes resolv.conf
+    and hosts, brings `lo` up, starts `dockerd` when the image has one (its data on the home
+    disk, `<home>/.docker-data`), runs the command as uid 1000 (in the `docker` group when
+    there is one) with the env a sandbox gets, and powers the VM off when the command exits.
+  - **Stop**: the ACPI power button (init sends the command SIGTERM, SIGKILL 10 s later, then
+    powers off), SIGKILL to the VMM after 25 s. **Sleep**: pause, `vm.snapshot` to
+    `<data>/checkpoints/<id>`, end the VMM, then the `complete` marker (a snapshot is usable
+    only once it's whole and its VMM is gone; a new one removes the marker first). **Wake**:
+    `--restore` then `vm.resume`, the snapshot dropped once memory is copied back; any failure
+    cold-boots on the same disks, and `last_wake` says which. **Delete** removes the disks,
+    the snapshot, the config disk and the log. Exits and memory pressure are noticed and
+    reported as for gVisor.
+  - Errors come from the VMM's own log (`<state>/vm-logs/<id>.log`, its stderr), never from the
+    guest's console.
+  - **Docker in a VM has no bridge networking.** The pinned guest kernel (Cloud Hypervisor's
+    `ch_defconfig`) has no netfilter and no bridge, so `dockerd` runs with `--bridge=none
+    --iptables=false`: containers on the default network get only `lo`; `--network host` works.
+    (Checked by booting the kernel and `machined-init` with `docker:27-dind` as the image under
+    QEMU.) A kernel of our own would lift this ("Next").
 - **Slots.** Each machine holds a slot (2–65533, stored): its address is 10.200.x.y from it, its
-  host veth is `mh<slot>`, and its XFS quota project is 100000 + slot.
+  port on the bridge is a veth `mh<slot>` (shared) or a TAP `mt<slot>` (vm, MAC
+  `52:54:0a:c8:<slot>`), and its XFS quota project is 100000 + slot.
 - **Network.** A fresh netns (`machined-<id>`) per boot or restore (runsc takes the interface
-  over), a veth on bridge `mbr0` (10.200.0.1/16, ports isolated), masquerade out, IPv4 only.
-  One nftables ruleset (`table inet machined`, `table bridge machined`) is rendered whole from
-  the machines and replaced atomically with `nft -f` on every change. It drops traffic between
+  over) with a veth on bridge `mbr0`, or for a VM a fresh TAP on `mbr0` (10.200.0.1/16, ports
+  isolated), masquerade out, IPv4 only. One nftables ruleset (`table inet machined`, `table
+  bridge machined`) is rendered whole from every machine of both tiers (a TAP gets exactly the
+  rules a veth does) and replaced atomically with `nft -f` on every change. It drops traffic between
   machines (bridged and routed), to private, CGNAT, link-local, loopback, multicast and
   reserved ranges and the host's own addresses, all IPv6, and a port speaking for another
   machine's address. `none` drops all egress. `allow` redirects TCP 443 to machined's SNI proxy
@@ -95,6 +141,19 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
   `<state>/bundles/<id>/config.json` (it holds env values: state dir, 0600). Home quotas are XFS
   project quotas when the data dir's filesystem has them (`prjquota`); otherwise machined logs,
   per machine, that the quota is not enforced, and its facts say `disk_quota_enforced: false`.
+  A VM's disks are files (nothing is mounted on the host; ext4 images built with `mkfs.ext4 -d`):
+  - `<data>/images/<digest>/rootfs.ext4`: the image's rootfs as a read-only ext4, built once per
+    digest from the cached rootfs and shared by every VM of that image;
+  - `<data>/machines/<id>/scratch.ext4`: the overlay's upper layer, sparse, capped at
+    `--overlay-mb`, made fresh at every cold boot (a restore keeps it);
+  - `<data>/machines/<id>/home.ext4`: a sparse ext4 of `disk_gb`, its root owned by uid 1000.
+    The file's size is the quota, always enforced; `disk_used_bytes` is its allocated blocks
+    (ext4's own metadata included);
+  - `<state>/vm/<id>/{config.img,api.sock,pid,console.log}` (0700): the read-only config disk
+    (command, home, uid and env: the only place a VM's env values are on the host, 0600), the
+    API socket, the VMM's pid and the guest's console;
+  - `<state>/vm-logs/<id>.log`, and `<data>/vm/initramfs.cpio` (`machined-init`, rewritten at
+    every start).
 - **Disks are encrypted at rest** (LUKS2 on the data volume, key fetched at boot, never on the
   disk). That's the installer's job, not machined's; machined refuses to start on a data dir that
   isn't on an encrypted device unless `--allow-unencrypted` (development).
@@ -113,12 +172,23 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
 - `machined run --control-plane <url> --state-dir <dir> --data-dir <dir> [--enroll-token-file
   <f>] [--runtime gvisor|fake] [--allow-unencrypted]`. `deploy/install.sh` installs it on Ubuntu
   24.04 with a pinned, checksum-checked gVisor release (runsc and its `gvisor-bin/` sidecars),
-  and `deploy/machined.service` runs it (`KillMode=process`: sandboxes outlive a restart, and
-  machined finds them again).
+  and `deploy/machined.service` runs it (`KillMode=process`: sandboxes and VMs outlive a
+  restart, and machined finds them again).
+- The VM tier: `--vm` (or `MACHINED_VM=1`), with `--cloud-hypervisor`
+  (`/usr/local/bin/cloud-hypervisor`), `--vm-kernel` (`/usr/local/lib/machined/vmlinux`) and
+  `--vm-init` (`/usr/local/lib/machined/machined-init`). It's on only when `/dev/kvm`, those
+  three and `mkfs.ext4` are there; otherwise machined logs why and runs `shared` machines only
+  (`facts.tiers` says so). `--overlay-mb` caps a VM's scratch disk as it caps a sandbox's
+  overlay.
+- On a server with KVM the installer also installs Cloud Hypervisor v55.0's static
+  `cloud-hypervisor` and `ch-remote`, and the guest kernel Cloud Hypervisor publishes
+  (`cloud-hypervisor/linux` `ch-release-v7.2.8-20261125`: `vmlinux-x86_64`, or `Image-arm64`),
+  each pinned by URL and sha512; puts the bundle's `machined-init` in `/usr/local/lib/machined/`;
+  and writes `MACHINED_VM=1` to `/etc/machined/env`. `--no-vm` leaves the tier off.
 - The installer reads `MACHINED_CONTROL_PLANE` and `MACHINED_ENROLL_TOKEN` from its environment
   (never its arguments) and writes the token to `/etc/machined/enroll-token` 0600 without printing
-  it. It runs from a bundle: `deploy/bundle.sh <machined> <out.tar.gz>` packs a Linux build with
-  `install.sh` and `machined.service`. The control plane's OVH install fetches that bundle from
+  it. It runs from a bundle: `deploy/bundle.sh <machined> <machined-init> <out.tar.gz>` packs a Linux
+  build with `machined-init` (static, musl), `install.sh` and `machined.service`. The control plane's OVH install fetches that bundle from
   `MACHINES_INSTALLER_URL`, unpacks it and runs `install.sh`. This repo is private, so the bundle
   has no public URL: host it where the control plane can reach it (a GitHub release asset's API
   URL, `https://api.github.com/repos/roll-sh/machined/releases/assets/<id>`, works with a
@@ -127,6 +197,11 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
 - `scripts/e2e.sh` runs real gVisor in a privileged Docker container: Linux clippy, then one
   machine through create → sleep → wake (restored) → a broken checkpoint (cold boot) → delete,
   and three machines probing the egress policies from inside.
+- `scripts/e2e-vm.sh` does the same with real VMs (one VM through create → sleep → wake
+  (restored) → a broken snapshot (cold boot) → stop → delete; three VMs probing the policies),
+  in a privileged container with `/dev/kvm` and the installer's pins. It needs KVM where Docker
+  runs: without `/dev/kvm` it says so and exits 77 (skipped, never passed). Docker Desktop on
+  macOS has none.
 
 ## Next
 
@@ -139,3 +214,12 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
 - The SNI proxy doesn't exclude the host's own public addresses when a name resolves to them,
   and DNS from `allow` machines is open to the configured resolvers (a possible side channel).
 - Cgroup v2 only; `runsc events` is the fallback when the cgroup files aren't readable.
+- The VM tier:
+  - `scripts/e2e-vm.sh` hasn't run on a KVM host yet (only the guest, under QEMU, and Cloud
+    Hypervisor's parsing of both command lines were checked).
+  - Give idle VM memory back: virtio-balloon with free page reporting (the guest kernel has
+    both), and then have the control plane count a VM's real use instead of its full size.
+  - A guest kernel of our own with netfilter, bridge and IPv6, so Docker's default network
+    works in a VM.
+  - `cpu.max` for a VM's cgroup (its vCPU count is the only cap now).
+  - Garbage-collect `rootfs.ext4` images with the other rootfs caches.
