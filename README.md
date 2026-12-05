@@ -115,6 +115,15 @@ machines.roll.sh. roll's agent sandboxes are its first user: each one is a machi
   24.04 with a pinned, checksum-checked gVisor release (runsc and its `gvisor-bin/` sidecars),
   and `deploy/machined.service` runs it (`KillMode=process`: sandboxes outlive a restart, and
   machined finds them again).
+- The installer reads `MACHINED_CONTROL_PLANE` and `MACHINED_ENROLL_TOKEN` from its environment
+  (never its arguments) and writes the token to `/etc/machined/enroll-token` 0600 without printing
+  it. It runs from a bundle: `deploy/bundle.sh <machined> <out.tar.gz>` packs a Linux build with
+  `install.sh` and `machined.service`. The control plane's OVH install fetches that bundle from
+  `MACHINES_INSTALLER_URL`, unpacks it and runs `install.sh`. This repo is private, so the bundle
+  has no public URL: host it where the control plane can reach it (a GitHub release asset's API
+  URL, `https://api.github.com/repos/roll-sh/machined/releases/assets/<id>`, works with a
+  read-only token in `MACHINES_INSTALLER_TOKEN`, sent as a bearer header with
+  `Accept: application/octet-stream`; or a presigned object URL with no token).
 - `scripts/e2e.sh` runs real gVisor in a privileged Docker container: Linux clippy, then one
   machine through create → sleep → wake (restored) → a broken checkpoint (cold boot) → delete,
   and three machines probing the egress policies from inside.
