@@ -18,6 +18,7 @@ struct Net {
     port: String,
     egress: Egress,
     domains: Vec<String>,
+    fleet: bool,
 }
 
 impl Net {
@@ -27,17 +28,21 @@ impl Net {
             NetworkPolicy::Allow { domains } => (Egress::Allow, domains.clone()),
             NetworkPolicy::None => (Egress::None, vec![]),
         };
+        let net = super::port_net(machine);
         Net {
-            ip: super::ip(machine.slot),
-            port: super::port(machine.spec.tier, machine.slot),
+            ip: net.addr,
+            port: super::port_for(machine),
             egress,
             domains,
+            fleet: net.fleet,
         }
     }
 }
 
 pub struct Fabric {
     dns: Vec<Ipv4Addr>,
+    /// The fleet's private network's interface, when the host is on one.
+    private_iface: Option<String>,
     nets: Mutex<HashMap<String, Net>>,
     /// Serializes rendering and applying the ruleset.
     firewall: tokio::sync::Mutex<()>,
@@ -50,9 +55,10 @@ fn internal(what: &str, e: anyhow::Error) -> RuntimeError {
 }
 
 impl Fabric {
-    pub fn new(dns: Vec<Ipv4Addr>) -> Fabric {
+    pub fn new(dns: Vec<Ipv4Addr>, private_iface: Option<String>) -> Fabric {
         Fabric {
             dns,
+            private_iface,
             nets: Mutex::default(),
             firewall: tokio::sync::Mutex::default(),
             allowed: proxy::Allowed::default(),
@@ -77,6 +83,9 @@ impl Fabric {
                 nets.insert(m.spec.id.clone(), Net::of(*m));
             }
         }
+        for m in machines {
+            self.route(*m).await?;
+        }
         self.apply().await?;
         self.proxy
             .get_or_try_init(|| proxy::start(self.allowed.clone()))
@@ -85,20 +94,35 @@ impl Fabric {
         Ok(())
     }
 
-    /// Records the machine's policy and applies the whole ruleset.
+    /// Records the machine's policy, routes its fleet address here, and applies the whole
+    /// ruleset.
     pub async fn track(&self, machine: Machine<'_>) -> Result<()> {
         self.nets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(machine.spec.id.clone(), Net::of(machine));
+        self.route(machine).await?;
         self.apply().await
     }
 
+    async fn route(&self, machine: Machine<'_>) -> Result<()> {
+        if let Some(addr) = super::fleet_addr(machine) {
+            setup::route_add(addr)
+                .await
+                .map_err(|e| internal("routing the machine's address", e))?;
+        }
+        Ok(())
+    }
+
     pub async fn untrack(&self, id: &str) -> Result<()> {
-        self.nets
+        let gone = self
+            .nets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        if let Some(net) = gone.filter(|n| n.fleet) {
+            setup::route_del(net.ip).await;
+        }
         self.apply().await
     }
 
@@ -112,6 +136,7 @@ impl Fabric {
                     ip: n.ip,
                     port: n.port.clone(),
                     egress: n.egress,
+                    fleet: n.fleet,
                 })
                 .collect();
             let allowed = nets
@@ -128,6 +153,7 @@ impl Fabric {
             host_addrs: &host_addrs,
             resolvers: &self.dns,
             machines: &machines,
+            private_iface: self.private_iface.as_deref(),
         });
         setup::apply(&rules)
             .await

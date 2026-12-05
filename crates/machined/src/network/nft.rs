@@ -18,9 +18,11 @@ pub enum Egress {
 pub struct MachineNet {
     pub ip: Ipv4Addr,
     /// The machine's port on the bridge: a sandbox's veth (`mh<slot>`) or a VM's TAP
-    /// (`mt<slot>`). The rules are the same for both.
+    /// (`mt<slot>`, or `mf…` for a fleet address). The rules are the same for both.
     pub port: String,
     pub egress: Egress,
+    /// Whether `ip` is the machine's fleet address (routed here as a `/32`).
+    pub fleet: bool,
 }
 
 pub struct Ruleset<'a> {
@@ -29,6 +31,10 @@ pub struct Ruleset<'a> {
     /// DNS resolvers `allow` machines may query.
     pub resolvers: &'a [Ipv4Addr],
     pub machines: &'a [MachineNet],
+    /// The interface of the fleet's private network: traffic to it isn't masqueraded (a fleet
+    /// machine keeps its address through the egress gateways), and the gateways reach fleet
+    /// machines through it.
+    pub private_iface: Option<&'a str>,
 }
 
 fn set(name: &str, interval: bool, elements: impl IntoIterator<Item = String>) -> String {
@@ -81,6 +87,26 @@ pub fn render(rules: &Ruleset<'_>) -> String {
         of(rules.machines, Egress::Allow),
     ));
     out.push_str(&set("egress_none", false, of(rules.machines, Egress::None)));
+    let fleet: Vec<String> = rules
+        .machines
+        .iter()
+        .filter(|m| m.fleet)
+        .map(|m| m.ip.to_string())
+        .collect();
+    // Where machines' traffic may come from: the slots' subnet, and each fleet address here.
+    out.push_str(&set(
+        "sources",
+        true,
+        std::iter::once(SUBNET.to_string()).chain(fleet.iter().cloned()),
+    ));
+    out.push_str(&set("fleet", false, fleet));
+    let (inbound, not_private) = match rules.private_iface {
+        Some(iface) => (
+            format!("        iifname \"{iface}\" oifname \"{BRIDGE}\" ip daddr @fleet accept\n"),
+            format!(" oifname != \"{iface}\""),
+        ),
+        None => (String::new(), String::new()),
+    };
     let _ = write!(
         out,
         r#"
@@ -100,9 +126,9 @@ pub fn render(rules: &Ruleset<'_>) -> String {
     chain forward {{
         type filter hook forward priority filter; policy accept;
         oifname "{BRIDGE}" ct state established,related accept
-        oifname "{BRIDGE}" drop
+{inbound}        oifname "{BRIDGE}" drop
         iifname "{BRIDGE}" meta nfproto ipv6 drop
-        iifname "{BRIDGE}" ip saddr != {SUBNET} drop
+        iifname "{BRIDGE}" ip saddr != @sources drop
         iifname "{BRIDGE}" ip daddr @blocked drop
         iifname "{BRIDGE}" ip saddr @egress_none drop
         iifname "{BRIDGE}" ip saddr @egress_allow ip daddr @resolvers meta l4proto {{ tcp, udp }} th dport 53 accept
@@ -111,7 +137,7 @@ pub fn render(rules: &Ruleset<'_>) -> String {
 
     chain postrouting {{
         type nat hook postrouting priority srcnat; policy accept;
-        ip saddr {SUBNET} oifname != "{BRIDGE}" masquerade
+        ip saddr @sources oifname != "{BRIDGE}"{not_private} masquerade
     }}
 }}
 
@@ -156,22 +182,26 @@ mod tests {
                 ip: Ipv4Addr::new(10, 200, 0, 2),
                 port: "mh2".into(),
                 egress: Egress::Public,
+                fleet: false,
             },
             MachineNet {
                 ip: Ipv4Addr::new(10, 200, 0, 3),
                 port: "mh3".into(),
                 egress: Egress::Allow,
+                fleet: false,
             },
             MachineNet {
                 ip: Ipv4Addr::new(10, 200, 0, 4),
                 port: "mh4".into(),
                 egress: Egress::None,
+                fleet: false,
             },
         ];
         let rules = render(&Ruleset {
             host_addrs: &[Ipv4Addr::new(51, 38, 1, 2), Ipv4Addr::new(10, 200, 0, 1)],
             resolvers: &[Ipv4Addr::new(1, 1, 1, 1)],
             machines: &machines,
+            private_iface: None,
         });
         let has = |line: &str| assert!(rules.contains(line), "missing {line:?} in\n{rules}");
         // Always blocked, whatever the policy, including the host's own address.
@@ -200,7 +230,9 @@ mod tests {
         has("ip saddr @egress_allow tcp dport 443 redirect to :15443");
         has(r#"iifname "mbr0" ip saddr @egress_allow drop"#);
         has(r#"iifname "mbr0" ip saddr @egress_none drop"#);
-        has(r#"ip saddr 10.200.0.0/16 oifname != "mbr0" masquerade"#);
+        has(r#"ip saddr @sources oifname != "mbr0" masquerade"#);
+        has(r#"iifname "mbr0" ip saddr != @sources drop"#);
+        has("set sources { type ipv4_addr; flags interval; elements = { 10.200.0.0/16 } }");
         // The host itself is closed to machines but for the proxy.
         has(r#"iifname "mbr0" ip saddr @egress_allow tcp dport 15443 accept"#);
         has("        iifname \"mbr0\" drop\n");
@@ -219,12 +251,14 @@ mod tests {
                         ip: crate::network::ip(slot),
                         port: port(slot),
                         egress,
+                        fleet: false,
                     })
                     .collect();
             render(&Ruleset {
                 host_addrs: &host_addrs,
                 resolvers: &resolvers,
                 machines: &machines,
+                private_iface: None,
             })
         };
         let veths = render_with(crate::network::host_veth);
@@ -249,5 +283,62 @@ mod tests {
         assert_eq!(veths_as_taps, taps);
         assert!(taps.contains("set egress_none { type ipv4_addr; elements = { 10.200.0.4 } }"));
         assert!(taps.contains(r#"meta ibrname "mbr0" drop"#));
+    }
+
+    #[test]
+    fn fleet_addresses_are_isolated_like_slots_and_reach_the_private_network_unmasqueraded() {
+        let machines = [
+            MachineNet {
+                ip: Ipv4Addr::new(10, 64, 0, 7),
+                port: "mh2".into(),
+                egress: Egress::Public,
+                fleet: true,
+            },
+            MachineNet {
+                ip: Ipv4Addr::new(10, 64, 3, 9),
+                port: "mf000309".into(),
+                egress: Egress::None,
+                fleet: true,
+            },
+            MachineNet {
+                ip: Ipv4Addr::new(10, 200, 0, 4),
+                port: "mh4".into(),
+                egress: Egress::Allow,
+                fleet: false,
+            },
+        ];
+        let rules = render(&Ruleset {
+            host_addrs: &[Ipv4Addr::new(51, 38, 1, 2), Ipv4Addr::new(10, 0, 3, 7)],
+            resolvers: &[Ipv4Addr::new(1, 1, 1, 1)],
+            machines: &machines,
+            private_iface: Some("vrack0"),
+        });
+        let has = |line: &str| assert!(rules.contains(line), "missing {line:?} in\n{rules}");
+        // Each port speaks only as its own address, a fleet one included.
+        has(r#"iifname "mh2" ether type ip ip saddr != 10.64.0.7 drop"#);
+        has(r#"iifname "mh2" ether type arp arp saddr ip != 10.64.0.7 drop"#);
+        has(r#"iifname "mf000309" ether type ip ip saddr != 10.64.3.9 drop"#);
+        // Machines never reach each other (the fleet's range is in the blocked one), nor the
+        // private network's hosts.
+        has("10.0.0.0/8");
+        has(r#"iifname "mbr0" ip daddr @blocked drop"#);
+        has(r#"meta ibrname "mbr0" drop"#);
+        has(r#"iifname "mbr0" ip saddr @egress_none drop"#);
+        has("set egress_none { type ipv4_addr; elements = { 10.64.3.9 } }");
+        // Sources are the slots' subnet and the fleet addresses held here.
+        has(
+            "set sources { type ipv4_addr; flags interval; elements = { 10.200.0.0/16, 10.64.0.7, 10.64.3.9 } }",
+        );
+        has(r#"iifname "mbr0" ip saddr != @sources drop"#);
+        // The gateways reach fleet machines over the private network; nothing else comes in.
+        has("set fleet { type ipv4_addr; elements = { 10.64.0.7, 10.64.3.9 } }");
+        let inbound = r#"iifname "vrack0" oifname "mbr0" ip daddr @fleet accept"#;
+        has(inbound);
+        assert!(
+            rules.find(inbound).unwrap() < rules.find("        oifname \"mbr0\" drop").unwrap(),
+            "inbound must come before the drop"
+        );
+        // Public egress is masqueraded; traffic to the private network keeps its address.
+        has(r#"ip saddr @sources oifname != "mbr0" oifname != "vrack0" masquerade"#);
     }
 }

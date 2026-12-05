@@ -94,15 +94,12 @@ pub fn memory_max(machine: Machine<'_>) -> u64 {
 }
 
 /// The guest kernel's command line: the console, no reboot loop on a panic (the VMM exits on
-/// a reset), and the network from the slot (`ip=`, which the kernel sets up itself; the
-/// resolvers land in `/proc/net/pnp`, which init copies to resolv.conf).
-pub fn kernel_cmdline(slot: u32, dns: &[Ipv4Addr]) -> String {
-    let mask = Ipv4Addr::from(u32::MAX << (32 - u32::from(network::PREFIX)));
-    let mut ip = format!(
-        "ip={}::{}:{mask}::eth0:off",
-        network::ip(slot),
-        network::GATEWAY
-    );
+/// a reset), and the network (`ip=`, which the kernel sets up itself; the resolvers land in
+/// `/proc/net/pnp`, which init copies to resolv.conf): the machine's fleet address, or its
+/// slot's.
+pub fn kernel_cmdline(net: &network::PortNet, dns: &[Ipv4Addr]) -> String {
+    let mask = Ipv4Addr::from(u32::MAX << (32 - u32::from(net.prefix)));
+    let mut ip = format!("ip={}::{}:{mask}::eth0:off", net.addr, net.gateway);
     for resolver in dns.iter().take(2) {
         ip.push_str(&format!(":{resolver}"));
     }
@@ -130,10 +127,16 @@ fn vmm_args(layout: &Layout, id: &str) -> Vec<String> {
     ]
 }
 
+/// A VMM with no VM, to receive one by migration.
+pub fn vmm_only_args(layout: &Layout, id: &str) -> Vec<String> {
+    vmm_args(layout, id)
+}
+
 /// `cloud-hypervisor` arguments for a cold boot. Nothing here is secret: env values are on the
 /// config disk only, never on a command line.
 pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
-    let (layout, spec, slot) = (boot.layout, boot.machine.spec, boot.machine.slot);
+    let (layout, spec) = (boot.layout, boot.machine.spec);
+    let net = network::port_net(boot.machine);
     let id = spec.id.as_str();
     let mut args = vmm_args(layout, id);
     let disk = |p: &Path, serial: &str, readonly: bool| {
@@ -147,7 +150,7 @@ pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
         "--initramfs".into(),
         path(&layout.initramfs()),
         "--cmdline".into(),
-        kernel_cmdline(slot, boot.dns),
+        kernel_cmdline(&net, boot.dns),
         "--cpus".into(),
         format!("boot={}", spec.size.vcpus),
         "--memory".into(),
@@ -158,7 +161,7 @@ pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
         disk(&layout.home_disk(id), HOME_SERIAL, false),
         disk(&layout.config_disk(id), CONFIG_SERIAL, true),
         "--net".into(),
-        format!("tap={},mac={}", network::tap(slot), network::mac(slot)),
+        format!("tap={},mac={}", network::tap_for(boot.machine), net.mac),
         "--console".into(),
         format!("file={}", path(&layout.console(id))),
         "--serial".into(),
@@ -276,6 +279,8 @@ mod tests {
             home: "/home/roll".into(),
             metadata: BTreeMap::new(),
             network: NetworkPolicy::Public,
+            address: None,
+            generation: 1,
         }
     }
 
@@ -359,11 +364,26 @@ mod tests {
 
     #[test]
     fn the_cmdline_takes_up_to_two_resolvers() {
+        let mut spec = spec();
+        let slot = Machine {
+            spec: &spec,
+            slot: 2,
+        };
+        let net = network::port_net(slot);
         assert!(
-            kernel_cmdline(2, &[]).ends_with("ip=10.200.0.2::10.200.0.1:255.255.0.0::eth0:off")
+            kernel_cmdline(&net, &[]).ends_with("ip=10.200.0.2::10.200.0.1:255.255.0.0::eth0:off")
         );
         let three = [Ipv4Addr::new(1, 1, 1, 1); 3];
-        assert!(kernel_cmdline(2, &three).ends_with(":off:1.1.1.1:1.1.1.1"));
+        assert!(kernel_cmdline(&net, &three).ends_with(":off:1.1.1.1:1.1.1.1"));
+        // A fleet address is the same wherever the VM runs, with the fleet's gateway.
+        spec.address = Some("10.64.3.9".into());
+        let fleet = network::port_net(Machine {
+            spec: &spec,
+            slot: 2,
+        });
+        assert!(
+            kernel_cmdline(&fleet, &[]).ends_with("ip=10.64.3.9::10.64.0.1:255.192.0.0::eth0:off")
+        );
     }
 
     #[test]

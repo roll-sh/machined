@@ -9,7 +9,7 @@ use anyhow::{Context, bail};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use super::{BRIDGE, GATEWAY, PREFIX, host_veth, ip, netns, tap};
+use super::{BRIDGE, BRIDGE_MAC, FLEET_GATEWAY, GATEWAY, PREFIX, PortNet, host_veth, netns};
 
 async fn run(program: &str, args: &[&str]) -> anyhow::Result<String> {
     let out = Command::new(program)
@@ -31,17 +31,23 @@ pub fn netns_path(id: &str) -> PathBuf {
     PathBuf::from("/run/netns").join(netns(id))
 }
 
-/// Makes `mbr0` with the gateway address, and turns on forwarding. Safe to repeat.
+/// Makes `mbr0` with the slots' gateway address and the fleet's (a `/32`: each fleet machine
+/// gets its own route), the MAC every host's bridge has, and turns on forwarding and
+/// conntrack's byte counters (quiet detection reads them). Safe to repeat.
 pub async fn bridge() -> anyhow::Result<()> {
     if run("ip", &["link", "show", BRIDGE]).await.is_err() {
         run("ip", &["link", "add", BRIDGE, "type", "bridge"]).await?;
     }
-    let cidr = format!("{GATEWAY}/{PREFIX}");
+    run("ip", &["link", "set", BRIDGE, "address", BRIDGE_MAC]).await?;
     let addrs = run("ip", &["-4", "-o", "addr", "show", "dev", BRIDGE]).await?;
-    if !addrs.contains(&format!(" {cidr} ")) {
-        run("ip", &["addr", "add", &cidr, "dev", BRIDGE]).await?;
+    for cidr in [format!("{GATEWAY}/{PREFIX}"), format!("{FLEET_GATEWAY}/32")] {
+        if !addrs.contains(&format!(" {cidr} ")) {
+            run("ip", &["addr", "add", &cidr, "dev", BRIDGE]).await?;
+        }
     }
     run("ip", &["link", "set", BRIDGE, "up"]).await?;
+    // Absent when conntrack isn't loaded yet; nftables' first `ct` rule loads it.
+    let _ = run("sysctl", &["-qw", "net.netfilter.nf_conntrack_acct=1"]).await;
     run("sysctl", &["-qw", "net.ipv4.ip_forward=1"]).await?;
     run(
         "sysctl",
@@ -51,9 +57,9 @@ pub async fn bridge() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A fresh netns for the machine, with `eth0` at its slot's address on the bridge. runsc takes
-/// the interface over (and clears its addresses), so every boot or restore gets a new one.
-pub async fn attach(id: &str, slot: u32) -> anyhow::Result<()> {
+/// A fresh netns for the machine, with `eth0` at its address (and MAC) on the bridge. runsc
+/// takes the interface over (and clears its addresses), so every boot or restore gets a new one.
+pub async fn attach(id: &str, slot: u32, net: &PortNet) -> anyhow::Result<()> {
     detach(id, slot).await;
     let ns = netns(id);
     let veth = host_veth(slot);
@@ -69,7 +75,12 @@ pub async fn attach(id: &str, slot: u32) -> anyhow::Result<()> {
     run("ip", &["link", "set", &veth, "up"]).await?;
     // Ports can't talk to each other on the bridge, besides the nftables rule.
     run("bridge", &["link", "set", "dev", &veth, "isolated", "on"]).await?;
-    let addr = format!("{}/{PREFIX}", ip(slot));
+    let addr = format!("{}/{}", net.addr, net.prefix);
+    run(
+        "ip",
+        &["-n", &ns, "link", "set", "eth0", "address", &net.mac],
+    )
+    .await?;
     run("ip", &["-n", &ns, "addr", "add", &addr, "dev", "eth0"]).await?;
     run("ip", &["-n", &ns, "link", "set", "eth0", "up"]).await?;
     run("ip", &["-n", &ns, "link", "set", "lo", "up"]).await?;
@@ -82,7 +93,7 @@ pub async fn attach(id: &str, slot: u32) -> anyhow::Result<()> {
             "add",
             "default",
             "via",
-            &GATEWAY.to_string(),
+            &net.gateway.to_string(),
         ],
     )
     .await?;
@@ -103,18 +114,49 @@ pub async fn attach(id: &str, slot: u32) -> anyhow::Result<()> {
 
 /// A fresh TAP for a VM's network device, on the bridge and isolated like a veth. The VMM
 /// opens it by name; the guest configures its own address (from the kernel command line).
-pub async fn tap_up(slot: u32) -> anyhow::Result<()> {
-    tap_down(slot).await;
-    let tap = tap(slot);
-    run("ip", &["tuntap", "add", "dev", &tap, "mode", "tap"]).await?;
-    run("ip", &["link", "set", &tap, "master", BRIDGE]).await?;
-    run("ip", &["link", "set", &tap, "up"]).await?;
-    run("bridge", &["link", "set", "dev", &tap, "isolated", "on"]).await?;
+pub async fn tap_up(tap: &str) -> anyhow::Result<()> {
+    tap_down(tap).await;
+    run("ip", &["tuntap", "add", "dev", tap, "mode", "tap"]).await?;
+    run("ip", &["link", "set", tap, "master", BRIDGE]).await?;
+    run("ip", &["link", "set", tap, "up"]).await?;
+    run("bridge", &["link", "set", "dev", tap, "isolated", "on"]).await?;
     Ok(())
 }
 
-pub async fn tap_down(slot: u32) {
-    let _ = run("ip", &["link", "del", &tap(slot)]).await;
+pub async fn tap_down(tap: &str) {
+    let _ = run("ip", &["link", "del", tap]).await;
+}
+
+/// Routes a fleet machine's address to the bridge, from the fleet gateway's address.
+pub async fn route_add(addr: Ipv4Addr) -> anyhow::Result<()> {
+    let to = format!("{addr}/32");
+    let src = FLEET_GATEWAY.to_string();
+    run("ip", &["route", "replace", &to, "dev", BRIDGE, "src", &src]).await?;
+    Ok(())
+}
+
+pub async fn route_del(addr: Ipv4Addr) {
+    let _ = run(
+        "ip",
+        &["route", "del", &format!("{addr}/32"), "dev", BRIDGE],
+    )
+    .await;
+}
+
+/// The interface that holds `addr` (the fleet's private network).
+pub async fn iface_of(addr: Ipv4Addr) -> anyhow::Result<String> {
+    let json = run("ip", &["-j", "-4", "addr", "show"]).await?;
+    let links: Vec<serde_json::Value> = serde_json::from_str(&json)?;
+    links
+        .iter()
+        .find(|l| {
+            l["addr_info"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|i| i["local"].as_str() == Some(&addr.to_string()))
+            })
+        })
+        .and_then(|l| l["ifname"].as_str().map(str::to_string))
+        .with_context(|| format!("no interface holds {addr}"))
 }
 
 pub async fn detach(id: &str, slot: u32) {
