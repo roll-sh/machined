@@ -35,6 +35,11 @@ pub struct Ruleset<'a> {
     /// machine keeps its address through the egress gateways), and the gateways reach fleet
     /// machines through it.
     pub private_iface: Option<&'a str>,
+    /// Whether fleet machines' traffic goes through the egress gateways (`--gateway`, with a
+    /// private interface): never masqueraded here, out only towards the private interface,
+    /// and in from it only from public addresses (what the gateways forward), so no other
+    /// host's machine, or host, reaches a machine directly.
+    pub via_gateway: bool,
 }
 
 fn set(name: &str, interval: bool, elements: impl IntoIterator<Item = String>) -> String {
@@ -100,12 +105,27 @@ pub fn render(rules: &Ruleset<'_>) -> String {
         std::iter::once(SUBNET.to_string()).chain(fleet.iter().cloned()),
     ));
     out.push_str(&set("fleet", false, fleet));
-    let (inbound, not_private) = match rules.private_iface {
+    let (inbound, not_private, fleet_out, masq_from) = match rules.private_iface {
+        Some(iface) if rules.via_gateway => (
+            format!(
+                "        iifname \"{iface}\" oifname \"{BRIDGE}\" ip daddr @fleet ip saddr != @blocked accept\n"
+            ),
+            format!(" oifname != \"{iface}\""),
+            format!("        iifname \"{BRIDGE}\" ip saddr @fleet oifname != \"{iface}\" drop\n"),
+            format!("ip saddr {SUBNET}"),
+        ),
         Some(iface) => (
             format!("        iifname \"{iface}\" oifname \"{BRIDGE}\" ip daddr @fleet accept\n"),
             format!(" oifname != \"{iface}\""),
+            String::new(),
+            "ip saddr @sources".to_string(),
         ),
-        None => (String::new(), String::new()),
+        None => (
+            String::new(),
+            String::new(),
+            String::new(),
+            "ip saddr @sources".to_string(),
+        ),
     };
     let _ = write!(
         out,
@@ -129,7 +149,7 @@ pub fn render(rules: &Ruleset<'_>) -> String {
 {inbound}        oifname "{BRIDGE}" drop
         iifname "{BRIDGE}" meta nfproto ipv6 drop
         iifname "{BRIDGE}" ip saddr != @sources drop
-        iifname "{BRIDGE}" ip daddr @blocked drop
+{fleet_out}        iifname "{BRIDGE}" ip daddr @blocked drop
         iifname "{BRIDGE}" ip saddr @egress_none drop
         iifname "{BRIDGE}" ip saddr @egress_allow ip daddr @resolvers meta l4proto {{ tcp, udp }} th dport 53 accept
         iifname "{BRIDGE}" ip saddr @egress_allow drop
@@ -137,7 +157,7 @@ pub fn render(rules: &Ruleset<'_>) -> String {
 
     chain postrouting {{
         type nat hook postrouting priority srcnat; policy accept;
-        ip saddr @sources oifname != "{BRIDGE}"{not_private} masquerade
+        {masq_from} oifname != "{BRIDGE}"{not_private} masquerade
     }}
 }}
 
@@ -202,6 +222,7 @@ mod tests {
             resolvers: &[Ipv4Addr::new(1, 1, 1, 1)],
             machines: &machines,
             private_iface: None,
+            via_gateway: false,
         });
         let has = |line: &str| assert!(rules.contains(line), "missing {line:?} in\n{rules}");
         // Always blocked, whatever the policy, including the host's own address.
@@ -259,6 +280,7 @@ mod tests {
                 resolvers: &resolvers,
                 machines: &machines,
                 private_iface: None,
+                via_gateway: false,
             })
         };
         let veths = render_with(crate::network::host_veth);
@@ -312,6 +334,7 @@ mod tests {
             resolvers: &[Ipv4Addr::new(1, 1, 1, 1)],
             machines: &machines,
             private_iface: Some("vrack0"),
+            via_gateway: false,
         });
         let has = |line: &str| assert!(rules.contains(line), "missing {line:?} in\n{rules}");
         // Each port speaks only as its own address, a fleet one included.
@@ -340,5 +363,57 @@ mod tests {
         );
         // Public egress is masqueraded; traffic to the private network keeps its address.
         has(r#"ip saddr @sources oifname != "mbr0" oifname != "vrack0" masquerade"#);
+    }
+
+    #[test]
+    fn through_the_gateways_fleet_machines_leave_unmasqueraded_and_only_towards_them() {
+        let machines = [
+            MachineNet {
+                ip: Ipv4Addr::new(10, 64, 0, 7),
+                port: "mh2".into(),
+                egress: Egress::Public,
+                fleet: true,
+            },
+            MachineNet {
+                ip: Ipv4Addr::new(10, 200, 0, 3),
+                port: "mh3".into(),
+                egress: Egress::Public,
+                fleet: false,
+            },
+        ];
+        let render_with = |via_gateway| {
+            render(&Ruleset {
+                host_addrs: &[Ipv4Addr::new(51, 38, 1, 2), Ipv4Addr::new(10, 0, 3, 7)],
+                resolvers: &[Ipv4Addr::new(1, 1, 1, 1)],
+                machines: &machines,
+                private_iface: Some("vrack0"),
+                via_gateway,
+            })
+        };
+        let rules = render_with(true);
+        let has = |line: &str| assert!(rules.contains(line), "missing {line:?} in\n{rules}");
+        // Only slot addresses are masqueraded through the host's own address.
+        has(r#"ip saddr 10.200.0.0/16 oifname != "mbr0" oifname != "vrack0" masquerade"#);
+        assert!(!rules.contains("ip saddr @sources oifname"));
+        // Fleet machines leave only towards the gateways (policy routing sends them there; if
+        // it's missing, nothing leaves by the public interface).
+        let out = r#"iifname "mbr0" ip saddr @fleet oifname != "vrack0" drop"#;
+        has(out);
+        assert!(rules.find(out) < rules.find(r#"iifname "mbr0" ip daddr @blocked drop"#));
+        // In from the gateways: public sources only, never another private address (another
+        // host, or another host's machine).
+        has(r#"iifname "vrack0" oifname "mbr0" ip daddr @fleet ip saddr != @blocked accept"#);
+        // Machines still never reach each other, nor private addresses.
+        has(r#"iifname "mbr0" ip daddr @blocked drop"#);
+        has(r#"meta ibrname "mbr0" drop"#);
+
+        // Without --gateway: as before.
+        let before = render_with(false);
+        assert!(
+            before
+                .contains(r#"ip saddr @sources oifname != "mbr0" oifname != "vrack0" masquerade"#)
+        );
+        assert!(!before.contains("oifname != \"vrack0\" drop"));
+        assert!(before.contains(r#"iifname "vrack0" oifname "mbr0" ip daddr @fleet accept"#));
     }
 }

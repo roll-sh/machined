@@ -175,6 +175,20 @@ pub async fn host_addrs() -> anyhow::Result<Vec<Ipv4Addr>> {
         .collect())
 }
 
+/// Runs rendered steps in order; a step that may fail (a delete of what isn't there) may.
+pub async fn run_steps(steps: &[crate::gateway::render::Step]) -> anyhow::Result<()> {
+    for step in steps {
+        let (program, args) = step.argv.split_first().context("an empty step")?;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match run(program, &args).await {
+            Ok(_) => {}
+            Err(_) if step.may_fail => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Replaces machined's nftables tables in one transaction.
 pub async fn apply(ruleset: &str) -> anyhow::Result<()> {
     let mut child = Command::new("nft")

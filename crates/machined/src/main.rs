@@ -19,6 +19,91 @@ struct Cli {
 enum Cmd {
     /// Enroll if needed, then keep the link to the control plane and run its commands.
     Run(RunArgs),
+    /// The egress gateway role: route fleet addresses to their hosts, NAT the fleet's traffic.
+    #[command(subcommand)]
+    Gateway(GatewayCmd),
+}
+
+#[derive(Subcommand)]
+enum GatewayCmd {
+    /// Enroll as a gateway if needed, then keep the link and apply its routes.
+    Run(GatewayRunArgs),
+    /// Write the pair's keepalived and conntrackd configs (the installer runs this).
+    Config(GatewayConfigArgs),
+}
+
+/// Where a gateway sits on its networks: shared by `run` and `config`.
+#[derive(clap::Args, Clone)]
+struct GatewayNetArgs {
+    /// The interface the pair's public address is on (the vRack's, when the Additional IP
+    /// block is routed to the vRack).
+    #[arg(long, env = "MACHINED_PUBLIC_IFACE")]
+    public_iface: String,
+    /// The pair's public address (an OVH Additional IP): the fleet's traffic leaves from it.
+    #[arg(long, env = "MACHINED_PUBLIC_ADDR")]
+    public_addr: std::net::Ipv4Addr,
+    /// This gateway's own address on the private network; it names the private interface.
+    #[arg(long, env = "MACHINED_PRIVATE_ADDR")]
+    private_addr: std::net::Ipv4Addr,
+    /// The pair's address on the private network, with its prefix (`10.0.255.1/16`): hosts'
+    /// `--gateway`.
+    #[arg(long, env = "MACHINED_GATEWAY_VIP")]
+    vip: machined::moves::Net,
+}
+
+#[derive(clap::Args)]
+struct GatewayRunArgs {
+    /// The control plane's base URL.
+    #[arg(long)]
+    control_plane: String,
+    #[arg(long, default_value = "/var/lib/machined")]
+    state_dir: PathBuf,
+    /// The one-use enrollment token; deleted after enrolling.
+    #[arg(long)]
+    enroll_token_file: Option<PathBuf>,
+    /// The site's name: every gateway of a site gets the same routes.
+    #[arg(long, env = "MACHINED_SITE")]
+    site: String,
+    #[command(flatten)]
+    net: GatewayNetArgs,
+    /// The public address's next hop, when it isn't the server's default route's (an
+    /// Additional IP block routed to the vRack has its own gateway).
+    #[arg(long, env = "MACHINED_PUBLIC_GATEWAY")]
+    public_gateway: Option<std::net::Ipv4Addr>,
+    /// The WireGuard interface AWS hosts' tunnels end on (made by the installer).
+    #[arg(long, env = "MACHINED_WIREGUARD_IFACE")]
+    wireguard_iface: Option<String>,
+    #[arg(long, default_value_t = machined::gateway::render::WIREGUARD_PORT)]
+    wireguard_port: u16,
+}
+
+#[derive(clap::Args)]
+struct GatewayConfigArgs {
+    #[command(flatten)]
+    net: GatewayNetArgs,
+    /// The other gateway's private address.
+    #[arg(long)]
+    peer: std::net::Ipv4Addr,
+    /// This gateway's name in keepalived (`gra-1`).
+    #[arg(long)]
+    router_id: String,
+    /// The higher starts as the primary.
+    #[arg(long, default_value_t = 100)]
+    priority: u8,
+    /// The pair's VRRP id, the same on both.
+    #[arg(long, default_value_t = 64)]
+    vrid: u8,
+    #[arg(long, default_value = "/etc/keepalived/keepalived.conf")]
+    keepalived: PathBuf,
+    #[arg(long, default_value = "/etc/conntrackd/conntrackd.conf")]
+    conntrackd: PathBuf,
+    /// What keepalived runs on a change of role (`deploy/gateway-failover.sh`).
+    #[arg(long, default_value = "/usr/local/lib/machined/gateway-failover")]
+    notify: PathBuf,
+    #[arg(long, default_value = "/var/run/conntrackd.ctl")]
+    conntrackd_socket: PathBuf,
+    #[arg(long, default_value = "/var/lock/conntrackd.lock")]
+    conntrackd_lock: PathBuf,
 }
 
 #[derive(clap::Args)]
@@ -92,6 +177,18 @@ struct RunArgs {
     /// sharing a host's cgroups (the moves e2e runs two).
     #[arg(long, default_value = "machined")]
     cgroup_parent: String,
+    /// Send fleet machines' traffic through the egress gateways: the pair's address on the
+    /// private network (needs --private-addr). Without it, it leaves by the host's own routes.
+    #[arg(long, env = "MACHINED_GATEWAY")]
+    gateway: Option<std::net::Ipv4Addr>,
+    /// Private ranges reached only through the gateways: the AWS hosts' WireGuard network on
+    /// an OVH host, the vRack on an AWS host.
+    #[arg(long, value_delimiter = ',', env = "MACHINED_VIA_GATEWAY")]
+    via_gateway: Vec<machined::moves::Net>,
+    /// The private address is on a WireGuard interface (an AWS host's tunnel to the
+    /// gateways): its public key goes in the facts and its peers come from the control plane.
+    #[arg(long, env = "MACHINED_WIREGUARD")]
+    wireguard: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -108,8 +205,94 @@ fn main() -> anyhow::Result<()> {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
     machined::install_crypto();
-    let Cmd::Run(args) = Cli::parse().command;
-    tokio::runtime::Runtime::new()?.block_on(run(args))
+    match Cli::parse().command {
+        Cmd::Run(args) => tokio::runtime::Runtime::new()?.block_on(run(args)),
+        Cmd::Gateway(GatewayCmd::Run(args)) => {
+            tokio::runtime::Runtime::new()?.block_on(gateway(args))
+        }
+        Cmd::Gateway(GatewayCmd::Config(args)) => gateway_config(args),
+    }
+}
+
+fn gateway_config(args: GatewayConfigArgs) -> anyhow::Result<()> {
+    use machined::gateway::render;
+    let private_iface = iface_of_blocking(args.net.private_addr)?;
+    let pair = render::Pair {
+        router_id: args.router_id,
+        private_iface,
+        self_addr: args.net.private_addr,
+        peer_addr: args.peer,
+        priority: args.priority,
+        vrid: args.vrid,
+        vip: args.net.vip,
+        public_iface: args.net.public_iface,
+        public_addr: args.net.public_addr,
+        notify: args.notify,
+        conntrackd_conf: args.conntrackd.clone(),
+        conntrackd_socket: args.conntrackd_socket,
+        conntrackd_lock: args.conntrackd_lock,
+    };
+    for (path, text) in [
+        (&args.keepalived, render::keepalived(&pair)),
+        (&args.conntrackd, render::conntrackd(&pair)),
+    ] {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+        println!("wrote {}", path.display());
+    }
+    Ok(())
+}
+
+/// The interface holding `addr` (Linux); elsewhere the name can't be known, so it's an error.
+fn iface_of_blocking(addr: std::net::Ipv4Addr) -> anyhow::Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        tokio::runtime::Runtime::new()?.block_on(machined::network::setup::iface_of(addr))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        anyhow::bail!("no interface holds {addr} here: gateways run on Linux")
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn gateway(args: GatewayRunArgs) -> anyhow::Result<()> {
+    use machined::gateway::{self, GatewayConfig, Kernel, render::Interfaces};
+    let mut link = Config::new(
+        args.control_plane.clone(),
+        args.state_dir.clone(),
+        args.state_dir.clone(),
+    );
+    link.enroll_token_file = args.enroll_token_file.clone();
+    let private_iface = machined::network::setup::iface_of(args.net.private_addr).await?;
+    let config = GatewayConfig {
+        link,
+        site: args.site,
+        interfaces: Interfaces {
+            public_iface: args.net.public_iface,
+            public_addr: args.net.public_addr,
+            public_gateway: args.public_gateway,
+            private_iface,
+            wireguard_iface: args.wireguard_iface.clone(),
+        },
+        vip: args.net.vip.0,
+        private_addr: args.net.private_addr,
+        wireguard_port: args.wireguard_port,
+    };
+    let wireguard = args.wireguard_iface.clone().map(|iface| {
+        Arc::new(machined::wireguard::Wg { iface }) as Arc<dyn machined::wireguard::Wireguard>
+    });
+    let system = Arc::new(Kernel {
+        wireguard_iface: args.wireguard_iface,
+    });
+    gateway::run(config, system, wireguard).await
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn gateway(_: GatewayRunArgs) -> anyhow::Result<()> {
+    anyhow::bail!("the gateway runs on Linux only")
 }
 
 async fn run(args: RunArgs) -> anyhow::Result<()> {
@@ -169,7 +352,24 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
         Some(addr) => Some(machined::network::setup::iface_of(addr).await?),
         None => None,
     };
-    let fabric = Arc::new(Fabric::new(args.dns, private_iface));
+    let egress = match (args.gateway, &private_iface) {
+        (Some(vip), Some(iface)) => Some(machined::network::gateway::Egress {
+            vip,
+            iface: iface.clone(),
+            wireguard: args.wireguard,
+            via: args.via_gateway.clone(),
+        }),
+        (Some(_), None) => anyhow::bail!("--gateway needs --private-addr"),
+        (None, _) => None,
+    };
+    let wireguard = match (&private_iface, args.wireguard) {
+        (Some(iface), true) => Some(Arc::new(machined::wireguard::Wg {
+            iface: iface.clone(),
+        }) as Arc<dyn machined::wireguard::Wireguard>),
+        (None, true) => anyhow::bail!("--wireguard needs --private-addr (the tunnel's address)"),
+        (_, false) => None,
+    };
+    let fabric = Arc::new(Fabric::new(args.dns, private_iface, egress));
     let registry = Arc::new(Registry::new(config.data_dir.join("images"))?);
     let shared = Gvisor::new(
         gvisor::Options {
@@ -205,6 +405,7 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
     };
     let parts = Parts {
         storage,
+        wireguard,
         ..Parts::plain()
     };
     machined::run_with(config, Arc::new(Tiered::new(shared, vm)), parts).await

@@ -12,6 +12,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod fabric;
+pub mod gateway;
 pub mod nft;
 #[cfg(target_os = "linux")]
 pub mod proxy;

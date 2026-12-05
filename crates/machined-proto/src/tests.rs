@@ -528,7 +528,10 @@ fn older_peers_parse_with_defaults() {
     assert_eq!((f.private_addr, f.replication), (None, false));
     // From before gateways: a host that runs machines, with no WireGuard.
     let f = serde_json::from_value::<HostFacts>(serde_json::to_value(facts()).unwrap()).unwrap();
-    assert_eq!((f.role, f.gateway, f.wireguard), (HostRole::Machines, None, None));
+    assert_eq!(
+        (f.role, f.gateway, f.wireguard),
+        (HostRole::Machines, None, None)
+    );
     let json = serde_json::to_string(&facts()).unwrap();
     assert!(
         !json.contains("role") && !json.contains("wireguard"),

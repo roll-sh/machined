@@ -43,6 +43,8 @@ pub struct Fabric {
     dns: Vec<Ipv4Addr>,
     /// The fleet's private network's interface, when the host is on one.
     private_iface: Option<String>,
+    /// How fleet machines' traffic reaches the egress gateways (`--gateway`).
+    egress: Option<super::gateway::Egress>,
     nets: Mutex<HashMap<String, Net>>,
     /// Serializes rendering and applying the ruleset.
     firewall: tokio::sync::Mutex<()>,
@@ -55,10 +57,15 @@ fn internal(what: &str, e: anyhow::Error) -> RuntimeError {
 }
 
 impl Fabric {
-    pub fn new(dns: Vec<Ipv4Addr>, private_iface: Option<String>) -> Fabric {
+    pub fn new(
+        dns: Vec<Ipv4Addr>,
+        private_iface: Option<String>,
+        egress: Option<super::gateway::Egress>,
+    ) -> Fabric {
         Fabric {
             dns,
             private_iface,
+            egress,
             nets: Mutex::default(),
             firewall: tokio::sync::Mutex::default(),
             allowed: proxy::Allowed::default(),
@@ -77,6 +84,9 @@ impl Fabric {
         setup::bridge()
             .await
             .map_err(|e| internal("setting up the bridge", e))?;
+        setup::run_steps(&super::gateway::steps(self.egress.as_ref()))
+            .await
+            .map_err(|e| internal("routing fleet traffic to the gateways", e))?;
         {
             let mut nets = self.nets.lock().unwrap_or_else(|e| e.into_inner());
             for m in machines {
@@ -154,6 +164,7 @@ impl Fabric {
             resolvers: &self.dns,
             machines: &machines,
             private_iface: self.private_iface.as_deref(),
+            via_gateway: self.egress.is_some(),
         });
         setup::apply(&rules)
             .await
