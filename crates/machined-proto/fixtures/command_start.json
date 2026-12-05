@@ -1,0 +1,6 @@
+{
+  "type": "command",
+  "id": "c_3",
+  "op": "start",
+  "machine": "m_0123456789abcdefghijklmnop"
+}

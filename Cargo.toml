@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/machined-proto", "crates/machined"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+machined-proto = { path = "crates/machined-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"

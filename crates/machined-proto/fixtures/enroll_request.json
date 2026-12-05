@@ -1,0 +1,12 @@
+{
+  "enroll_token": "me_once",
+  "facts": {
+    "cpus": 32,
+    "memory_bytes": 274877906944,
+    "disk_bytes": 1073741824000,
+    "arch": "x86_64",
+    "kernel": "6.8.0",
+    "runtime": "gvisor",
+    "machined_version": "0.1.0"
+  }
+}

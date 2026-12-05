@@ -1,0 +1,9 @@
+[package]
+name = "machined"
+description = "The agent on each server: runs machines in gVisor for the machines control plane."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+machined-proto.workspace = true

@@ -1,0 +1,7 @@
+{
+  "egress": "allow",
+  "domains": [
+    "api.anthropic.com",
+    "*.github.com"
+  ]
+}

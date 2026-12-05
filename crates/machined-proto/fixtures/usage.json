@@ -1,0 +1,18 @@
+{
+  "type": "usage",
+  "at": "2026-12-05T10:00:00Z",
+  "host": {
+    "memory_used_bytes": 107374182400,
+    "memory_available_bytes": 161061273600,
+    "cpu_load": 0.25,
+    "disk_free_bytes": 858993459200,
+    "draining": false
+  },
+  "machines": [
+    {
+      "id": "m_0123456789abcdefghijklmnop",
+      "memory_bytes": 943718400,
+      "cpu_ms": 1200
+    }
+  ]
+}

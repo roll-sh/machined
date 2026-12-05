@@ -1,0 +1,30 @@
+{
+  "type": "hello",
+  "protocol": 1,
+  "host_id": "h_1",
+  "facts": {
+    "cpus": 32,
+    "memory_bytes": 274877906944,
+    "disk_bytes": 1073741824000,
+    "arch": "x86_64",
+    "kernel": "6.8.0",
+    "runtime": "gvisor",
+    "machined_version": "0.1.0"
+  },
+  "machines": [
+    {
+      "id": "m_0123456789abcdefghijklmnop",
+      "seq": 7,
+      "state": "sleeping",
+      "image": "ghcr.io/roll-sh/agent@sha256:00",
+      "size": {
+        "vcpus": 2,
+        "memory_mb": 4096,
+        "disk_gb": 8
+      },
+      "last_wake": "restored",
+      "disk_used_bytes": 1048576,
+      "updated_at": "2026-12-05T10:00:00Z"
+    }
+  ]
+}

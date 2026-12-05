@@ -1,0 +1,9 @@
+{
+  "type": "reply",
+  "command": "c_2",
+  "outcome": "error",
+  "error": {
+    "code": "no_capacity",
+    "message": "4096 MB won't fit"
+  }
+}

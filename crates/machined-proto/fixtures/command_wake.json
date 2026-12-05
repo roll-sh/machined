@@ -1,0 +1,6 @@
+{
+  "type": "command",
+  "id": "c_4",
+  "op": "wake",
+  "machine": "m_0123456789abcdefghijklmnop"
+}
