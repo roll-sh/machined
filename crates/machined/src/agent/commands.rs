@@ -7,7 +7,7 @@ use machined_proto::{
 use tracing::{info, warn};
 
 use super::{Agent, Change, host_error, settle};
-use crate::runtime::{Machine, Runtime, RuntimeError, VM_OVERHEAD_MIB};
+use crate::runtime::{Runtime, RuntimeError, VM_OVERHEAD_MIB};
 use crate::store::Stored;
 
 type Done = (Change, Result<(), HostError>);
@@ -20,13 +20,6 @@ pub(super) fn op_name(kind: &CommandKind) -> &'static str {
         CommandKind::Sleep { .. } => "sleep",
         CommandKind::Wake { .. } => "wake",
         CommandKind::Delete { .. } => "delete",
-    }
-}
-
-fn machine(m: &Stored) -> Machine<'_> {
-    Machine {
-        spec: &m.spec,
-        slot: m.slot,
     }
 }
 
@@ -137,10 +130,10 @@ impl<R: Runtime> Agent<R> {
         if !self.store_new(&mut m, command)? {
             return Ok(refuse(ErrorCode::NoCapacity, "the host has no free slots"));
         }
-        let result = self.runtime.create(machine(&m)).await;
+        let result = self.runtime.create(m.machine()).await;
         if result.is_err() {
             // Take down whatever was made; the failed record stays until a delete.
-            if let Err(e) = self.runtime.delete(&m.spec.id, m.slot).await {
+            if let Err(e) = self.runtime.delete(m.machine()).await {
                 warn!(machine = %m.spec.id, error = %e, "cleaning up a failed create");
             }
         }
@@ -165,15 +158,15 @@ impl<R: Runtime> Agent<R> {
         if let Some(env) = env {
             m.spec.env = env;
         }
-        let result = self.runtime.start(machine(&m)).await;
+        let result = self.runtime.start(m.machine()).await;
         self.finish_op(m, result, MachineState::Running, None).await
     }
 
     async fn stop(&self, m: Stored) -> Done {
         let result = match m.record.state {
             MachineState::Stopped => return unchanged(m),
-            MachineState::Sleeping => self.runtime.drop_checkpoint(&m.spec.id).await,
-            _ => self.runtime.stop(&m.spec.id).await,
+            MachineState::Sleeping => self.runtime.drop_checkpoint(m.machine()).await,
+            _ => self.runtime.stop(m.machine()).await,
         };
         self.finish_op(m, result, MachineState::Stopped, None).await
     }
@@ -184,7 +177,7 @@ impl<R: Runtime> Agent<R> {
             MachineState::Running => {}
             _ => return invalid(&m, "sleep"),
         }
-        let result = self.runtime.checkpoint(&m.spec.id).await;
+        let result = self.runtime.checkpoint(m.machine()).await;
         self.finish_op(m, result, MachineState::Sleeping, None)
             .await
     }
@@ -194,7 +187,7 @@ impl<R: Runtime> Agent<R> {
             MachineState::Running => return unchanged(m),
             MachineState::Creating => return invalid(&m, "wake"),
             MachineState::Sleeping => {
-                match self.runtime.restore(machine(&m)).await {
+                match self.runtime.restore(m.machine()).await {
                     Ok(()) => {
                         return self
                             .finish_op(m, Ok(()), MachineState::Running, Some(WakeKind::Restored))
@@ -204,20 +197,20 @@ impl<R: Runtime> Agent<R> {
                         warn!(machine = %m.spec.id, error = %e, "restore failed; cold-booting");
                     }
                 }
-                if let Err(e) = self.runtime.drop_checkpoint(&m.spec.id).await {
+                if let Err(e) = self.runtime.drop_checkpoint(m.machine()).await {
                     warn!(machine = %m.spec.id, error = %e, "dropping the checkpoint");
                 }
             }
             // Stopped, or failed: there's no checkpoint, so waking is a cold boot.
             MachineState::Stopped | MachineState::Failed => {}
         }
-        let result = self.runtime.start(machine(&m)).await;
+        let result = self.runtime.start(m.machine()).await;
         self.finish_op(m, result, MachineState::Running, Some(WakeKind::ColdBoot))
             .await
     }
 
     async fn delete(&self, m: Stored) -> Done {
-        match self.runtime.delete(&m.spec.id, m.slot).await {
+        match self.runtime.delete(m.machine()).await {
             Ok(()) => {
                 info!(machine = %m.spec.id, "deleted");
                 (Change::Removed(m.spec.id), Ok(()))
@@ -257,7 +250,7 @@ impl<R: Runtime> Agent<R> {
                 Err(error)
             }
         };
-        m.record.disk_used_bytes = self.runtime.disk_used(&m.spec.id).await;
+        m.record.disk_used_bytes = self.runtime.disk_used(m.machine()).await;
         (Change::Put(Box::new(m)), result)
     }
 }

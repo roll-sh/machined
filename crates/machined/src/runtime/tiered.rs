@@ -1,0 +1,211 @@
+//! One host, two runtimes: `shared` machines on one (gVisor), `vm` machines on the other
+//! (Cloud Hypervisor) when the host runs that tier. Every call goes to the runtime of the
+//! machine's tier; a tier without a runtime is refused by the agent before it gets here
+//! ([`Runtime::tiers`]), and refused here again rather than run on the other one.
+
+use std::collections::HashMap;
+
+use machined_proto::{ErrorCode, RuntimeKind, Tier};
+
+use super::{HostStats, Machine, Observed, Result, Runtime, RuntimeError, SandboxUsage};
+
+pub struct Tiered<S, V> {
+    shared: S,
+    vm: Option<V>,
+}
+
+impl<S: Runtime, V: Runtime> Tiered<S, V> {
+    pub fn new(shared: S, vm: Option<V>) -> Tiered<S, V> {
+        Tiered { shared, vm }
+    }
+
+    pub fn shared(&self) -> &S {
+        &self.shared
+    }
+
+    pub fn vm(&self) -> Option<&V> {
+        self.vm.as_ref()
+    }
+
+    fn vm_or_refuse(&self) -> Result<&V> {
+        self.vm.as_ref().ok_or_else(|| {
+            RuntimeError::new(ErrorCode::NoCapacity, "this host doesn't run vm machines")
+        })
+    }
+}
+
+/// Runs `$call` on the runtime of `$machine`'s tier.
+macro_rules! on_tier {
+    ($self:ident, $machine:expr, |$rt:ident| $call:expr) => {
+        match $machine.spec.tier {
+            Tier::Shared => {
+                let $rt = &$self.shared;
+                $call.await
+            }
+            Tier::Vm => {
+                let $rt = $self.vm_or_refuse()?;
+                $call.await
+            }
+        }
+    };
+}
+
+impl<S: Runtime, V: Runtime> Runtime for Tiered<S, V> {
+    fn kind(&self) -> RuntimeKind {
+        self.shared.kind()
+    }
+
+    fn tiers(&self) -> Vec<Tier> {
+        let mut tiers = vec![Tier::Shared];
+        if self.vm.is_some() {
+            tiers.push(Tier::Vm);
+        }
+        tiers
+    }
+
+    async fn adopt(&self, machines: &[Machine<'_>]) -> Result<()> {
+        // Both see every machine: the firewall they share is rendered from all of them at once.
+        self.shared.adopt(machines).await?;
+        if let Some(vm) = &self.vm {
+            vm.adopt(machines).await?;
+        }
+        Ok(())
+    }
+
+    async fn create(&self, machine: Machine<'_>) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.create(machine))
+    }
+
+    async fn start(&self, machine: Machine<'_>) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.start(machine))
+    }
+
+    async fn stop(&self, machine: Machine<'_>) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.stop(machine))
+    }
+
+    async fn checkpoint(&self, machine: Machine<'_>) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.checkpoint(machine))
+    }
+
+    async fn restore(&self, machine: Machine<'_>) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.restore(machine))
+    }
+
+    async fn drop_checkpoint(&self, machine: Machine<'_>) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.drop_checkpoint(machine))
+    }
+
+    async fn delete(&self, machine: Machine<'_>) -> Result<()> {
+        match machine.spec.tier {
+            Tier::Shared => self.shared.delete(machine).await,
+            // A vm machine on a host that no longer runs the tier (the flag was turned off) has
+            // nothing running; its files stay for an operator.
+            Tier::Vm => match &self.vm {
+                Some(vm) => vm.delete(machine).await,
+                None => Ok(()),
+            },
+        }
+    }
+
+    /// Both runtimes' machines; one id seen by both (they share the checkpoints dir) is merged.
+    async fn list(&self) -> Result<Vec<Observed>> {
+        let mut all = self.shared.list().await?;
+        if let Some(vm) = &self.vm {
+            all.extend(vm.list().await?);
+        }
+        let mut merged: HashMap<String, Observed> = HashMap::new();
+        for o in all {
+            merged
+                .entry(o.id.clone())
+                .and_modify(|m| {
+                    m.running |= o.running;
+                    m.checkpoint |= o.checkpoint;
+                })
+                .or_insert(o);
+        }
+        Ok(merged.into_values().collect())
+    }
+
+    async fn usage(&self) -> Vec<SandboxUsage> {
+        let mut usage = self.shared.usage().await;
+        if let Some(vm) = &self.vm {
+            usage.extend(vm.usage().await);
+        }
+        usage
+    }
+
+    async fn host(&self) -> HostStats {
+        self.shared.host().await
+    }
+
+    async fn disk_used(&self, machine: Machine<'_>) -> u64 {
+        match (machine.spec.tier, &self.vm) {
+            (Tier::Vm, Some(vm)) => vm.disk_used(machine).await,
+            (Tier::Vm, None) => 0,
+            (Tier::Shared, _) => self.shared.disk_used(machine).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use machined_proto::{Env, MachineSpec, NetworkPolicy, Size};
+
+    use super::*;
+    use crate::runtime::fake::{Fake, Op};
+
+    fn spec(id: &str, tier: Tier) -> MachineSpec {
+        MachineSpec {
+            id: id.into(),
+            image: "alpine@sha256:00".into(),
+            size: Size {
+                vcpus: 1,
+                memory_mb: 256,
+                disk_gb: 1,
+            },
+            tier,
+            env: Env::default(),
+            command: vec![],
+            home: "/home/roll".into(),
+            metadata: BTreeMap::new(),
+            network: NetworkPolicy::Public,
+        }
+    }
+
+    #[tokio::test]
+    async fn each_tier_runs_on_its_own_runtime() {
+        let rt = Tiered::new(Fake::new(), Some(Fake::new()));
+        assert_eq!(rt.tiers(), vec![Tier::Shared, Tier::Vm]);
+        let (shared, vm) = (spec("m_s", Tier::Shared), spec("m_v", Tier::Vm));
+        let on = |spec| Machine { spec, slot: 2 };
+        rt.create(on(&shared)).await.unwrap();
+        rt.create(on(&vm)).await.unwrap();
+        rt.checkpoint(on(&vm)).await.unwrap();
+        assert_eq!(rt.shared().calls(Op::Create), 1);
+        assert_eq!(rt.vm().unwrap().calls(Op::Create), 1);
+        assert_eq!(rt.shared().calls(Op::Checkpoint), 0);
+        assert!(rt.shared().running("m_s") && !rt.vm().unwrap().running("m_s"));
+        let mut listed = rt.list().await.unwrap();
+        listed.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(
+            listed
+                .iter()
+                .map(|o| (o.id.as_str(), o.running, o.checkpoint))
+                .collect::<Vec<_>>(),
+            vec![("m_s", true, false), ("m_v", false, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_vm_runtime_a_vm_is_refused_not_run_elsewhere() {
+        let rt: Tiered<Fake, Fake> = Tiered::new(Fake::new(), None);
+        assert_eq!(rt.tiers(), vec![Tier::Shared]);
+        let vm = spec("m_v", Tier::Vm);
+        let e = rt.create(Machine { spec: &vm, slot: 2 }).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::NoCapacity);
+        assert_eq!(rt.shared().calls(Op::Create), 0);
+    }
+}

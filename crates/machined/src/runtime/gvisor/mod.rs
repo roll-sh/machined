@@ -305,7 +305,8 @@ impl Runtime for Gvisor {
         self.boot(machine).await
     }
 
-    async fn stop(&self, id: &str) -> Result<()> {
+    async fn stop(&self, machine: Machine<'_>) -> Result<()> {
+        let id = machine.spec.id.as_str();
         // A moment to exit cleanly, then gone.
         if self
             .runsc
@@ -330,7 +331,8 @@ impl Runtime for Gvisor {
         Ok(())
     }
 
-    async fn checkpoint(&self, id: &str) -> Result<()> {
+    async fn checkpoint(&self, machine: Machine<'_>) -> Result<()> {
+        let id = machine.spec.id.as_str();
         let dir = self.checkpoint_dir(id);
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir)
@@ -389,8 +391,8 @@ impl Runtime for Gvisor {
         Ok(())
     }
 
-    async fn drop_checkpoint(&self, id: &str) -> Result<()> {
-        match tokio::fs::remove_dir_all(self.checkpoint_dir(id)).await {
+    async fn drop_checkpoint(&self, machine: Machine<'_>) -> Result<()> {
+        match tokio::fs::remove_dir_all(self.checkpoint_dir(&machine.spec.id)).await {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(RuntimeError::internal(
                 format!("removing the checkpoint: {e}"),
             )),
@@ -398,9 +400,10 @@ impl Runtime for Gvisor {
         }
     }
 
-    async fn delete(&self, id: &str, slot: u32) -> Result<()> {
+    async fn delete(&self, machine: Machine<'_>) -> Result<()> {
+        let (id, slot) = (machine.spec.id.as_str(), machine.slot);
         self.remove_sandbox(id).await;
-        self.drop_checkpoint(id).await?;
+        self.drop_checkpoint(machine).await?;
         setup::detach(id, slot).await;
         self.untrack(id).await?;
         let dir = self.machine_dir(id);
@@ -477,8 +480,8 @@ impl Runtime for Gvisor {
         usage::read_host(&self.opts.data_dir)
     }
 
-    async fn disk_used(&self, id: &str) -> u64 {
-        let home = self.machine_dir(id).join("home");
+    async fn disk_used(&self, machine: Machine<'_>) -> u64 {
+        let home = self.machine_dir(&machine.spec.id).join("home");
         tokio::task::spawn_blocking(move || disk::used(&home))
             .await
             .unwrap_or(0)

@@ -1,8 +1,10 @@
-//! What runs machines. [`fake::Fake`] for tests; [`gvisor::Gvisor`] (Linux) for real.
+//! What runs machines. [`fake::Fake`] for tests; [`gvisor::Gvisor`] (Linux) for `shared`
+//! machines and [`cloudhv`] (Linux) for `vm` ones, joined by [`tiered::Tiered`].
 
 pub mod fake;
 #[cfg(target_os = "linux")]
 pub mod gvisor;
+pub mod tiered;
 
 use std::future::Future;
 
@@ -87,8 +89,8 @@ pub trait Runtime: Send + Sync + 'static {
     /// The tiers this runtime runs. A create for any other tier is refused, never run here.
     fn tiers(&self) -> Vec<Tier>;
 
-    /// Called once at startup with every stored machine, before any other call: sets up what
-    /// the host needs (bridge, firewall) for them.
+    /// Called once at startup with every stored machine, of every tier, before any other call:
+    /// sets up what the host needs (bridge, firewall) for them.
     fn adopt(&self, machines: &[Machine<'_>]) -> impl Future<Output = Result<()>> + Send;
 
     /// Pulls the image, makes the disk and network, and boots the machine.
@@ -96,17 +98,17 @@ pub trait Runtime: Send + Sync + 'static {
     /// Boots a machine whose sandbox is gone, on its existing disk.
     fn start(&self, machine: Machine<'_>) -> impl Future<Output = Result<()>> + Send;
     /// Stops the machine's sandbox; disk and checkpoint stay.
-    fn stop(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+    fn stop(&self, machine: Machine<'_>) -> impl Future<Output = Result<()>> + Send;
     /// Writes a memory checkpoint and stops the sandbox.
-    fn checkpoint(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+    fn checkpoint(&self, machine: Machine<'_>) -> impl Future<Output = Result<()>> + Send;
     /// Restores the machine from its checkpoint. Fails when the checkpoint can't be used.
     fn restore(&self, machine: Machine<'_>) -> impl Future<Output = Result<()>> + Send;
-    fn drop_checkpoint(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+    fn drop_checkpoint(&self, machine: Machine<'_>) -> impl Future<Output = Result<()>> + Send;
     /// Stops the machine and erases its disk, checkpoint and network.
-    fn delete(&self, id: &str, slot: u32) -> impl Future<Output = Result<()>> + Send;
+    fn delete(&self, machine: Machine<'_>) -> impl Future<Output = Result<()>> + Send;
     /// Every machine the runtime knows of, running or with a checkpoint.
     fn list(&self) -> impl Future<Output = Result<Vec<Observed>>> + Send;
     fn usage(&self) -> impl Future<Output = Vec<SandboxUsage>> + Send;
     fn host(&self) -> impl Future<Output = HostStats> + Send;
-    fn disk_used(&self, id: &str) -> impl Future<Output = u64> + Send;
+    fn disk_used(&self, machine: Machine<'_>) -> impl Future<Output = u64> + Send;
 }

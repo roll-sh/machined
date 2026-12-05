@@ -150,13 +150,7 @@ impl<R: Runtime> Agent<R> {
     /// reboot (running machines are gone; checkpoints on disk stay) and a crash mid-command.
     pub async fn reconcile(&self) -> anyhow::Result<()> {
         let stored = self.shared().store.machines()?;
-        let machines: Vec<Machine<'_>> = stored
-            .iter()
-            .map(|m| Machine {
-                spec: &m.spec,
-                slot: m.slot,
-            })
-            .collect();
+        let machines: Vec<Machine<'_>> = stored.iter().map(Stored::machine).collect();
         self.runtime
             .adopt(&machines)
             .await
@@ -380,7 +374,7 @@ impl<R: Runtime> Agent<R> {
                 && settle(&mut m.record, seen, "the machine's processes exited")
             {
                 info!(machine = %m.spec.id, "the machine exited");
-                m.record.disk_used_bytes = self.runtime.disk_used(&m.spec.id).await;
+                m.record.disk_used_bytes = self.runtime.disk_used(m.machine()).await;
                 self.store_record(&mut m, Cause::Exited)?;
             }
         }

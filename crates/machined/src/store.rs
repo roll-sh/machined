@@ -10,6 +10,8 @@ use anyhow::Context;
 use machined_proto::{MachineRecord, MachineSpec, Reply};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::runtime::Machine;
+
 /// Slots number machines on this host: a machine's IP (10.200.x.y) and quota project come from
 /// it. 0 is the network, 1 the bridge.
 pub const FIRST_SLOT: u32 = 2;
@@ -23,6 +25,15 @@ pub struct Stored {
     pub spec: MachineSpec,
     pub slot: u32,
     pub record: MachineRecord,
+}
+
+impl Stored {
+    pub fn machine(&self) -> Machine<'_> {
+        Machine {
+            spec: &self.spec,
+            slot: self.slot,
+        }
+    }
 }
 
 pub struct Store {

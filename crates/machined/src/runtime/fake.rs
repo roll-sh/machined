@@ -145,19 +145,19 @@ impl Runtime for Fake {
         self.boot(Op::Start, &machine.spec.id)
     }
 
-    async fn stop(&self, id: &str) -> Result<()> {
+    async fn stop(&self, machine: Machine<'_>) -> Result<()> {
         let mut state = self.enter(Op::Stop)?;
-        if let Some(m) = state.machines.get_mut(id) {
+        if let Some(m) = state.machines.get_mut(&machine.spec.id) {
             m.running = false;
         }
         Ok(())
     }
 
-    async fn checkpoint(&self, id: &str) -> Result<()> {
+    async fn checkpoint(&self, machine: Machine<'_>) -> Result<()> {
         let mut state = self.enter(Op::Checkpoint)?;
         let m = state
             .machines
-            .get_mut(id)
+            .get_mut(&machine.spec.id)
             .filter(|m| m.running)
             .ok_or_else(|| RuntimeError::internal("no sandbox to checkpoint"))?;
         m.running = false;
@@ -178,16 +178,16 @@ impl Runtime for Fake {
         Ok(())
     }
 
-    async fn drop_checkpoint(&self, id: &str) -> Result<()> {
-        if let Some(m) = self.lock().machines.get_mut(id) {
+    async fn drop_checkpoint(&self, machine: Machine<'_>) -> Result<()> {
+        if let Some(m) = self.lock().machines.get_mut(&machine.spec.id) {
             m.checkpoint = false;
             m.broken_checkpoint = false;
         }
         Ok(())
     }
 
-    async fn delete(&self, id: &str, _slot: u32) -> Result<()> {
-        self.enter(Op::Delete)?.machines.remove(id);
+    async fn delete(&self, machine: Machine<'_>) -> Result<()> {
+        self.enter(Op::Delete)?.machines.remove(&machine.spec.id);
         Ok(())
     }
 
@@ -243,7 +243,7 @@ impl Runtime for Fake {
         }
     }
 
-    async fn disk_used(&self, _id: &str) -> u64 {
+    async fn disk_used(&self, _machine: Machine<'_>) -> u64 {
         4096
     }
 }

@@ -1,7 +1,8 @@
-//! Memory isn't reserved per machine, so the host can run short. When it does, machined stops
-//! the machine using the most memory, then checks again.
+//! A shared machine's memory isn't reserved, so the host can run short. When it does, machined
+//! stops the shared machine using the most memory, then checks again. VMs (their memory
+//! reserved, counted by the control plane) are stopped only when no shared machine can be.
 
-use machined_proto::{Cause, ErrorCode, MachineState};
+use machined_proto::{Cause, ErrorCode, MachineState, Tier};
 use tracing::warn;
 
 use super::{Agent, host_error};
@@ -16,7 +17,15 @@ impl<R: Runtime> Agent<R> {
                 return Ok(());
             }
             let mut usage = self.runtime.usage().await;
-            usage.sort_by_key(|u| std::cmp::Reverse(u.memory_bytes));
+            let tiers: std::collections::HashMap<String, Tier> = self
+                .shared()
+                .store
+                .machines()?
+                .into_iter()
+                .map(|m| (m.spec.id, m.spec.tier))
+                .collect();
+            let is_vm = |id: &str| tiers.get(id) == Some(&Tier::Vm);
+            usage.sort_by_key(|u| (is_vm(&u.id), std::cmp::Reverse(u.memory_bytes)));
             let mut stopped = false;
             for heaviest in usage {
                 let lock = self.machine_lock(&heaviest.id);
@@ -37,13 +46,13 @@ impl<R: Runtime> Agent<R> {
                     heaviest.memory_bytes >> 20,
                 );
                 warn!(machine = %m.spec.id, memory_mib = heaviest.memory_bytes >> 20, "memory pressure: stopping the heaviest machine");
-                if let Err(e) = self.runtime.stop(&m.spec.id).await {
+                if let Err(e) = self.runtime.stop(m.machine()).await {
                     warn!(machine = %m.spec.id, error = %e, "stopping under memory pressure");
                     continue;
                 }
                 m.record.state = MachineState::Stopped;
                 m.record.error = Some(host_error(ErrorCode::NoCapacity, message));
-                m.record.disk_used_bytes = self.runtime.disk_used(&m.spec.id).await;
+                m.record.disk_used_bytes = self.runtime.disk_used(m.machine()).await;
                 self.store_record(&mut m, Cause::MemoryPressure)?;
                 stopped = true;
                 break;
