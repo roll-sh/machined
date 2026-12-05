@@ -1,0 +1,26 @@
+[Unit]
+Description=machined: runs machines (gVisor sandboxes) for the machines control plane
+Wants=network-online.target
+After=network-online.target nftables.service
+# The data volume must be mounted (and, once the installer does LUKS, unlocked) first.
+RequiresMountsFor=/var/lib/machined /srv/machined
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/machined/env
+ExecStart=/usr/local/bin/machined run \
+  --control-plane ${MACHINED_CONTROL_PLANE} \
+  --state-dir /var/lib/machined \
+  --data-dir /srv/machined \
+  --enroll-token-file /etc/machined/enroll-token \
+  $MACHINED_ARGS
+Restart=always
+RestartSec=2
+# Sandboxes are runsc's processes in their own cgroups; restarting machined must not kill them.
+# machined finds them again at startup.
+KillMode=process
+LimitNOFILE=1048576
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target
