@@ -248,6 +248,23 @@ impl<R: Runtime> Agent<R> {
         Ok(())
     }
 
+    /// Gives a new machine the lowest free slot and stores it, under one lock so concurrent
+    /// creates never pick the same slot. False when every slot is taken.
+    fn store_new(&self, machine: &mut Stored) -> anyhow::Result<bool> {
+        let mut shared = self.shared();
+        let Some(slot) = shared.store.free_slot()? else {
+            return Ok(false);
+        };
+        machine.slot = slot;
+        let tx = shared.store.transaction()?;
+        tx.put(machine)?;
+        tx.commit()?;
+        shared.send(HostMessage::Record {
+            record: machine.record.clone(),
+        });
+        Ok(true)
+    }
+
     /// Stores a record change outside a command and sends it.
     fn store_record(&self, machine: &mut Stored) -> anyhow::Result<()> {
         let mut shared = self.shared();

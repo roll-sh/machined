@@ -104,9 +104,6 @@ impl<R: Runtime> Agent<R> {
                 ),
             ));
         }
-        let Some(slot) = self.shared().store.free_slot()? else {
-            return Ok(refuse(ErrorCode::NoCapacity, "the host has no free slots"));
-        };
         let mut m = Stored {
             record: MachineRecord {
                 id: spec.id.clone(),
@@ -120,9 +117,11 @@ impl<R: Runtime> Agent<R> {
                 updated_at: String::new(),
             },
             spec,
-            slot,
+            slot: 0,
         };
-        self.store_record(&mut m)?;
+        if !self.store_new(&mut m)? {
+            return Ok(refuse(ErrorCode::NoCapacity, "the host has no free slots"));
+        }
         let result = self.runtime.create(machine(&m)).await;
         if result.is_err() {
             // Take down whatever was made; the failed record stays until a delete.
