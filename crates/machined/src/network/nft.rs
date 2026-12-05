@@ -1,0 +1,207 @@
+//! The host's nftables ruleset for machines, rendered whole and applied atomically with
+//! `nft -f`.
+
+use std::fmt::Write;
+use std::net::Ipv4Addr;
+
+use super::{BLOCKED, BRIDGE, PROXY_PORT, SUBNET, is_blocked};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Egress {
+    Public,
+    /// HTTPS only, through the SNI proxy.
+    Allow,
+    None,
+}
+
+#[derive(Clone, Debug)]
+pub struct MachineNet {
+    pub ip: Ipv4Addr,
+    pub veth: String,
+    pub egress: Egress,
+}
+
+pub struct Ruleset<'a> {
+    /// The host's own addresses; machines never reach them.
+    pub host_addrs: &'a [Ipv4Addr],
+    /// DNS resolvers `allow` machines may query.
+    pub resolvers: &'a [Ipv4Addr],
+    pub machines: &'a [MachineNet],
+}
+
+fn set(name: &str, interval: bool, elements: impl IntoIterator<Item = String>) -> String {
+    let elements: Vec<String> = elements.into_iter().collect();
+    let flags = if interval { " flags interval;" } else { "" };
+    if elements.is_empty() {
+        format!("    set {name} {{ type ipv4_addr;{flags} }}\n")
+    } else {
+        format!(
+            "    set {name} {{ type ipv4_addr;{flags} elements = {{ {} }} }}\n",
+            elements.join(", ")
+        )
+    }
+}
+
+fn of(machines: &[MachineNet], egress: Egress) -> impl Iterator<Item = String> + '_ {
+    machines
+        .iter()
+        .filter(move |m| m.egress == egress)
+        .map(|m| m.ip.to_string())
+}
+
+pub fn render(rules: &Ruleset<'_>) -> String {
+    let mut out = String::new();
+    // Declaring then deleting makes the replacement atomic whether or not the table exists.
+    out.push_str("table inet machined\ndelete table inet machined\n");
+    out.push_str("table bridge machined\ndelete table bridge machined\n\n");
+
+    out.push_str("table inet machined {\n");
+    let blocked = BLOCKED
+        .iter()
+        .map(|(net, len)| format!("{net}/{len}"))
+        // nft refuses overlapping elements, so only host addresses not in a range already.
+        .chain(
+            rules
+                .host_addrs
+                .iter()
+                .filter(|a| !is_blocked(**a))
+                .map(|a| a.to_string()),
+        );
+    out.push_str(&set("blocked", true, blocked));
+    out.push_str(&set(
+        "resolvers",
+        false,
+        rules.resolvers.iter().map(|r| r.to_string()),
+    ));
+    out.push_str(&set(
+        "egress_allow",
+        false,
+        of(rules.machines, Egress::Allow),
+    ));
+    out.push_str(&set("egress_none", false, of(rules.machines, Egress::None)));
+    let _ = write!(
+        out,
+        r#"
+    chain prerouting {{
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "{BRIDGE}" ip saddr @egress_allow tcp dport 443 redirect to :{PROXY_PORT}
+    }}
+
+    chain input {{
+        type filter hook input priority filter; policy accept;
+        iifname "{BRIDGE}" meta nfproto ipv6 drop
+        iifname "{BRIDGE}" ct state established,related accept
+        iifname "{BRIDGE}" ip saddr @egress_allow tcp dport {PROXY_PORT} accept
+        iifname "{BRIDGE}" drop
+    }}
+
+    chain forward {{
+        type filter hook forward priority filter; policy accept;
+        oifname "{BRIDGE}" ct state established,related accept
+        oifname "{BRIDGE}" drop
+        iifname "{BRIDGE}" meta nfproto ipv6 drop
+        iifname "{BRIDGE}" ip saddr != {SUBNET} drop
+        iifname "{BRIDGE}" ip daddr @blocked drop
+        iifname "{BRIDGE}" ip saddr @egress_none drop
+        iifname "{BRIDGE}" ip saddr @egress_allow ip daddr @resolvers meta l4proto {{ tcp, udp }} th dport 53 accept
+        iifname "{BRIDGE}" ip saddr @egress_allow drop
+    }}
+
+    chain postrouting {{
+        type nat hook postrouting priority srcnat; policy accept;
+        ip saddr {SUBNET} oifname != "{BRIDGE}" masquerade
+    }}
+}}
+
+table bridge machined {{
+    chain prerouting {{
+        type filter hook prerouting priority filter; policy accept;
+"#
+    );
+    // Each port speaks only as its own machine's address, so a policy keyed on source address
+    // can't be dodged by claiming another machine's.
+    for m in rules.machines {
+        let _ = writeln!(
+            out,
+            "        iifname \"{veth}\" ether type ip ip saddr != {ip} drop\n        iifname \"{veth}\" ether type arp arp saddr ip != {ip} drop",
+            veth = m.veth,
+            ip = m.ip
+        );
+    }
+    let _ = write!(
+        out,
+        r#"        ether type ip6 drop
+    }}
+
+    chain forward {{
+        type filter hook forward priority filter; policy accept;
+        meta ibrname "{BRIDGE}" drop
+    }}
+}}
+"#
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ruleset_isolates_machines_and_applies_policies() {
+        let machines = [
+            MachineNet {
+                ip: Ipv4Addr::new(10, 200, 0, 2),
+                veth: "mh2".into(),
+                egress: Egress::Public,
+            },
+            MachineNet {
+                ip: Ipv4Addr::new(10, 200, 0, 3),
+                veth: "mh3".into(),
+                egress: Egress::Allow,
+            },
+            MachineNet {
+                ip: Ipv4Addr::new(10, 200, 0, 4),
+                veth: "mh4".into(),
+                egress: Egress::None,
+            },
+        ];
+        let rules = render(&Ruleset {
+            host_addrs: &[Ipv4Addr::new(51, 38, 1, 2), Ipv4Addr::new(10, 200, 0, 1)],
+            resolvers: &[Ipv4Addr::new(1, 1, 1, 1)],
+            machines: &machines,
+        });
+        let has = |line: &str| assert!(rules.contains(line), "missing {line:?} in\n{rules}");
+        // Always blocked, whatever the policy, including the host's own address.
+        for range in [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+            "127.0.0.0/8",
+            "224.0.0.0/4",
+            "51.38.1.2",
+        ] {
+            has(range);
+        }
+        has(r#"iifname "mbr0" ip daddr @blocked drop"#);
+        has(r#"iifname "mbr0" meta nfproto ipv6 drop"#);
+        has("ether type ip6 drop");
+        // Machines never reach each other, routed or bridged, and can't claim another's address.
+        has(r#"oifname "mbr0" drop"#);
+        has(r#"meta ibrname "mbr0" drop"#);
+        has(r#"iifname "mh3" ether type ip ip saddr != 10.200.0.3 drop"#);
+        // Policies.
+        has("set egress_allow { type ipv4_addr; elements = { 10.200.0.3 } }");
+        has("set egress_none { type ipv4_addr; elements = { 10.200.0.4 } }");
+        has("ip saddr @egress_allow tcp dport 443 redirect to :15443");
+        has(r#"iifname "mbr0" ip saddr @egress_allow drop"#);
+        has(r#"iifname "mbr0" ip saddr @egress_none drop"#);
+        has(r#"ip saddr 10.200.0.0/16 oifname != "mbr0" masquerade"#);
+        // The host itself is closed to machines but for the proxy.
+        has(r#"iifname "mbr0" ip saddr @egress_allow tcp dport 15443 accept"#);
+        has("        iifname \"mbr0\" drop\n");
+        assert!(rules.starts_with("table inet machined\ndelete table inet machined\n"));
+    }
+}

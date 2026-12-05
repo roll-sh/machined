@@ -1,10 +1,13 @@
 //! machined: the agent on each server of the machine fleet. See the README for the design.
 
 pub mod agent;
+pub mod bundle;
 pub mod config;
 pub mod enroll;
 pub mod files;
+pub mod image;
 pub mod link;
+pub mod network;
 pub mod runtime;
 pub mod store;
 pub mod usage;
