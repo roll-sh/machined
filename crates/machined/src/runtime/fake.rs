@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
-use machined_proto::{ErrorCode, RuntimeKind};
+use machined_proto::{ErrorCode, RuntimeKind, Tier};
 
 use super::{HostStats, Machine, Observed, Result, Runtime, RuntimeError, SandboxUsage};
 
@@ -36,6 +36,7 @@ struct State {
 
 pub struct Fake {
     state: Mutex<State>,
+    tiers: Vec<Tier>,
     memory_total: u64,
     /// What the host uses besides machines.
     base_used: u64,
@@ -50,9 +51,15 @@ impl Default for Fake {
 }
 
 impl Fake {
+    /// Runs every tier.
     pub fn new() -> Fake {
+        Fake::with_tiers(&[Tier::Shared, Tier::Vm])
+    }
+
+    pub fn with_tiers(tiers: &[Tier]) -> Fake {
         Fake {
             state: Mutex::default(),
+            tiers: tiers.to_vec(),
             memory_total: 16 << 30,
             base_used: 1 << 30,
         }
@@ -120,6 +127,10 @@ impl Fake {
 impl Runtime for Fake {
     fn kind(&self) -> RuntimeKind {
         RuntimeKind::Fake
+    }
+
+    fn tiers(&self) -> Vec<Tier> {
+        self.tiers.clone()
     }
 
     async fn adopt(&self, _machines: &[Machine<'_>]) -> Result<()> {

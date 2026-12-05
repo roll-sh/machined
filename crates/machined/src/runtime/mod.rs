@@ -6,7 +6,11 @@ pub mod gvisor;
 
 use std::future::Future;
 
-use machined_proto::{ErrorCode, HostError, MachineSpec, RuntimeKind};
+use machined_proto::{ErrorCode, HostError, MachineSpec, RuntimeKind, Tier};
+
+/// What a VM costs the host besides its memory (the VMM, page tables, device queues), in MiB.
+/// The control plane reserves the same per VM; the VMM's cgroup caps it at memory plus this.
+pub const VM_OVERHEAD_MIB: u64 = 160;
 
 /// A machine as the runtime needs it: the spec (with env) and its slot on this host.
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +83,9 @@ pub type Result<T> = std::result::Result<T, RuntimeError>;
 /// operation and storing its result.
 pub trait Runtime: Send + Sync + 'static {
     fn kind(&self) -> RuntimeKind;
+
+    /// The tiers this runtime runs. A create for any other tier is refused, never run here.
+    fn tiers(&self) -> Vec<Tier>;
 
     /// Called once at startup with every stored machine, before any other call: sets up what
     /// the host needs (bridge, firewall) for them.

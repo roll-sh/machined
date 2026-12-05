@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use machined_proto::{NetworkPolicy, RuntimeKind};
+use machined_proto::{NetworkPolicy, RuntimeKind, Tier};
 use tracing::{info, warn};
 
 use super::{HostStats, Machine, Observed, Result, Runtime, RuntimeError, SandboxUsage};
@@ -275,6 +275,10 @@ impl Gvisor {
 impl Runtime for Gvisor {
     fn kind(&self) -> RuntimeKind {
         RuntimeKind::Gvisor
+    }
+
+    fn tiers(&self) -> Vec<Tier> {
+        vec![Tier::Shared]
     }
 
     async fn adopt(&self, machines: &[Machine<'_>]) -> Result<()> {

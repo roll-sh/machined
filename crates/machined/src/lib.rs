@@ -31,7 +31,7 @@ pub fn install_crypto() {
 pub async fn run<R: Runtime>(config: Config, runtime: Arc<R>) -> anyhow::Result<()> {
     install_crypto();
     files::private_dir(&config.state_dir)?;
-    let facts = usage::facts(&runtime.host().await, runtime.kind());
+    let facts = usage::facts(&runtime.host().await, runtime.kind(), runtime.tiers());
     let host = enroll::ensure(&config, facts).await?;
     tracing::info!(host_id = %host.host_id, runtime = ?runtime.kind(), "starting");
 

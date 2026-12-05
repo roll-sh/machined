@@ -1,12 +1,13 @@
 //! One function per command: what it does to the runtime and to the machine's record.
 
 use machined_proto::{
-    CommandKind, Env, ErrorCode, HostError, MachineRecord, MachineSpec, MachineState, WakeKind,
+    CommandKind, Env, ErrorCode, HostError, MachineRecord, MachineSpec, MachineState, Tier,
+    WakeKind,
 };
 use tracing::{info, warn};
 
 use super::{Agent, Change, host_error, settle};
-use crate::runtime::{Machine, Runtime, RuntimeError};
+use crate::runtime::{Machine, Runtime, RuntimeError, VM_OVERHEAD_MIB};
 use crate::store::Stored;
 
 type Done = (Change, Result<(), HostError>);
@@ -85,8 +86,20 @@ impl<R: Runtime> Agent<R> {
         if let Err(message) = spec.validate() {
             return Ok(refuse(ErrorCode::InvalidSpec, message));
         }
+        // Never on another runtime: a tier is a promise about isolation and price.
+        if !self.runtime.tiers().contains(&spec.tier) {
+            return Ok(refuse(
+                ErrorCode::NoCapacity,
+                format!("this host doesn't run {} machines", spec.tier.as_str()),
+            ));
+        }
         let host = self.runtime.host().await;
-        if host.memory_available_bytes < self.config.pressure_available_bytes {
+        // A VM's memory is reserved: it must fit besides the floor kept for the host.
+        let reserved = match spec.tier {
+            Tier::Shared => 0,
+            Tier::Vm => (spec.size.memory_mb + VM_OVERHEAD_MIB) << 20,
+        };
+        if host.memory_available_bytes < self.config.pressure_available_bytes + reserved {
             return Ok(refuse(
                 ErrorCode::NoCapacity,
                 format!(

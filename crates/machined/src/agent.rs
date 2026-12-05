@@ -100,7 +100,11 @@ impl<R: Runtime> Agent<R> {
     }
 
     pub async fn facts(&self) -> HostFacts {
-        usage::facts(&self.runtime.host().await, self.runtime.kind())
+        usage::facts(
+            &self.runtime.host().await,
+            self.runtime.kind(),
+            self.runtime.tiers(),
+        )
     }
 
     /// A new link: queues `hello` with every record, then routes changes to it.
@@ -227,6 +231,9 @@ impl<R: Runtime> Agent<R> {
         let (record, put) = match change {
             Change::Unchanged(record) => (record, false),
             Change::Put(mut m) => {
+                m.record.last_cause = Some(Cause::Command {
+                    command: command.to_string(),
+                });
                 tx.put(&mut m)?;
                 (Some(m.record), true)
             }
@@ -266,6 +273,9 @@ impl<R: Runtime> Agent<R> {
             return Ok(false);
         };
         machine.slot = slot;
+        machine.record.last_cause = Some(Cause::Command {
+            command: command.to_string(),
+        });
         let tx = shared.store.transaction()?;
         tx.put(machine)?;
         tx.commit()?;
@@ -278,8 +288,9 @@ impl<R: Runtime> Agent<R> {
         Ok(true)
     }
 
-    /// Stores a record change outside a command and sends it.
+    /// Stores a record change outside a command, with its cause, and sends it.
     fn store_record(&self, machine: &mut Stored, cause: Cause) -> anyhow::Result<()> {
+        machine.record.last_cause = Some(cause.clone());
         let mut shared = self.shared();
         let tx = shared.store.transaction()?;
         tx.put(machine)?;

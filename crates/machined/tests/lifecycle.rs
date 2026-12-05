@@ -2,11 +2,13 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
+use machined::runtime::fake::{Fake, Op};
 use machined_proto::{
-    Cause, CommandKind, ErrorCode, MachineState, Outcome, ServerMessage, WakeKind,
+    Cause, CommandKind, ErrorCode, MachineState, Outcome, ServerMessage, Tier, WakeKind,
 };
 
 #[tokio::test]
@@ -90,4 +92,69 @@ async fn memory_pressure_stops_the_heaviest_machine() {
     assert_eq!(error.code, ErrorCode::NoCapacity);
     assert!(error.message.contains("memory"), "{}", error.message);
     assert!(host.runtime.running("m_light"));
+}
+
+#[tokio::test]
+async fn a_host_refuses_a_tier_it_doesnt_run() {
+    let mut cp = ControlPlane::start().await;
+    let mut host = Host::new(&cp);
+    host.runtime = Arc::new(Fake::with_tiers(&[Tier::Shared]));
+    host.start();
+    let mut link = cp.next_link().await;
+    assert_eq!(link.hello_full().await.facts.tiers, vec![Tier::Shared]);
+
+    let mut vm = spec("m_vm");
+    vm.tier = Tier::Vm;
+    let reply = link
+        .run("c_1", CommandKind::Create { spec: Box::new(vm) })
+        .await;
+    match reply.outcome {
+        Outcome::Error { error } => {
+            assert_eq!(error.code, ErrorCode::NoCapacity);
+            assert_eq!(error.message, "this host doesn't run vm machines");
+        }
+        o => panic!("a shared-only host took a vm: {o:?}"),
+    }
+    assert_eq!(
+        host.runtime.calls(Op::Create),
+        0,
+        "it ran on another runtime"
+    );
+    let record = ok_record(&link.run("c_2", create("m_shared")).await).clone();
+    assert_eq!(
+        (record.tier, record.state),
+        (Tier::Shared, MachineState::Running)
+    );
+}
+
+#[tokio::test]
+async fn the_last_cause_is_stored_and_sent_in_hello() {
+    let mut cp = ControlPlane::start().await;
+    let mut host = Host::new(&cp);
+    host.config.usage_interval = Duration::from_millis(50);
+    host.start();
+    let mut link = cp.next_link().await;
+    link.hello().await;
+    let mut vm = spec("m_vm");
+    vm.tier = Tier::Vm;
+    let created = link
+        .run("c_1", CommandKind::Create { spec: Box::new(vm) })
+        .await;
+    let command = |id: &str| Some(Cause::Command { command: id.into() });
+    assert_eq!(ok_record(&created).last_cause, command("c_1"));
+    assert_eq!(ok_record(&created).tier, Tier::Vm);
+    link.run("c_2", create("m_heavy")).await;
+    host.runtime.set_memory("m_heavy", 14_800 << 20);
+    let (stopped, cause) = link.record().await;
+    assert_eq!(stopped.id, "m_heavy");
+    assert_eq!(stopped.last_cause, Some(cause));
+
+    // The link drops; the stop the host made reaches the control plane in hello.
+    link.close();
+    let mut link = cp.next_link().await;
+    let hello = link.hello().await;
+    let by_id = |id: &str| hello.iter().find(|r| r.id == id).unwrap().clone();
+    assert_eq!(by_id("m_heavy").last_cause, Some(Cause::MemoryPressure));
+    assert_eq!(by_id("m_heavy").state, MachineState::Stopped);
+    assert_eq!(by_id("m_vm").last_cause, command("c_1"));
 }

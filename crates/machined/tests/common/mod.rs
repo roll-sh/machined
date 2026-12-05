@@ -16,8 +16,8 @@ use axum::{Json, Router};
 use machined::Config;
 use machined::runtime::fake::Fake;
 use machined_proto::{
-    Cause, Command, CommandKind, EnrollRequest, EnrollResponse, Env, HostMessage, MachineRecord,
-    MachineSpec, NetworkPolicy, Outcome, Reply, ServerMessage, Size,
+    Cause, Command, CommandKind, EnrollRequest, EnrollResponse, Env, Hello, HostMessage,
+    MachineRecord, MachineSpec, NetworkPolicy, Outcome, Reply, ServerMessage, Size,
 };
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -144,8 +144,12 @@ impl Link {
     }
 
     pub async fn hello(&mut self) -> Vec<MachineRecord> {
+        self.hello_full().await.machines
+    }
+
+    pub async fn hello_full(&mut self) -> Hello {
         match self.recv().await {
-            HostMessage::Hello(hello) => hello.machines,
+            HostMessage::Hello(hello) => hello,
             m => panic!("expected hello, got {m:?}"),
         }
     }
