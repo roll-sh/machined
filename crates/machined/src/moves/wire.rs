@@ -73,7 +73,9 @@ pub enum Control {
     Migrate,
     /// Source → target: the machine was sleeping; its checkpoint came with its disk.
     Sleeping,
-    /// Target → source: the machine runs (or sleeps) here now.
+    /// Source → target: the machine was stopped; its disk is all there is.
+    Stopped,
+    /// Target → source: the machine runs (or sleeps, or is stopped) here now.
     Started,
     Failed {
         message: String,

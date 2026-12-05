@@ -1,6 +1,6 @@
 //! A move's source (docs/moves.md §3): catch the target's disk up while the machine runs, send
 //! a memory base, cut over in a quiet gap (shared tier) or migrate live (VM), and the machine is
-//! `moved` here. Anything that fails before the target runs it resumes it here; `abort` stops a
+//! `moved` here. A sleeping or stopped machine sends its disk only. Anything that fails before the target runs it resumes it here; `abort` stops a
 //! move in flight the same way.
 
 use std::io;
@@ -64,9 +64,10 @@ impl<R: Runtime> Agent<R> {
         deadline_secs: u32,
     ) -> (Done, MoveReport) {
         let mut report = MoveReport::default();
+        let was = m.record.state;
         if !matches!(
-            m.record.state,
-            MachineState::Running | MachineState::Sleeping
+            was,
+            MachineState::Running | MachineState::Sleeping | MachineState::Stopped
         ) {
             return (invalid(&m, "move"), report);
         }
@@ -115,6 +116,12 @@ impl<R: Runtime> Agent<R> {
         };
         self.cancel_done(&m.spec.id);
         report.total_ms = ms(started.elapsed());
+        if outcome.is_ok() || committed.load(Ordering::SeqCst) {
+            // So an `abort` puts it back as it was, not running.
+            if let Err(e) = self.shared().store.set_moved_from(&m.spec.id, was) {
+                warn!(machine = %m.spec.id, error = %e, "storing what a moved machine was");
+            }
+        }
         let failure = match outcome {
             Ok(()) => {
                 info!(machine = %m.spec.id, to = %target.host_id, "moved");
@@ -152,7 +159,11 @@ impl<R: Runtime> Agent<R> {
             }
             Failure::Before(message) => {
                 warn!(machine = %m.spec.id, error = %message, "a move failed; resuming the machine here");
-                let resumed = self.resume(&mut m, &dir).await;
+                // A stopped machine stays stopped: nothing ran, nothing resumes.
+                let resumed = match was {
+                    MachineState::Stopped => Ok(()),
+                    _ => self.resume(&mut m, &dir).await,
+                };
                 let _ = std::fs::remove_dir_all(&dir);
                 let message = match resumed {
                     Ok(()) => message,
@@ -219,11 +230,25 @@ impl<R: Runtime> Agent<R> {
             }
             MachineState::Moved => {
                 let dir = self.config.move_dir.join(&m.spec.id);
-                m.record.state = MachineState::Running;
-                let result = self.resume(&mut m, &dir).await;
+                let was = self
+                    .shared()
+                    .store
+                    .moved_from(&m.spec.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(MachineState::Running);
+                // A machine that was asleep or stopped goes back to that, never running.
+                m.record.state = was;
+                let result = match was {
+                    MachineState::Stopped => Ok(()),
+                    _ => self.resume(&mut m, &dir).await,
+                };
+                if let Err(e) = self.shared().store.clear_moved_from(&m.spec.id) {
+                    warn!(machine = %m.spec.id, error = %e, "clearing what a moved machine was");
+                }
                 let _ = std::fs::remove_dir_all(&dir);
                 if result.is_ok() {
-                    info!(machine = %m.spec.id, "a move was aborted; the machine runs here again");
+                    info!(machine = %m.spec.id, state = ?was, "a move was aborted; the machine is back here");
                     m.record.error = None;
                 }
                 m.record.disk_used_bytes = self.disk_used(&m).await;
@@ -295,13 +320,15 @@ impl<R: Runtime> Agent<R> {
         report.catch_up_ms = ms(catch_up.elapsed());
 
         match (m.record.state, m.spec.tier) {
-            // Nothing runs: the disk (its checkpoint dataset too) is whole already.
-            (MachineState::Sleeping, _) => {
+            // Nothing runs: the disk (a sleeping one's checkpoint dataset too) is whole already.
+            (MachineState::Sleeping | MachineState::Stopped, _) => {
                 report.base = MoveBase::Disk;
                 committed.store(true, Ordering::SeqCst);
-                wire::control(&mut wr, &Control::Sleeping)
-                    .await
-                    .map_err(io_err)?;
+                let last = match m.record.state {
+                    MachineState::Sleeping => Control::Sleeping,
+                    _ => Control::Stopped,
+                };
+                wire::control(&mut wr, &last).await.map_err(io_err)?;
                 expect_started(&mut rd).await
             }
             (_, Tier::Shared) => {

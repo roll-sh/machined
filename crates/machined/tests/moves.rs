@@ -429,6 +429,52 @@ async fn a_sleeping_machine_moves_with_its_checkpoint_on_its_disk() {
 }
 
 #[tokio::test]
+async fn a_stopped_machine_moves_with_its_disk_only_and_stays_stopped() {
+    let mut cp = ControlPlane::start().await;
+    let (a, mut a_link, _, _) = replicating(&mut cp).await;
+    let (b, mut b_link, addr, cert) = replicating(&mut cp).await;
+    let id = "m_stopped";
+    placed(&mut a_link, &mut b_link, id, Tier::Shared).await;
+    a.zfs().write(id, "home/work.txt", b"kept");
+    let reply = a_link
+        .run("c_stop", CommandKind::Stop { machine: id.into() })
+        .await;
+    assert_eq!(ok_record(&reply).state, MachineState::Stopped);
+
+    let reply = a_link.run("c_send", send_to(id, &addr, &cert, TOKEN)).await;
+    let record = ok_record(&reply);
+    assert_eq!(
+        (record.state, record.generation),
+        (MachineState::Moved, 1),
+        "{reply:?}"
+    );
+    let report = reply.moved.unwrap();
+    assert_eq!(
+        (report.base, report.pause_ms, report.base_bytes),
+        (MoveBase::Disk, 0, 0)
+    );
+    assert!(report.catch_up_rounds >= 1);
+    // The target holds it stopped, under the move's generation; nothing ran anywhere.
+    let record = moved_in(&mut b_link).await;
+    assert_eq!(
+        (record.state, record.generation),
+        (MachineState::Stopped, 2)
+    );
+    assert_eq!(
+        b.zfs().read(id, "home/work.txt").as_deref(),
+        Some(&b"kept"[..])
+    );
+    assert!(!a.runtime.running(id) && !b.runtime.running(id));
+
+    // An abort before the handover puts it back as it was here: stopped, not started.
+    let reply = a_link
+        .run("c_abort", CommandKind::Abort { machine: id.into() })
+        .await;
+    assert_eq!(ok_record(&reply).state, MachineState::Stopped);
+    assert!(!a.runtime.running(id));
+}
+
+#[tokio::test]
 async fn a_spot_interruption_says_leaving_and_pushes_every_machine_at_once() {
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{get, put};

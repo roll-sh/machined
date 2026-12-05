@@ -349,6 +349,10 @@ impl<R: Runtime> Agent<R> {
                     self.open_disks(m).await.map_err(|e| e.message)?;
                     return self.arrived(m, MachineState::Sleeping, wr).await;
                 }
+                Control::Stopped => {
+                    self.open_disks(m).await.map_err(|e| e.message)?;
+                    return self.arrived(m, MachineState::Stopped, wr).await;
+                }
                 Control::Migrate => {
                     let socket = image.join("receive.sock");
                     let sink = Sink { agent: self, m };

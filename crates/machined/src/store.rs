@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use machined_proto::{MachineRecord, MachineSpec, Reply};
+use machined_proto::{MachineRecord, MachineSpec, MachineState, Reply};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +86,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS chains (
                  machine TEXT PRIMARY KEY,
                  chain TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS moved (
+                 machine TEXT PRIMARY KEY,
+                 was TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS commands (
                  id TEXT PRIMARY KEY,
@@ -204,6 +208,33 @@ impl Store {
         Ok(())
     }
 
+    /// What a machine moved away from here was before (`running`, `sleeping` or `stopped`), so
+    /// an `abort` puts it back as it was.
+    pub fn set_moved_from(&self, machine: &str, was: MachineState) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO moved (machine, was) VALUES (?1, ?2)
+             ON CONFLICT (machine) DO UPDATE SET was = excluded.was",
+            params![machine, serde_json::to_string(&was)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn moved_from(&self, machine: &str) -> anyhow::Result<Option<MachineState>> {
+        let json: Option<String> = self
+            .conn
+            .query_row("SELECT was FROM moved WHERE machine = ?1", [machine], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    }
+
+    pub fn clear_moved_from(&self, machine: &str) -> anyhow::Result<()> {
+        self.conn
+            .execute("DELETE FROM moved WHERE machine = ?1", [machine])?;
+        Ok(())
+    }
+
     pub fn transaction(&mut self) -> anyhow::Result<Txn<'_>> {
         Ok(Txn {
             tx: self.conn.transaction()?,
@@ -247,6 +278,8 @@ impl Txn<'_> {
             .execute("DELETE FROM machines WHERE id = ?1", [id])?;
         self.tx
             .execute("DELETE FROM chains WHERE machine = ?1", [id])?;
+        self.tx
+            .execute("DELETE FROM moved WHERE machine = ?1", [id])?;
         Ok(())
     }
 
