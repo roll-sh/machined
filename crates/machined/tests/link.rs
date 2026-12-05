@@ -1,0 +1,120 @@
+//! Enrollment and the link: hello, idempotent commands, reconnects.
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+
+use common::*;
+use machined::runtime::fake::Op;
+use machined_proto::{CommandKind, EnrollResponse, MachineState, Outcome};
+
+#[tokio::test]
+async fn enrolling_consumes_the_token_and_stores_the_host_token_0600() {
+    let mut cp = ControlPlane::start().await;
+    let mut host = Host::new(&cp);
+    let host_file = machined::enroll::host_file(&host.state_dir());
+    std::fs::remove_file(&host_file).unwrap();
+    let token_file = host.dir.path().join("enroll-token");
+    std::fs::write(&token_file, format!("{ENROLL_TOKEN}\n")).unwrap();
+    host.config.enroll_token_file = Some(token_file.clone());
+    host.start();
+
+    let mut link = cp.next_link().await;
+    link.hello().await;
+    assert!(
+        !token_file.exists(),
+        "the enrollment token is still on disk"
+    );
+    let mode = std::fs::metadata(&host_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let stored: EnrollResponse =
+        serde_json::from_slice(&std::fs::read(&host_file).unwrap()).unwrap();
+    assert_eq!(stored.host_token, HOST_TOKEN);
+}
+
+#[tokio::test]
+async fn create_replies_after_its_record() {
+    let (_cp, _host, mut link) = linked().await;
+    link.command("c_1", create("m_a"));
+    let creating = link.record().await;
+    assert_eq!(creating.state, MachineState::Creating);
+    let running = link.record().await;
+    assert_eq!(running.state, MachineState::Running);
+    assert!(running.seq > creating.seq);
+    let reply = link.reply().await;
+    assert_eq!(reply.command, "c_1");
+    assert_eq!(ok_record(&reply), &running);
+}
+
+#[tokio::test]
+async fn a_repeated_command_id_runs_once_and_gets_the_same_reply() {
+    let (_cp, host, mut link) = linked().await;
+    let first = link.run("c_1", create("m_a")).await;
+    let sleep = link
+        .run(
+            "c_2",
+            CommandKind::Sleep {
+                machine: "m_a".into(),
+            },
+        )
+        .await;
+    // The same ids again: no record changes, the stored replies.
+    link.command("c_1", create("m_a"));
+    assert_eq!(link.reply().await, first);
+    link.command(
+        "c_2",
+        CommandKind::Sleep {
+            machine: "m_a".into(),
+        },
+    );
+    assert_eq!(link.reply().await, sleep);
+    assert_eq!(host.runtime.calls(Op::Create), 1);
+    assert_eq!(host.runtime.calls(Op::Checkpoint), 1);
+}
+
+#[tokio::test]
+async fn after_a_reconnect_hello_holds_the_current_records() {
+    let (mut cp, _host, mut link) = linked().await;
+    link.run("c_1", create("m_a")).await;
+    let reply = link
+        .run(
+            "c_2",
+            CommandKind::Sleep {
+                machine: "m_a".into(),
+            },
+        )
+        .await;
+    link.close();
+
+    let mut link = cp.next_link().await;
+    let machines = link.hello().await;
+    assert_eq!(machines, vec![ok_record(&reply).clone()]);
+}
+
+#[tokio::test]
+async fn a_restart_reconciles_records_with_the_runtime() {
+    let (mut cp, mut host, mut link) = linked().await;
+    let running = link.run("c_1", create("m_run")).await;
+    link.run("c_2", create("m_sleep")).await;
+    link.run(
+        "c_3",
+        CommandKind::Sleep {
+            machine: "m_sleep".into(),
+        },
+    )
+    .await;
+    host.kill().await;
+    host.runtime.reboot();
+    host.start();
+
+    let mut link = cp.next_link().await;
+    let machines = link.hello().await;
+    let run = machines.iter().find(|m| m.id == "m_run").unwrap();
+    assert_eq!(run.state, MachineState::Stopped);
+    assert!(run.seq > ok_record(&running).seq, "seq went backwards");
+    let sleep = machines.iter().find(|m| m.id == "m_sleep").unwrap();
+    assert_eq!(sleep.state, MachineState::Sleeping);
+    // A command after the restart still answers with its stored reply.
+    link.command("c_1", create("m_run"));
+    assert!(matches!(link.reply().await.outcome, Outcome::Ok { .. }));
+}
