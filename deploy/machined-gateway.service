@@ -1,0 +1,24 @@
+[Unit]
+Description=machined gateway: routes the fleet's addresses to their hosts and NATs their traffic to the pair's public address
+Wants=network-online.target wg-quick@wg-roll.service
+After=network-online.target nftables.service wg-quick@wg-roll.service conntrackd.service
+RequiresMountsFor=/var/lib/machined
+
+[Service]
+Type=simple
+# The site, the addresses and the WireGuard interface, as `machined gateway run` reads them
+# from the environment (MACHINED_SITE, MACHINED_PUBLIC_ADDR, …).
+EnvironmentFile=/etc/machined/gateway.env
+ExecStart=/usr/local/bin/machined gateway run \
+  --control-plane ${MACHINED_CONTROL_PLANE} \
+  --state-dir /var/lib/machined \
+  --enroll-token-file /etc/machined/enroll-token
+Restart=always
+RestartSec=2
+# Routes and the ruleset stay in the kernel while machined restarts; it routes from its saved
+# table at startup and reconciles. keepalived and conntrackd are their own units.
+KillMode=process
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

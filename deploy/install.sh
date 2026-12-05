@@ -8,7 +8,22 @@
 #   MACHINED_CONTROL_PLANE=https://machines.roll.sh MACHINED_ENROLL_TOKEN=me_… \
 #     install.sh [--binary ./machined] [--allow-unencrypted] [--no-vm] \
 #       [--zfs-disks "/dev/nvme1n1 /dev/nvme2n1" [--zfs-wipe]] \
-#       [--private-addr 10.1.0.5/16 [--private-iface eno2]] [--fleet-network 10.0.0.0/8] [--aws]
+#       [--private-addr 10.1.0.5/16 [--private-iface eno2]] [--fleet-network 10.0.0.0/8] \
+#       [--gateway 10.1.255.1 [--via-gateway 10.63.0.0/16]] [--aws]
+#
+# An egress gateway (README, "Gateways") installs with --role gateway instead: no runsc, VMs or
+# ZFS; nftables, keepalived, conntrackd and WireGuard, `machined gateway config` for the pair's
+# keepalived.conf and conntrackd.conf, and machined-gateway.service.
+#
+#   MACHINED_CONTROL_PLANE=… MACHINED_ENROLL_TOKEN=me_… [MACHINED_WIREGUARD_KEY=…] \
+#     install.sh --role gateway --site gra --private-addr 10.1.255.2/16 --private-iface eno2 \
+#       --vip 10.1.255.1/16 --peer 10.1.255.3 --router-id gra-1 [--priority 150] \
+#       --public-iface eno2 --public-addr 203.0.113.10 [--public-gateway 203.0.113.9]
+#
+# Both gateways of a pair answer AWS hosts' tunnels at the one public address, so they hold
+# the same WireGuard key: the first install makes it; give it to the second through
+# MACHINED_WIREGUARD_KEY (from the environment only; it's written to
+# /etc/wireguard/wg-roll.key, 0600, and never printed). The higher --priority starts primary.
 #
 # Replication and moves (README, "Moves") need ZFS and the private network:
 # - --zfs-disks: the data disks for the pool `fleet` (a mirror of two, else a stripe), zstd,
@@ -20,7 +35,16 @@
 # - --private-addr: the server's address on the vRack (OVH) or WireGuard (AWS). The move
 #   listener binds there (port 7443), and accepts only --fleet-network addresses. With
 #   --private-iface the address is configured on that interface (netplan) if it isn't yet.
-# - --aws: the server is an AWS instance: machined watches for spot interruptions.
+# - --gateway: the site's gateway pair's address on the private network (their VIP): fleet
+#   machines' traffic leaves through the pair's public address, which moves (README,
+#   "Gateways"). --via-gateway names private ranges only the gateways reach (the AWS hosts'
+#   tunnel network, from an OVH host).
+# - --aws: the server is an AWS instance: machined watches for spot interruptions, and its
+#   private network is a WireGuard tunnel to its site's gateways. The installer makes the
+#   tunnel's interface wg-roll with --private-addr (a /32 in the tunnel network), and its key
+#   on this server (/etc/wireguard/wg-roll.key, 0600); only the public key leaves, in the
+#   facts. The gateways' peer comes from the control plane. --gateway is then the VIP reached
+#   through the tunnel, and --via-gateway the vRack's range.
 #
 # It runs from the bundle deploy/bundle.sh makes (machined, machined-init, this script and
 # machined.service side by side); --binary defaults to the machined beside it. The enrollment token comes only from the
@@ -55,10 +79,24 @@ KERNEL_SHA512_aarch64=a5228e3cb81aa43476dde597cca76c117ad7ca164c59316008d785b00a
 here=$(cd "$(dirname "$0")" && pwd)
 binary="$here/machined" args="" want_vm=1
 zfs_disks="" zfs_wipe=0 private_addr="" private_iface="" fleet_network="10.0.0.0/8" aws=0
+gateway="" via_gateway="" role=machines
+site="" vip="" peer="" router_id="" priority=100 public_iface="" public_addr="" public_gateway=""
 control_plane="${MACHINED_CONTROL_PLANE:-}" enroll_token="${MACHINED_ENROLL_TOKEN:-}"
-unset MACHINED_ENROLL_TOKEN
+wireguard_key="${MACHINED_WIREGUARD_KEY:-}"
+unset MACHINED_ENROLL_TOKEN MACHINED_WIREGUARD_KEY
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --role) role="$2"; shift 2 ;;
+    --gateway) gateway="$2"; shift 2 ;;
+    --via-gateway) via_gateway="$2"; shift 2 ;;
+    --site) site="$2"; shift 2 ;;
+    --vip) vip="$2"; shift 2 ;;
+    --peer) peer="$2"; shift 2 ;;
+    --router-id) router_id="$2"; shift 2 ;;
+    --priority) priority="$2"; shift 2 ;;
+    --public-iface) public_iface="$2"; shift 2 ;;
+    --public-addr) public_addr="$2"; shift 2 ;;
+    --public-gateway) public_gateway="$2"; shift 2 ;;
     --binary) binary="$2"; shift 2 ;;
     --allow-unencrypted) args="--allow-unencrypted"; shift ;;
     --no-vm) want_vm=0; shift ;;
@@ -77,15 +115,129 @@ done
 [[ -z "$private_addr" || "$private_addr" =~ ^[0-9]+(\.[0-9]+){3}(/[0-9]+)?$ ]] \
   || { echo "--private-addr must be an IPv4 address (with its /prefix)" >&2; exit 2; }
 [[ "$fleet_network" =~ ^[0-9./,]+$ ]] || { echo "--fleet-network must be CIDRs" >&2; exit 2; }
+ipv4='^[0-9]+(\.[0-9]+){3}$'
+for v in gateway peer public_addr public_gateway; do
+  [[ -z "${!v}" || "${!v}" =~ $ipv4 ]] || { echo "--${v//_/-} must be an IPv4 address" >&2; exit 2; }
+done
+[[ -z "$vip" || "$vip" =~ ^[0-9]+(\.[0-9]+){3}/[0-9]+$ ]] \
+  || { echo "--vip must be an IPv4 address with its /prefix" >&2; exit 2; }
+[[ -z "$via_gateway" || "$via_gateway" =~ ^[0-9./,]+$ ]] || { echo "--via-gateway must be CIDRs" >&2; exit 2; }
+[[ "$priority" =~ ^[0-9]+$ ]] || { echo "--priority must be a number" >&2; exit 2; }
+[[ "$site$router_id$public_iface" =~ ^[A-Za-z0-9._-]*$ ]] \
+  || { echo "--site, --router-id and --public-iface are names" >&2; exit 2; }
+[[ -z "$wireguard_key" || "$wireguard_key" =~ ^[A-Za-z0-9+/]{43}=$ ]] \
+  || { echo "MACHINED_WIREGUARD_KEY isn't a WireGuard key" >&2; exit 2; }
+[[ -z "$gateway" || -n "$private_addr" ]] || { echo "--gateway needs --private-addr" >&2; exit 2; }
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 . /etc/os-release
 [[ "$ID" == ubuntu && "$VERSION_ID" == 24.04 ]] || echo "warning: tested on Ubuntu 24.04 only" >&2
+export DEBIAN_FRONTEND=noninteractive
+
+# configure_private: puts --private-addr on --private-iface (netplan) unless it's there.
+configure_private() {
+  local addr=${private_addr%/*}
+  ip -4 -o addr show | grep -qw "inet $addr" && return 0
+  [[ -n "$private_iface" ]] || { echo "$addr isn't on any interface; --private-iface to configure it" >&2; exit 2; }
+  [[ "$private_addr" == */* ]] || { echo "--private-addr needs its /prefix to be configured" >&2; exit 2; }
+  cat > /etc/netplan/60-machined-private.yaml <<NETPLAN
+network:
+  version: 2
+  ethernets:
+    $private_iface:
+      addresses: [$private_addr]
+NETPLAN
+  chmod 600 /etc/netplan/60-machined-private.yaml
+  netplan apply
+}
+
+# setup_wireguard <address/prefix or ""> <listen port or "">: the interface wg-roll, with a key
+# made on this server (or MACHINED_WIREGUARD_KEY, a gateway pair's shared one) that never
+# leaves it: wg-quick reads it from /etc/wireguard/wg-roll.key (0600), and only the public key
+# is printed. No routes (Table = off): machined routes through the tunnel, and sets its peers.
+setup_wireguard() {
+  apt-get install -y -qq --no-install-recommends wireguard-tools
+  install -d -m 0700 /etc/wireguard
+  if [[ ! -s /etc/wireguard/wg-roll.key ]]; then
+    (
+      umask 077
+      if [[ -n "$wireguard_key" ]]; then
+        printf '%s\n' "$wireguard_key" > /etc/wireguard/wg-roll.key
+      else
+        wg genkey > /etc/wireguard/wg-roll.key
+      fi
+    )
+  fi
+  wireguard_key=""
+  chmod 600 /etc/wireguard/wg-roll.key
+  local conf
+  conf=$(
+    echo "[Interface]"
+    [[ -n "$1" ]] && echo "Address = $1"
+    [[ -n "$2" ]] && echo "ListenPort = $2"
+    echo "Table = off"
+    echo "PostUp = wg set %i private-key /etc/wireguard/wg-roll.key"
+  )
+  # Restarting the interface drops the peers machined set, so only when its config changes.
+  if [[ "$(cat /etc/wireguard/wg-roll.conf 2>/dev/null)" != "$conf" ]]; then
+    (umask 077; printf '%s\n' "$conf" > /etc/wireguard/wg-roll.conf)
+    systemctl enable -q wg-quick@wg-roll
+    systemctl restart wg-quick@wg-roll
+  else
+    systemctl enable -q --now wg-quick@wg-roll
+  fi
+  echo "wg-roll: public key $(wg pubkey < /etc/wireguard/wg-roll.key)"
+}
+
+# write_enroll_token: the one-use token, 0600, never printed.
+write_enroll_token() {
+  if [[ ! -f /var/lib/machined/host.json ]]; then
+    [[ -n "$enroll_token" ]] || { echo "MACHINED_ENROLL_TOKEN is required to enroll" >&2; exit 2; }
+    install -m 0600 /dev/null /etc/machined/enroll-token
+    printf '%s\n' "$enroll_token" > /etc/machined/enroll-token
+  fi
+  enroll_token=""
+}
+
+if [[ $role == gateway ]]; then
+  for v in site vip peer router_id public_iface public_addr private_addr; do
+    [[ -n "${!v}" ]] || { echo "--role gateway needs --${v//_/-}" >&2; exit 2; }
+  done
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends nftables iproute2 keepalived conntrackd conntrack ca-certificates
+  configure_private
+  setup_wireguard "" 51820
+  install -m 0755 "$binary" /usr/local/bin/machined
+  install -D -m 0755 "$here/gateway-failover.sh" /usr/local/lib/machined/gateway-failover
+  install -d -m 0700 /etc/machined /var/lib/machined
+  install -d -m 0755 /etc/keepalived /etc/conntrackd
+  /usr/local/bin/machined gateway config --public-iface "$public_iface" --public-addr "$public_addr" \
+    --private-addr "${private_addr%/*}" --vip "$vip" --peer "$peer" --router-id "$router_id" \
+    --priority "$priority"
+  umask 077
+  {
+    echo "MACHINED_CONTROL_PLANE=$control_plane"
+    echo "MACHINED_SITE=$site"
+    echo "MACHINED_PUBLIC_IFACE=$public_iface"
+    echo "MACHINED_PUBLIC_ADDR=$public_addr"
+    echo "MACHINED_PRIVATE_ADDR=${private_addr%/*}"
+    echo "MACHINED_GATEWAY_VIP=$vip"
+    echo "MACHINED_WIREGUARD_IFACE=wg-roll"
+    if [[ -n "$public_gateway" ]]; then echo "MACHINED_PUBLIC_GATEWAY=$public_gateway"; fi
+  } > /etc/machined/gateway.env
+  write_enroll_token
+  install -m 0644 "$here/machined-gateway.service" /etc/systemd/system/machined-gateway.service
+  systemctl daemon-reload
+  systemctl enable -q --now nftables conntrackd keepalived machined-gateway
+  systemctl restart conntrackd keepalived machined-gateway
+  echo "machined gateway installed (site $site, $router_id); journalctl -u machined-gateway -f"
+  exit 0
+fi
+[[ $role == machines ]] || { echo "--role is machines or gateway" >&2; exit 2; }
 
 arch=$(uname -m)
 sha_var="RUNSC_SHA512_$arch"
 [[ -n "${!sha_var:-}" ]] || { echo "no runsc for $arch" >&2; exit 1; }
 
-export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends nftables iproute2 xfsprogs e2fsprogs zstd ca-certificates curl
 if [[ -n "$zfs_disks" ]]; then
@@ -159,24 +311,20 @@ if [[ -n "$zfs_disks" ]]; then
   args="$args --zfs-root fleet/m"
 fi
 
-# The private network: the address the move listener binds, configured if asked.
+# The private network: the address the move listener binds, configured if asked. On AWS
+# it's the WireGuard tunnel's address, on wg-roll.
 if [[ -n "$private_addr" ]]; then
-  addr=${private_addr%/*}
-  if ! ip -4 -o addr show | grep -qw "inet $addr"; then
-    [[ -n "$private_iface" ]] || { echo "$addr isn't on any interface; --private-iface to configure it" >&2; exit 2; }
-    [[ "$private_addr" == */* ]] || { echo "--private-addr needs its /prefix to be configured" >&2; exit 2; }
-    cat > /etc/netplan/60-machined-private.yaml <<NETPLAN
-network:
-  version: 2
-  ethernets:
-    $private_iface:
-      addresses: [$private_addr]
-NETPLAN
-    chmod 600 /etc/netplan/60-machined-private.yaml
-    netplan apply
+  if [[ $aws -eq 1 ]]; then
+    [[ "$private_addr" == */* ]] || private_addr="$private_addr/32"
+    setup_wireguard "$private_addr" ""
+    args="$args --wireguard"
+  else
+    configure_private
   fi
-  args="$args --private-addr $addr --fleet-network $fleet_network"
+  args="$args --private-addr ${private_addr%/*} --fleet-network $fleet_network"
 fi
+[[ -n "$gateway" ]] && args="$args --gateway $gateway"
+[[ -n "$via_gateway" ]] && args="$args --via-gateway $via_gateway"
 [[ $aws -eq 1 ]] && args="$args --aws"
 
 install -m 0755 "$binary" /usr/local/bin/machined
@@ -188,12 +336,7 @@ MACHINED_CONTROL_PLANE=$control_plane
 MACHINED_ARGS=${args# }
 MACHINED_VM=$vm
 ENV
-if [[ ! -f /var/lib/machined/host.json ]]; then
-  [[ -n "$enroll_token" ]] || { echo "MACHINED_ENROLL_TOKEN is required to enroll" >&2; exit 2; }
-  install -m 0600 /dev/null /etc/machined/enroll-token
-  printf '%s\n' "$enroll_token" > /etc/machined/enroll-token
-fi
-enroll_token=""
+write_enroll_token
 install -m 0644 "$here/machined.service" /etc/systemd/system/machined.service
 systemctl daemon-reload
 systemctl enable --now nftables
