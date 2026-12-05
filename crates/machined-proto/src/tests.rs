@@ -16,6 +16,7 @@ fn spec() -> MachineSpec {
             memory_mb: 4096,
             disk_gb: 8,
         },
+        tier: Tier::Shared,
         env: Env(BTreeMap::from([(
             "ROLL_AGENT_TOKEN".into(),
             "rlm_secret".into(),
@@ -38,9 +39,11 @@ fn record() -> MachineRecord {
             memory_mb: 4096,
             disk_gb: 8,
         },
+        tier: Tier::Shared,
         last_wake: Some(WakeKind::Restored),
         disk_used_bytes: 1_048_576,
         error: None,
+        last_cause: Some(Cause::Idle),
         updated_at: "2026-12-05T10:00:00Z".into(),
     }
 }
@@ -53,6 +56,7 @@ fn facts() -> HostFacts {
         arch: "x86_64".into(),
         kernel: "6.8.0".into(),
         runtime: RuntimeKind::Gvisor,
+        tiers: vec![Tier::Shared, Tier::Vm],
         machined_version: "0.1.0".into(),
         disk_quota_enforced: true,
     }
@@ -172,6 +176,18 @@ fn the_wire_matches_the_fixtures() {
         }),
     );
     check(
+        "command_create_vm",
+        ServerMessage::Command(Command {
+            id: "c_2".into(),
+            kind: CommandKind::Create {
+                spec: Box::new(MachineSpec {
+                    tier: Tier::Vm,
+                    ..spec()
+                }),
+            },
+        }),
+    );
+    check(
         "command_start",
         ServerMessage::Command(Command {
             id: "c_3".into(),
@@ -197,6 +213,28 @@ fn the_wire_matches_the_fixtures() {
             domains: vec!["api.anthropic.com".into(), "*.github.com".into()],
         },
     );
+}
+
+#[test]
+fn older_peers_parse_with_defaults() {
+    // A spec and facts from before tiers, and a record from before `last_cause`.
+    let mut v = serde_json::to_value(spec()).unwrap();
+    v.as_object_mut().unwrap().remove("tier");
+    assert_eq!(
+        serde_json::from_value::<MachineSpec>(v).unwrap().tier,
+        Tier::Shared
+    );
+    let mut v = serde_json::to_value(facts()).unwrap();
+    v.as_object_mut().unwrap().remove("tiers");
+    assert_eq!(
+        serde_json::from_value::<HostFacts>(v).unwrap().tiers,
+        vec![Tier::Shared]
+    );
+    let mut v = serde_json::to_value(record()).unwrap();
+    v.as_object_mut().unwrap().remove("tier");
+    v.as_object_mut().unwrap().remove("last_cause");
+    let r = serde_json::from_value::<MachineRecord>(v).unwrap();
+    assert_eq!((r.tier, r.last_cause), (Tier::Shared, None));
 }
 
 #[test]

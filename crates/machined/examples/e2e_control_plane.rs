@@ -150,6 +150,7 @@ impl Run {
             id: ID.into(),
             image: image.into(),
             size: Size { vcpus: 1, memory_mb: 256, disk_gb: 1 },
+            tier: machined_proto::Tier::Shared,
             env: Env([("E2E_SECRET".to_string(), SECRET.to_string())].into()),
             command: vec![
                 "/bin/sh".into(),
@@ -272,6 +273,7 @@ impl Run {
                     memory_mb: 256,
                     disk_gb: 1,
                 },
+                tier: machined_proto::Tier::Shared,
                 env: Env::default(),
                 // A server on 8080, to see whether other machines reach it.
                 command: vec![

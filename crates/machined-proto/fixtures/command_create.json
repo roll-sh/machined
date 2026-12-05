@@ -10,6 +10,7 @@
       "memory_mb": 4096,
       "disk_gb": 8
     },
+    "tier": "shared",
     "env": {
       "ROLL_AGENT_TOKEN": "rlm_secret"
     },

@@ -214,6 +214,7 @@ pub fn spec(id: &str) -> MachineSpec {
             memory_mb: 512,
             disk_gb: 4,
         },
+        tier: machined_proto::Tier::Shared,
         env: Env(BTreeMap::from([("ROLL_AGENT_TOKEN".into(), SECRET.into())])),
         command: vec![],
         home: "/home/roll".into(),

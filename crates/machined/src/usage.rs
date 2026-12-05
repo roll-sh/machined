@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use machined_proto::{HostFacts, RuntimeKind};
+use machined_proto::{HostFacts, RuntimeKind, Tier};
 
 use crate::runtime::HostStats;
 
@@ -16,6 +16,11 @@ pub fn facts(host: &HostStats, runtime: RuntimeKind) -> HostFacts {
             .map(|u| u.release().to_string_lossy().into_owned())
             .unwrap_or_default(),
         runtime,
+        // Only gVisor so far; the fake stands in for every tier in tests.
+        tiers: match runtime {
+            RuntimeKind::Gvisor => vec![Tier::Shared],
+            RuntimeKind::Fake => vec![Tier::Shared, Tier::Vm],
+        },
         machined_version: env!("CARGO_PKG_VERSION").to_string(),
         disk_quota_enforced: host.disk_quota_enforced,
     }

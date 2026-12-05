@@ -12,8 +12,12 @@
       "memory_mb": 4096,
       "disk_gb": 8
     },
+    "tier": "shared",
     "last_wake": "restored",
     "disk_used_bytes": 1048576,
+    "last_cause": {
+      "kind": "idle"
+    },
     "updated_at": "2026-12-05T10:00:00Z"
   }
 }

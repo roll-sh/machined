@@ -84,10 +84,42 @@ pub struct HostFacts {
     pub arch: String,
     pub kernel: String,
     pub runtime: RuntimeKind,
+    /// The tiers this host runs. A host sent a create for a tier it doesn't run answers
+    /// `no_capacity`. Older hosts say nothing: `shared` only.
+    #[serde(default = "Tier::shared_only")]
+    pub tiers: Vec<Tier>,
     pub machined_version: String,
     /// Whether the data dir's filesystem enforces each home disk's quota (XFS project quotas).
     /// When it doesn't, a machine can fill the disk past its `disk_gb`.
     pub disk_quota_enforced: bool,
+}
+
+/// How a machine is isolated, and so how it's packed and priced.
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    /// A gVisor sandbox: the host's kernel behind gVisor's, memory not reserved (packed by what
+    /// machines use), memory checkpoints on sleep.
+    #[default]
+    Shared,
+    /// A Cloud Hypervisor microVM: its own kernel (native Docker, nested KVM), its memory
+    /// reserved on the host, CPU shared; snapshots on sleep.
+    Vm,
+}
+
+impl Tier {
+    pub fn shared_only() -> Vec<Tier> {
+        vec![Tier::Shared]
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tier::Shared => "shared",
+            Tier::Vm => "vm",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -274,6 +306,9 @@ pub struct MachineSpec {
     /// An OCI image reference, pinned by digest (`registry/repo@sha256:` and 64 lowercase hex).
     pub image: String,
     pub size: Size,
+    /// Older control planes say nothing: `shared`.
+    #[serde(default)]
+    pub tier: Tier,
     #[serde(default)]
     pub env: Env,
     /// The process to run. Empty means the image's own entrypoint and command.
@@ -377,6 +412,8 @@ pub struct MachineRecord {
     pub state: MachineState,
     pub image: String,
     pub size: Size,
+    #[serde(default)]
+    pub tier: Tier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_wake: Option<WakeKind>,
     /// Bytes the home disk uses now.
@@ -386,6 +423,11 @@ pub struct MachineRecord {
     /// says which.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<HostError>,
+    /// Why the machine last changed state, stored with it, so `hello` carries it: a stop the
+    /// host made while the link was down (`exited`, `memory_pressure`, `idle`) moves what's
+    /// wanted even though it arrives only in `hello`. `None` from older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cause: Option<Cause>,
     /// RFC 3339.
     pub updated_at: String,
 }

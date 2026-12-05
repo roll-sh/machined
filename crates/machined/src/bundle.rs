@@ -138,6 +138,7 @@ mod tests {
                 memory_mb: 512,
                 disk_gb: 4,
             },
+            tier: machined_proto::Tier::Shared,
             env: Env(BTreeMap::from([("TOKEN".into(), "secret".into())])),
             command: vec![],
             home: "/home/roll".into(),

@@ -7,6 +7,10 @@
     "arch": "x86_64",
     "kernel": "6.8.0",
     "runtime": "gvisor",
+    "tiers": [
+      "shared",
+      "vm"
+    ],
     "machined_version": "0.1.0",
     "disk_quota_enforced": true
   }
