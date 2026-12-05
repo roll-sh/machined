@@ -1,0 +1,15 @@
+{
+  "type": "routes_applied",
+  "id": "r_2",
+  "routes": [
+    {
+      "machine": "m_0123456789abcdefghijklmnop",
+      "generation": 4
+    },
+    {
+      "machine": "m_1123456789abcdefghijklmnop",
+      "generation": 2,
+      "error": "ip route: Nexthop has invalid gateway"
+    }
+  ]
+}

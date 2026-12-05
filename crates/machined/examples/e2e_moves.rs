@@ -1037,6 +1037,7 @@ impl HostLink {
             }
             HostMessage::Leaving { at } => println!("e2e-moves: host {host}: leaving at {at}"),
             HostMessage::Hello(_) => println!("e2e-moves: host {host}: hello again"),
+            HostMessage::RoutesApplied(_) => println!("e2e-moves: host {host}: routes?"),
         }
     }
 

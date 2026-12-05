@@ -1,0 +1,12 @@
+{
+  "type": "peers",
+  "peers": [
+    {
+      "name": "h_aws_1",
+      "public_key": "HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=",
+      "allowed_ips": [
+        "10.63.0.5/32"
+      ]
+    }
+  ]
+}

@@ -120,6 +120,10 @@ async fn receive<R: Runtime>(
         Ok(ServerMessage::Drain { drain }) => agent.set_draining(drain),
         Ok(ServerMessage::Keys { keys }) => agent.receive_keys(keys),
         Ok(ServerMessage::ReplicaUrl { object, url }) => agent.replica_url(object, url),
+        Ok(ServerMessage::Routes(update)) => {
+            warn!(id = %update.id, "ignoring routes: this host isn't a gateway")
+        }
+        Ok(ServerMessage::Peers { .. }) => warn!("ignoring WireGuard peers: no WireGuard here"),
         // serde's message can quote the input, which may hold env values: log only where.
         Err(e) => warn!(
             category = ?e.classify(),

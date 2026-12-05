@@ -38,6 +38,9 @@ pub fn facts(
         move_port: moves.move_port,
         move_cert_sha256: moves.move_cert_sha256.clone(),
         replication: moves.replication,
+        role: machined_proto::HostRole::Machines,
+        gateway: None,
+        wireguard: None,
     }
 }
 

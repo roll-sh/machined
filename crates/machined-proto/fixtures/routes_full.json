@@ -1,0 +1,26 @@
+{
+  "type": "routes",
+  "id": "r_1",
+  "full": true,
+  "routes": [
+    {
+      "machine": "m_0123456789abcdefghijklmnop",
+      "address": "10.64.0.7",
+      "generation": 3,
+      "via": "10.0.3.7",
+      "forwards": [
+        {
+          "protocol": "tcp",
+          "public_port": 20007,
+          "port": 8080
+        }
+      ]
+    },
+    {
+      "machine": "m_1123456789abcdefghijklmnop",
+      "address": "10.64.0.8",
+      "generation": 1,
+      "via": "10.63.0.5"
+    }
+  ]
+}

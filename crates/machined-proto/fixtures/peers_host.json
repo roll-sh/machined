@@ -1,0 +1,13 @@
+{
+  "type": "peers",
+  "peers": [
+    {
+      "name": "gra",
+      "public_key": "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=",
+      "endpoint": "203.0.113.10:51820",
+      "allowed_ips": [
+        "0.0.0.0/0"
+      ]
+    }
+  ]
+}

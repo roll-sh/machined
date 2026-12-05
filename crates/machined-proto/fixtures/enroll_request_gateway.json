@@ -1,0 +1,26 @@
+{
+  "enroll_token": "me_once",
+  "facts": {
+    "cpus": 4,
+    "memory_bytes": 8589934592,
+    "disk_bytes": 0,
+    "arch": "x86_64",
+    "kernel": "6.8.0",
+    "runtime": "none",
+    "tiers": [],
+    "machined_version": "0.1.0",
+    "disk_quota_enforced": false,
+    "replication": false,
+    "role": "gateway",
+    "gateway": {
+      "site": "gra",
+      "public_addr": "203.0.113.10",
+      "vip": "10.0.255.1",
+      "private_addr": "10.0.255.2"
+    },
+    "wireguard": {
+      "public_key": "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=",
+      "endpoint": "203.0.113.10:51820"
+    }
+  }
+}

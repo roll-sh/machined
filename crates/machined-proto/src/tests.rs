@@ -66,6 +66,39 @@ fn facts() -> HostFacts {
         replication: true,
         machined_version: "0.1.0".into(),
         disk_quota_enforced: true,
+        role: HostRole::Machines,
+        gateway: None,
+        wireguard: None,
+    }
+}
+
+/// A gateway's facts: no machines, its addresses, and its pair's WireGuard end.
+fn gateway_facts() -> HostFacts {
+    HostFacts {
+        cpus: 4,
+        memory_bytes: 8 << 30,
+        disk_bytes: 0,
+        arch: "x86_64".into(),
+        kernel: "6.8.0".into(),
+        runtime: RuntimeKind::None,
+        tiers: vec![],
+        machined_version: "0.1.0".into(),
+        disk_quota_enforced: false,
+        private_addr: None,
+        move_port: None,
+        move_cert_sha256: None,
+        replication: false,
+        role: HostRole::Gateway,
+        gateway: Some(GatewayFacts {
+            site: "gra".into(),
+            public_addr: "203.0.113.10".into(),
+            vip: "10.0.255.1".into(),
+            private_addr: "10.0.255.2".into(),
+        }),
+        wireguard: Some(WireguardFacts {
+            public_key: "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=".into(),
+            endpoint: Some("203.0.113.10:51820".into()),
+        }),
     }
 }
 
@@ -345,6 +378,114 @@ fn the_wire_matches_the_fixtures() {
     );
     check("drain", ServerMessage::Drain { drain: true });
     check(
+        "enroll_request_gateway",
+        EnrollRequest {
+            enroll_token: "me_once".into(),
+            facts: gateway_facts(),
+        },
+    );
+    check(
+        "facts_aws_host",
+        HostFacts {
+            private_addr: Some("10.63.0.5".into()),
+            wireguard: Some(WireguardFacts {
+                public_key: "HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=".into(),
+                endpoint: None,
+            }),
+            ..facts()
+        },
+    );
+    check(
+        "routes_full",
+        ServerMessage::Routes(RouteUpdate {
+            id: "r_1".into(),
+            full: true,
+            routes: vec![
+                GatewayRoute {
+                    machine: "m_0123456789abcdefghijklmnop".into(),
+                    address: "10.64.0.7".into(),
+                    generation: 3,
+                    via: Some("10.0.3.7".into()),
+                    forwards: vec![PortForward {
+                        protocol: Protocol::Tcp,
+                        public_port: 20007,
+                        port: 8080,
+                    }],
+                },
+                GatewayRoute {
+                    machine: "m_1123456789abcdefghijklmnop".into(),
+                    address: "10.64.0.8".into(),
+                    generation: 1,
+                    via: Some("10.63.0.5".into()),
+                    forwards: vec![],
+                },
+            ],
+        }),
+    );
+    check(
+        "routes_delta",
+        ServerMessage::Routes(RouteUpdate {
+            id: "r_2".into(),
+            full: false,
+            routes: vec![
+                GatewayRoute {
+                    machine: "m_0123456789abcdefghijklmnop".into(),
+                    address: "10.64.0.7".into(),
+                    generation: 4,
+                    via: Some("10.0.3.8".into()),
+                    forwards: vec![],
+                },
+                GatewayRoute {
+                    machine: "m_1123456789abcdefghijklmnop".into(),
+                    address: "10.64.0.8".into(),
+                    generation: 2,
+                    via: None,
+                    forwards: vec![],
+                },
+            ],
+        }),
+    );
+    check(
+        "routes_applied",
+        HostMessage::RoutesApplied(RoutesApplied {
+            id: "r_2".into(),
+            routes: vec![
+                RouteAck {
+                    machine: "m_0123456789abcdefghijklmnop".into(),
+                    generation: 4,
+                    error: None,
+                },
+                RouteAck {
+                    machine: "m_1123456789abcdefghijklmnop".into(),
+                    generation: 2,
+                    error: Some("ip route: Nexthop has invalid gateway".into()),
+                },
+            ],
+        }),
+    );
+    check(
+        "peers",
+        ServerMessage::Peers {
+            peers: vec![WireguardPeer {
+                name: "h_aws_1".into(),
+                public_key: "HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=".into(),
+                endpoint: None,
+                allowed_ips: vec!["10.63.0.5/32".into()],
+            }],
+        },
+    );
+    check(
+        "peers_host",
+        ServerMessage::Peers {
+            peers: vec![WireguardPeer {
+                name: "gra".into(),
+                public_key: "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=".into(),
+                endpoint: Some("203.0.113.10:51820".into()),
+                allowed_ips: vec!["0.0.0.0/0".into()],
+            }],
+        },
+    );
+    check(
         "network_allow",
         NetworkPolicy::Allow {
             domains: vec!["api.anthropic.com".into(), "*.github.com".into()],
@@ -385,6 +526,37 @@ fn older_peers_parse_with_defaults() {
     }
     let f = serde_json::from_value::<HostFacts>(v).unwrap();
     assert_eq!((f.private_addr, f.replication), (None, false));
+    // From before gateways: a host that runs machines, with no WireGuard.
+    let f = serde_json::from_value::<HostFacts>(serde_json::to_value(facts()).unwrap()).unwrap();
+    assert_eq!((f.role, f.gateway, f.wireguard), (HostRole::Machines, None, None));
+    let json = serde_json::to_string(&facts()).unwrap();
+    assert!(
+        !json.contains("role") && !json.contains("wireguard"),
+        "a machines host's facts are as before: {json}"
+    );
+}
+
+#[test]
+fn a_handover_counts_only_routes_taken_at_its_generation_or_newer() {
+    let applied = RoutesApplied {
+        id: "r_1".into(),
+        routes: vec![
+            RouteAck {
+                machine: "m_a".into(),
+                generation: 5,
+                error: None,
+            },
+            RouteAck {
+                machine: "m_b".into(),
+                generation: 2,
+                error: Some("refused".into()),
+            },
+        ],
+    };
+    assert!(applied.took("m_a", 4) && applied.took("m_a", 5));
+    assert!(!applied.took("m_a", 6));
+    assert!(!applied.took("m_b", 2), "an error isn't taken");
+    assert!(!applied.took("m_c", 1));
 }
 
 #[test]

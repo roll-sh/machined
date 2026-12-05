@@ -109,6 +109,64 @@ pub struct HostFacts {
     /// uploads replicas and takes part in moves. Older hosts: `false`.
     #[serde(default)]
     pub replication: bool,
+    /// What the server is for. Older hosts say nothing: `machines`.
+    #[serde(default, skip_serializing_if = "HostRole::is_machines")]
+    pub role: HostRole,
+    /// A gateway's addresses (set exactly when `role` is `gateway`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<GatewayFacts>,
+    /// The server's WireGuard interface, when its private network is (or includes) one: an
+    /// AWS host's tunnel to the gateways (its `private_addr` is the tunnel's address), or a
+    /// gateway pair's end of those tunnels. The private key never leaves the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<WireguardFacts>,
+}
+
+/// What a server enrolled with the control plane is for.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum HostRole {
+    /// Runs machines.
+    #[default]
+    Machines,
+    /// An egress gateway (docs/moves.md §1): routes each fleet address's `/32` to the host
+    /// that holds its machine ([`ServerMessage::Routes`]), NATs the fleet's traffic to one
+    /// public address, and forwards inbound ports to machines. It runs no machines: its facts
+    /// say `runtime: none` and no tiers, and its `hello` holds no machines.
+    Gateway,
+}
+
+impl HostRole {
+    pub fn is_machines(&self) -> bool {
+        *self == HostRole::Machines
+    }
+}
+
+/// A gateway's part of the fleet. Gateways come in pairs per site, sharing a public address
+/// and a private one that `keepalived` moves between them.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GatewayFacts {
+    /// The pair it belongs to (`gra`, `bhs`…). Every gateway of a site gets the same routes.
+    pub site: String,
+    /// The address the fleet's traffic leaves from (an OVH Additional IP), shared by the pair.
+    pub public_addr: String,
+    /// The pair's address on the private network: the next hop hosts send fleet traffic to
+    /// (their `--gateway`).
+    pub vip: String,
+    /// This gateway's own address on the private network.
+    pub private_addr: String,
+}
+
+/// A WireGuard interface's public half. The private key is made on the server, kept there
+/// 0600 and never sent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireguardFacts {
+    /// Base64 (WireGuard's own encoding, 44 characters).
+    pub public_key: String,
+    /// Where peers reach it (`ip:port`): a gateway pair's public address and port. `None` for a
+    /// host, which dials out and is reached on the tunnel it keeps up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
 }
 
 /// How a machine is isolated, and so how it's packed and priced.
@@ -146,6 +204,8 @@ pub enum RuntimeKind {
     Gvisor,
     /// Tests only: no isolation, nothing runs.
     Fake,
+    /// No machines run here: a gateway.
+    None,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -179,6 +239,43 @@ pub enum HostMessage {
         /// RFC 3339: when the provider takes it.
         at: String,
     },
+    /// A gateway took a [`ServerMessage::Routes`]: what it holds now for each route the update
+    /// named. Sent only once the kernel has the routes (and forwards), so a move's handover
+    /// waits for this from every gateway of the machine's site.
+    RoutesApplied(RoutesApplied),
+}
+
+/// A gateway's answer to one [`RouteUpdate`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoutesApplied {
+    /// The update's `id`.
+    pub id: String,
+    /// One per route the update named, in its order.
+    pub routes: Vec<RouteAck>,
+}
+
+/// What a gateway holds for one machine's address after an update.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteAck {
+    pub machine: MachineId,
+    /// The generation the gateway holds for the machine now: the update's, or a newer one it
+    /// already had (an older generation never replaces a newer one).
+    pub generation: u64,
+    /// Set when the kernel refused the route at that generation: the gateway keeps routing
+    /// what it had and tries again on its own every 30 s, but only the control plane resending
+    /// the route gets a new ack. The route counts as taken only with no error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl RoutesApplied {
+    /// Whether the gateway holds `machine` at `generation` or newer, without an error: what a
+    /// handover waits for.
+    pub fn took(&self, machine: &str, generation: u64) -> bool {
+        self.routes
+            .iter()
+            .any(|r| r.machine == machine && r.generation >= generation && r.error.is_none())
+    }
 }
 
 /// Control plane → host.
@@ -204,6 +301,87 @@ pub enum ServerMessage {
         object: ReplicaObject,
         url: Secret,
     },
+    /// Gateways only: fleet addresses' routes. The first after every `hello` is the whole
+    /// table (`full`); then deltas, in the order the control plane decided them. Each is
+    /// answered with [`HostMessage::RoutesApplied`].
+    Routes(RouteUpdate),
+    /// The WireGuard peers this server's interface must have, all of them (peers it has and
+    /// this doesn't name are removed). To a gateway: the hosts that reach the fleet over
+    /// WireGuard. To such a host: its site's gateway pair. Sent after every `hello` (when the
+    /// server has a WireGuard interface) and whenever the set changes, before any route through
+    /// a new peer.
+    Peers {
+        peers: Vec<WireguardPeer>,
+    },
+}
+
+/// Routes for a gateway.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteUpdate {
+    /// Echoed in [`RoutesApplied::id`]; unique per update.
+    pub id: String,
+    /// The whole table: the gateway removes every route it holds that this doesn't name.
+    #[serde(default)]
+    pub full: bool,
+    pub routes: Vec<GatewayRoute>,
+}
+
+/// One machine's address, and where it is.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GatewayRoute {
+    pub machine: MachineId,
+    /// Its fleet address (a [`fleet_address`]), routed as a `/32`.
+    pub address: String,
+    /// The machine's placement this route is for ([`MachineSpec::generation`]). A gateway keeps
+    /// the newest it has seen per machine and ignores anything older.
+    pub generation: u64,
+    /// The private address of the host that holds the machine (its facts' `private_addr`).
+    /// `None` withdraws the route at this generation (the machine was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// Public ports of the gateway pair's address forwarded to the machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<PortForward>,
+}
+
+/// `public_port` on the gateway pair's public address goes to `port` on the machine's fleet
+/// address. The machine sees the client's own address (no source NAT).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PortForward {
+    pub protocol: Protocol,
+    pub public_port: u16,
+    pub port: u16,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
+impl Protocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Protocol::Tcp => "tcp",
+            Protocol::Udp => "udp",
+        }
+    }
+}
+
+/// One WireGuard peer.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireguardPeer {
+    /// The server it is (a host id, or a gateway pair's site).
+    pub name: String,
+    pub public_key: String,
+    /// Where to reach it (`ip:port`); `None` for a host, which dials the gateways.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// What it may send from and is sent: a host's tunnel address (`10.63.0.5/32`), or
+    /// `0.0.0.0/0` for the gateways seen from a host. A gateway adds the `/32` of every
+    /// machine routed through the peer itself.
+    pub allowed_ips: Vec<String>,
 }
 
 /// A machine's 32-byte disk key (base64), and the generation it's for.
@@ -345,10 +523,11 @@ pub enum CommandKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         incoming_move: Option<IncomingMove>,
     },
-    /// Move a running or sleeping machine to `target` (the source's side; the target got a
-    /// `prepare` first): send disk increments while it runs, a memory base (shared tier), then
-    /// cut over at the first quiet gap, or at `deadline_secs` from now whatever it's doing. A
-    /// VM migrates live. The reply comes once the target has the machine running, or the move
+    /// Move a running, sleeping or stopped machine to `target` (the source's side; the target
+    /// got a `prepare` first): send disk increments while it runs, a memory base (shared tier),
+    /// then cut over at the first quiet gap, or at `deadline_secs` from now whatever it's
+    /// doing. A VM migrates live. A sleeping or stopped machine sends its disk only (a sleeping
+    /// one's checkpoint is on it) and ends sleeping or stopped on the target. The reply comes once the target has the machine running, or the move
     /// failed and the machine runs here again (`move_failed`). After a successful reply the
     /// machine is `moved` here (stopped, data kept) until a `delete`, or an `abort` resumes it.
     SendTo {
@@ -412,7 +591,7 @@ pub struct Reply {
 pub struct MoveReport {
     /// What the target started from: `sleep` (the machine's last sleep checkpoint), `leave_running`
     /// (a memory image taken while it ran), `live` (a VM, migrated live), or `disk` (a sleeping
-    /// machine: its checkpoint went with its disk).
+    /// or stopped machine: only its disk went, a sleeping one's checkpoint on it).
     pub base: MoveBase,
     /// Disk increments sent while the machine ran, and their bytes.
     pub catch_up_rounds: u32,
