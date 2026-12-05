@@ -2,11 +2,16 @@
 //! operation can be made to fail.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use machined_proto::{ErrorCode, RuntimeKind, Tier};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
 
 use super::{HostStats, Machine, Observed, Result, Runtime, RuntimeError, SandboxUsage};
+use crate::moves::chproto;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
@@ -16,7 +21,17 @@ pub enum Op {
     Checkpoint,
     Restore,
     Delete,
+    Prepare,
+    Image,
+    RestoreImage,
+    MigrateSend,
+    MigrateReceive,
 }
+
+/// Each fake machine's memory, as its images hold it.
+pub const FAKE_MEMORY: usize = 4 << 20;
+/// What a fake migration's receiver accepts at most.
+const MAX_MIGRATION: u64 = 64 << 20;
 
 #[derive(Clone, Debug, Default)]
 struct FakeMachine {
@@ -25,6 +40,31 @@ struct FakeMachine {
     broken_checkpoint: bool,
     memory_bytes: u64,
     cpu_ms: u64,
+    /// What its memory images hold.
+    memory: Vec<u8>,
+    /// Busy machines use a whole vCPU from then on.
+    busy_since: Option<Instant>,
+    cpu_spent: u64,
+    paused: bool,
+}
+
+/// Distinct, incompressible-ish bytes per machine.
+fn fill(id: &str) -> Vec<u8> {
+    let mut x: u64 = id.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    (0..FAKE_MEMORY)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+fn io(context: &str) -> impl Fn(std::io::Error) -> RuntimeError + '_ {
+    move |e| RuntimeError::internal(format!("{context}: {e}"))
 }
 
 #[derive(Default)]
@@ -93,6 +133,30 @@ impl Fake {
         self.lock().machines.get(id).is_some_and(|m| m.running)
     }
 
+    /// The machine writes `bytes` into its memory at `offset`.
+    pub fn dirty(&self, id: &str, offset: usize, bytes: &[u8]) {
+        if let Some(m) = self.lock().machines.get_mut(id) {
+            let end = (offset + bytes.len()).min(m.memory.len());
+            m.memory[offset..end].copy_from_slice(&bytes[..end - offset]);
+        }
+    }
+
+    pub fn memory(&self, id: &str) -> Option<Vec<u8>> {
+        self.lock().machines.get(id).map(|m| m.memory.clone())
+    }
+
+    /// A busy machine uses a whole vCPU, so it never has a quiet gap.
+    pub fn set_busy(&self, id: &str, busy: bool) {
+        if let Some(m) = self.lock().machines.get_mut(id) {
+            if let Some(since) = m.busy_since.take() {
+                m.cpu_spent += since.elapsed().as_millis() as u64;
+            }
+            if busy {
+                m.busy_since = Some(Instant::now());
+            }
+        }
+    }
+
     /// A host reboot: sandboxes are gone, checkpoints (on disk) stay.
     pub fn reboot(&self) {
         for m in self.lock().machines.values_mut() {
@@ -120,8 +184,83 @@ impl Fake {
         if m.memory_bytes == 0 {
             m.memory_bytes = DEFAULT_MACHINE_MEMORY;
         }
+        if m.memory.is_empty() {
+            m.memory = fill(id);
+        }
         Ok(())
     }
+
+    fn set(&self, id: &str, f: impl FnOnce(&mut FakeMachine)) {
+        let mut state = self.lock();
+        let m = state.machines.entry(id.to_string()).or_default();
+        if m.memory_bytes == 0 {
+            m.memory_bytes = DEFAULT_MACHINE_MEMORY;
+        }
+        f(m);
+    }
+}
+
+async fn header(stream: &mut UnixStream) -> std::io::Result<(u16, u64)> {
+    let mut h = [0u8; chproto::HEADER];
+    stream.read_exact(&mut h).await?;
+    Ok(chproto::decode(&h))
+}
+
+/// Sends one request as Cloud Hypervisor does and waits for an OK.
+async fn request(stream: &mut UnixStream, cmd: u16, payload: &[u8]) -> Result<()> {
+    let send = async {
+        stream
+            .write_all(&chproto::encode(cmd, payload.len() as u64))
+            .await?;
+        stream.write_all(payload).await?;
+        header(stream).await
+    };
+    let (status, _) = send.await.map_err(io("migrating"))?;
+    if status != chproto::STATUS_OK {
+        return Err(RuntimeError::internal(format!(
+            "the receiver refused command {cmd}"
+        )));
+    }
+    Ok(())
+}
+
+/// A `memory` request as Cloud Hypervisor sends one: the header's length is the range table's,
+/// and the ranges' bytes follow it.
+async fn send_memory(stream: &mut UnixStream, memory: &[u8], from: usize, to: usize) -> Result<()> {
+    let send = async {
+        stream
+            .write_all(&chproto::encode(chproto::MEMORY, chproto::RANGE))
+            .await?;
+        stream
+            .write_all(&chproto::range(from as u64, (to - from) as u64))
+            .await?;
+        stream.write_all(&memory[from..to]).await?;
+        header(stream).await
+    };
+    let (status, _) = send.await.map_err(io("migrating"))?;
+    if status != chproto::STATUS_OK {
+        return Err(RuntimeError::internal("the receiver refused memory"));
+    }
+    Ok(())
+}
+
+/// Copies `length` bytes of a payload, bounded.
+async fn payload(stream: &mut UnixStream, length: u64) -> Result<Vec<u8>> {
+    if length > MAX_MIGRATION {
+        return Err(RuntimeError::internal(
+            "a migration payload past the fake's bound",
+        ));
+    }
+    let mut buf = Vec::new();
+    (&mut *stream)
+        .take(length)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(io("migrating"))?;
+    if buf.len() as u64 != length {
+        return Err(RuntimeError::internal("a migration payload cut short"));
+    }
+    Ok(buf)
 }
 
 impl Runtime for Fake {
@@ -245,5 +384,148 @@ impl Runtime for Fake {
 
     async fn disk_used(&self, _machine: Machine<'_>) -> u64 {
         4096
+    }
+
+    async fn prepare(&self, _machine: Machine<'_>) -> Result<()> {
+        self.enter(Op::Prepare).map(drop)
+    }
+
+    async fn image(&self, machine: Machine<'_>, dir: &Path, leave_running: bool) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        let memory = {
+            let state = self.enter(Op::Image)?;
+            let m = state
+                .machines
+                .get(id)
+                .filter(|m| m.running)
+                .ok_or_else(|| RuntimeError::internal("no sandbox to image"))?;
+            m.memory.clone()
+        };
+        std::fs::create_dir_all(dir).map_err(io("making the image dir"))?;
+        std::fs::write(dir.join("pages.img"), &memory).map_err(io("writing the image"))?;
+        std::fs::write(dir.join("checkpoint.img"), id).map_err(io("writing the image"))?;
+        if !leave_running {
+            self.set(id, |m| m.running = false);
+        }
+        Ok(())
+    }
+
+    async fn restore_image(&self, machine: Machine<'_>, dir: &Path) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        drop(self.enter(Op::RestoreImage)?);
+        let whose = std::fs::read(dir.join("checkpoint.img")).map_err(io("reading the image"))?;
+        if whose != id.as_bytes() {
+            return Err(RuntimeError::internal("the image is another machine's"));
+        }
+        let memory = std::fs::read(dir.join("pages.img")).map_err(io("reading the image"))?;
+        self.set(id, |m| {
+            m.memory = memory;
+            m.running = true;
+        });
+        Ok(())
+    }
+
+    /// Speaks Cloud Hypervisor's side: start, config, memory while running, then paused: the
+    /// last pages, state, complete.
+    async fn migrate_send(&self, machine: Machine<'_>, socket: &Path) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        let memory = {
+            let state = self.enter(Op::MigrateSend)?;
+            state
+                .machines
+                .get(id)
+                .filter(|m| m.running)
+                .map(|m| m.memory.clone())
+                .ok_or_else(|| RuntimeError::internal("no VM to migrate"))?
+        };
+        let mut stream = UnixStream::connect(socket)
+            .await
+            .map_err(io("connecting to the migration socket"))?;
+        let result = async {
+            request(&mut stream, chproto::START, &[]).await?;
+            request(&mut stream, chproto::CONFIG, id.as_bytes()).await?;
+            let last = memory.len().saturating_sub(4096);
+            send_memory(&mut stream, &memory, 0, last).await?;
+            self.set(id, |m| m.paused = true);
+            let memory = self.memory(id).unwrap_or(memory);
+            send_memory(&mut stream, &memory, last, memory.len()).await?;
+            request(&mut stream, chproto::STATE, b"state").await?;
+            request(&mut stream, chproto::COMPLETE, &[]).await
+        }
+        .await;
+        self.set(id, |m| {
+            m.paused = false;
+            m.running = result.is_err();
+        });
+        result
+    }
+
+    async fn migrate_receive(&self, machine: Machine<'_>, socket: &Path) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        drop(self.enter(Op::MigrateReceive)?);
+        let _ = std::fs::remove_file(socket);
+        let listener = UnixListener::bind(socket).map_err(io("listening for the migration"))?;
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .map_err(io("accepting the migration"))?;
+        let mut memory = vec![0u8; FAKE_MEMORY];
+        loop {
+            let (cmd, length) = header(&mut stream).await.map_err(io("migrating"))?;
+            let body = payload(&mut stream, length).await?;
+            match cmd {
+                chproto::START | chproto::STATE => {}
+                chproto::CONFIG if body != id.as_bytes() => {
+                    return Err(RuntimeError::internal("the config is another machine's"));
+                }
+                chproto::CONFIG => {}
+                chproto::MEMORY => {
+                    // The table, then each range's bytes.
+                    for r in body.as_chunks::<{ chproto::RANGE as usize }>().0 {
+                        let gpa = u64::from_le_bytes(r[..8].try_into().expect("8"));
+                        let len = chproto::range_length(r);
+                        let end = gpa
+                            .checked_add(len)
+                            .filter(|end| *end <= memory.len() as u64)
+                            .ok_or_else(|| RuntimeError::internal("pages past the VM's memory"))?;
+                        let pages = payload(&mut stream, len).await?;
+                        memory[gpa as usize..end as usize].copy_from_slice(&pages);
+                    }
+                }
+                chproto::COMPLETE => {
+                    stream
+                        .write_all(&chproto::encode(chproto::STATUS_OK, 0))
+                        .await
+                        .map_err(io("migrating"))?;
+                    self.set(id, |m| {
+                        m.memory = memory;
+                        m.running = true;
+                    });
+                    return Ok(());
+                }
+                other => {
+                    return Err(RuntimeError::internal(format!(
+                        "unexpected command {other}"
+                    )));
+                }
+            }
+            stream
+                .write_all(&chproto::encode(chproto::STATUS_OK, 0))
+                .await
+                .map_err(io("migrating"))?;
+        }
+    }
+
+    async fn paused(&self, machine: Machine<'_>) -> bool {
+        self.lock()
+            .machines
+            .get(&machine.spec.id)
+            .is_some_and(|m| m.paused)
+    }
+
+    async fn cpu_ms(&self, machine: Machine<'_>) -> Option<u64> {
+        let state = self.lock();
+        let m = state.machines.get(&machine.spec.id).filter(|m| m.running)?;
+        Some(m.cpu_spent + m.busy_since.map_or(0, |s| s.elapsed().as_millis() as u64))
     }
 }

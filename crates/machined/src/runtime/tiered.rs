@@ -4,6 +4,7 @@
 //! ([`Runtime::tiers`]), and refused here again rather than run on the other one.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use machined_proto::{ErrorCode, RuntimeKind, Tier};
 
@@ -139,6 +140,52 @@ impl<S: Runtime, V: Runtime> Runtime for Tiered<S, V> {
         self.shared.host().await
     }
 
+    async fn prepare(&self, machine: Machine<'_>) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.prepare(machine))
+    }
+
+    async fn image(&self, machine: Machine<'_>, dir: &Path, leave_running: bool) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.image(machine, dir, leave_running))
+    }
+
+    async fn last_image(
+        &self,
+        machine: Machine<'_>,
+    ) -> Option<(std::path::PathBuf, std::time::SystemTime)> {
+        match (machine.spec.tier, &self.vm) {
+            (Tier::Shared, _) => self.shared.last_image(machine).await,
+            (Tier::Vm, Some(vm)) => vm.last_image(machine).await,
+            (Tier::Vm, None) => None,
+        }
+    }
+
+    async fn restore_image(&self, machine: Machine<'_>, dir: &Path) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.restore_image(machine, dir))
+    }
+
+    async fn migrate_send(&self, machine: Machine<'_>, socket: &Path) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.migrate_send(machine, socket))
+    }
+
+    async fn migrate_receive(&self, machine: Machine<'_>, socket: &Path) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.migrate_receive(machine, socket))
+    }
+
+    async fn paused(&self, machine: Machine<'_>) -> bool {
+        match (machine.spec.tier, &self.vm) {
+            (Tier::Vm, Some(vm)) => vm.paused(machine).await,
+            _ => false,
+        }
+    }
+
+    async fn cpu_ms(&self, machine: Machine<'_>) -> Option<u64> {
+        match (machine.spec.tier, &self.vm) {
+            (Tier::Vm, Some(vm)) => vm.cpu_ms(machine).await,
+            (Tier::Vm, None) => None,
+            (Tier::Shared, _) => self.shared.cpu_ms(machine).await,
+        }
+    }
+
     async fn disk_used(&self, machine: Machine<'_>) -> u64 {
         match (machine.spec.tier, &self.vm) {
             (Tier::Vm, Some(vm)) => vm.disk_used(machine).await,
@@ -172,6 +219,8 @@ mod tests {
             home: "/home/roll".into(),
             metadata: BTreeMap::new(),
             network: NetworkPolicy::Public,
+            address: None,
+            generation: 1,
         }
     }
 

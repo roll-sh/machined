@@ -8,6 +8,7 @@ pub mod gvisor;
 pub mod tiered;
 
 use std::future::Future;
+use std::path::Path;
 
 use machined_proto::{ErrorCode, HostError, MachineSpec, RuntimeKind, Tier};
 
@@ -112,4 +113,84 @@ pub trait Runtime: Send + Sync + 'static {
     fn usage(&self) -> impl Future<Output = Vec<SandboxUsage>> + Send;
     fn host(&self) -> impl Future<Output = HostStats> + Send;
     fn disk_used(&self, machine: Machine<'_>) -> impl Future<Output = u64> + Send;
+
+    // Moves. A runtime that can't do one says so; the move fails and the machine stays.
+
+    /// Gets a machine ready to be received, without starting it: its image pulled, its network
+    /// tracked, and (a VM) its root disk and config disk written.
+    fn prepare(&self, machine: Machine<'_>) -> impl Future<Output = Result<()>> + Send {
+        let _ = machine;
+        async { Ok(()) }
+    }
+
+    /// Writes an uncompressed memory image of the running machine into `dir` (shared tier). It
+    /// keeps running when `leave_running`; otherwise it's stopped once the image is whole.
+    fn image(
+        &self,
+        machine: Machine<'_>,
+        dir: &Path,
+        leave_running: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (machine, dir, leave_running);
+        async { Err(unsupported("memory images")) }
+    }
+
+    /// The memory image the machine's last sleep left (uncompressed, so a move can send it
+    /// ahead as a base), and when it was written. `None` when there's none to use.
+    fn last_image(
+        &self,
+        machine: Machine<'_>,
+    ) -> impl Future<Output = Option<(std::path::PathBuf, std::time::SystemTime)>> + Send {
+        let _ = machine;
+        async { None }
+    }
+
+    /// Starts the machine from the memory image in `dir`, its pages loaded in the background.
+    fn restore_image(
+        &self,
+        machine: Machine<'_>,
+        dir: &Path,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (machine, dir);
+        async { Err(unsupported("memory images")) }
+    }
+
+    /// Migrates the running VM out through the UNIX socket at `socket` (its VMM connects
+    /// there), returning once it's done; the VM no longer runs here then.
+    fn migrate_send(
+        &self,
+        machine: Machine<'_>,
+        socket: &Path,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (machine, socket);
+        async { Err(unsupported("live migration")) }
+    }
+
+    /// Starts a VMM that receives the VM on the UNIX socket at `socket` (it listens there),
+    /// returning once the VM runs here.
+    fn migrate_receive(
+        &self,
+        machine: Machine<'_>,
+        socket: &Path,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (machine, socket);
+        async { Err(unsupported("live migration")) }
+    }
+
+    /// Whether a VM is paused (its migration's last pass). Shared machines never are.
+    fn paused(&self, machine: Machine<'_>) -> impl Future<Output = bool> + Send {
+        let _ = machine;
+        async { false }
+    }
+
+    /// CPU time the machine used since it started (ms), read cheaply enough to sample every
+    /// 100 ms.
+    fn cpu_ms(&self, machine: Machine<'_>) -> impl Future<Output = Option<u64>> + Send {
+        let _ = machine;
+        async { None }
+    }
+}
+
+fn unsupported(what: &str) -> RuntimeError {
+    RuntimeError::internal(format!("this runtime has no {what}"))
 }
