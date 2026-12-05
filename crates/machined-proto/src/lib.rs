@@ -7,7 +7,8 @@
 //!
 //! The rules both sides keep:
 //! - **machined owns the truth for its host.** The control plane mirrors [`MachineRecord`]s
-//!   (upserts keyed by id, the highest `seq` wins) and decides only what it *wants*.
+//!   (upserts keyed by id; within one [`Hello::incarnation`], the highest `seq` wins) and
+//!   decides only what it *wants*.
 //! - **Command ids are idempotency keys.** machined runs a command id at most once and answers a
 //!   repeat with the stored [`Reply`]. A command that changes a machine replies only after the new
 //!   record is stored on the host.
@@ -84,6 +85,9 @@ pub struct HostFacts {
     pub kernel: String,
     pub runtime: RuntimeKind,
     pub machined_version: String,
+    /// Whether the data dir's filesystem enforces each home disk's quota (XFS project quotas).
+    /// When it doesn't, a machine can fill the disk past its `disk_gb`.
+    pub disk_quota_enforced: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -106,8 +110,8 @@ pub enum HostMessage {
     /// First frame on every link: the host's facts and every machine it holds, so the control
     /// plane can reconcile after a disconnect without asking.
     Hello(Hello),
-    /// A machine's record changed (a command, a crash, an idle sleep, a host restart).
-    Record { record: MachineRecord },
+    /// A machine's record changed, and why.
+    Record { record: MachineRecord, cause: Cause },
     /// The answer to one [`Command`].
     Reply(Reply),
     /// Resource use, every [`USAGE_INTERVAL_SECS`] seconds. The scheduler places by this, not by
@@ -133,8 +137,33 @@ pub const USAGE_INTERVAL_SECS: u64 = 10;
 pub struct Hello {
     pub protocol: u32,
     pub host_id: String,
+    /// The life of the host's state (128 random bits, hex), made with the state database that
+    /// numbers `seq`. A host that lost its state starts `seq` again from 0 under a new
+    /// incarnation, so the control plane takes its records afresh whatever their `seq`.
+    pub incarnation: String,
+    /// Whether the host is draining (it refuses creates), as it last heard from a
+    /// [`ServerMessage::Drain`].
+    pub draining: bool,
     pub facts: HostFacts,
     pub machines: Vec<MachineRecord>,
+}
+
+/// Why a [`HostMessage::Record`] was sent. Only `exited`, `memory_pressure` and `idle` are the
+/// host deciding on its own; the control plane takes those as what's wanted too.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Cause {
+    /// Running this command changed the machine.
+    Command { command: CommandId },
+    /// The machine's processes ended on their own; it's `stopped`.
+    Exited,
+    /// The host ran short of memory and stopped the machine using the most.
+    MemoryPressure,
+    /// machined or the host restarted and found the machine changed (a running machine is
+    /// gone, a create was cut short). The machine didn't choose this, so what's wanted stands.
+    HostRestart,
+    /// The host put an idle machine to sleep.
+    Idle,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -148,21 +177,28 @@ pub struct Command {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CommandKind {
     /// Make the machine and start it. Creating an id the host already has is a no-op that
-    /// answers its current record.
-    Create { spec: MachineSpec },
-    /// Start a stopped machine from a cold boot (its disk kept). `env`, when set, replaces the
-    /// machine's env first (a rotated secret).
+    /// answers its current record. A spec [`MachineSpec::validate`] refuses is `invalid_spec`.
+    Create { spec: Box<MachineSpec> },
+    /// Start a stopped (or failed) machine from a cold boot, its disk kept. `env`, when set,
+    /// replaces the machine's env first (a rotated secret).
+    ///
+    /// On a running machine it's a no-op success, but a given `env` is stored and applies at
+    /// the next boot, so a rotated secret isn't lost. On a sleeping machine it's
+    /// `invalid_state`: use `wake`.
     Start {
         machine: MachineId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env: Option<Env>,
     },
-    /// Stop the machine's processes; its disk stays.
+    /// Stop the machine's processes (a sleeping machine's checkpoint is dropped); its disk
+    /// stays. On a stopped machine it's a no-op success.
     Stop { machine: MachineId },
-    /// Checkpoint process memory to the host's disk and stop. Waking restores it.
+    /// Checkpoint process memory to the host's disk and stop. Waking restores it. On a sleeping
+    /// machine it's a no-op success.
     Sleep { machine: MachineId },
     /// Restore a sleeping machine from its checkpoint, or cold-boot it when the checkpoint
-    /// can't be restored (the reply's record says which in `last_wake`).
+    /// can't be restored (the reply's record says which in `last_wake`). A stopped machine
+    /// cold-boots. On a running machine it's a no-op success.
     Wake { machine: MachineId },
     /// Stop the machine and erase its disk and checkpoint. Deleting an unknown id succeeds.
     Delete { machine: MachineId },
@@ -216,9 +252,11 @@ pub enum ErrorCode {
     /// The host is draining.
     Draining,
     NotFound,
-    /// The command doesn't apply to the machine's state (waking a running machine is not this:
-    /// that's a no-op success).
+    /// The command doesn't apply to the machine's state (see [`CommandKind`] for which are
+    /// no-op successes instead).
     InvalidState,
+    /// The host refuses the spec ([`MachineSpec::validate`]).
+    InvalidSpec,
     /// Pulling or unpacking the image failed.
     Image,
     /// Anything else on the host.
@@ -233,7 +271,7 @@ pub enum ErrorCode {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MachineSpec {
     pub id: MachineId,
-    /// An OCI image reference, pinned by digest (`registry/repo@sha256:…`).
+    /// An OCI image reference, pinned by digest (`registry/repo@sha256:` and 64 lowercase hex).
     pub image: String,
     pub size: Size,
     #[serde(default)]
@@ -246,6 +284,51 @@ pub struct MachineSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
     pub network: NetworkPolicy,
+}
+
+impl MachineSpec {
+    /// The rules a host holds every spec to, checked by the control plane before a spec goes
+    /// down and by machined before it makes anything: an id machined can put in a path, an
+    /// image pinned by a valid `sha256:` digest, sizes above zero, and an absolute home that
+    /// isn't `/` and has no `..`. The error is for people.
+    pub fn validate(&self) -> Result<(), String> {
+        let id_ok = !self.id.is_empty()
+            && self.id.len() <= 64
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !id_ok {
+            return Err("the machine id may hold only a-z, 0-9 and _, up to 64".into());
+        }
+        let pinned = self.image.split_once('@').is_some_and(|(name, digest)| {
+            !name.is_empty()
+                && digest.strip_prefix("sha256:").is_some_and(|hex| {
+                    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+        });
+        if !pinned {
+            return Err(format!(
+                "{} isn't pinned by a sha256 digest (registry/repo@sha256:<64 hex>)",
+                self.image
+            ));
+        }
+        let Size {
+            vcpus,
+            memory_mb,
+            disk_gb,
+        } = self.size;
+        if vcpus == 0 || memory_mb == 0 || disk_gb == 0 {
+            return Err("vcpus, memory_mb and disk_gb must be above zero".into());
+        }
+        if !self.home.starts_with('/') || self.home == "/" || self.home.contains("..") {
+            return Err(format!(
+                "{} isn't a usable home: it must be absolute, not /, and have no ..",
+                self.home
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -298,7 +381,9 @@ pub struct MachineRecord {
     pub last_wake: Option<WakeKind>,
     /// Bytes the home disk uses now.
     pub disk_used_bytes: u64,
-    /// Set when `state` is `failed`.
+    /// Set when `state` is `failed`, and when the machine stopped without being asked (an
+    /// exit, memory pressure, a host restart); the [`Cause`] of the record that reported it
+    /// says which.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<HostError>,
     /// RFC 3339.

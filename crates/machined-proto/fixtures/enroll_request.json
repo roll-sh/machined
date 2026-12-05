@@ -7,6 +7,7 @@
     "arch": "x86_64",
     "kernel": "6.8.0",
     "runtime": "gvisor",
-    "machined_version": "0.1.0"
+    "machined_version": "0.1.0",
+    "disk_quota_enforced": true
   }
 }

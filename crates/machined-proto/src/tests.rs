@@ -4,10 +4,13 @@
 
 use super::*;
 
+const IMAGE: &str =
+    "ghcr.io/roll-sh/agent@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
 fn spec() -> MachineSpec {
     MachineSpec {
         id: "m_0123456789abcdefghijklmnop".into(),
-        image: "ghcr.io/roll-sh/agent@sha256:00".into(),
+        image: IMAGE.into(),
         size: Size {
             vcpus: 2,
             memory_mb: 4096,
@@ -29,7 +32,7 @@ fn record() -> MachineRecord {
         id: "m_0123456789abcdefghijklmnop".into(),
         seq: 7,
         state: MachineState::Sleeping,
-        image: "ghcr.io/roll-sh/agent@sha256:00".into(),
+        image: IMAGE.into(),
         size: Size {
             vcpus: 2,
             memory_mb: 4096,
@@ -51,6 +54,7 @@ fn facts() -> HostFacts {
         kernel: "6.8.0".into(),
         runtime: RuntimeKind::Gvisor,
         machined_version: "0.1.0".into(),
+        disk_quota_enforced: true,
     }
 }
 
@@ -97,11 +101,28 @@ fn the_wire_matches_the_fixtures() {
         HostMessage::Hello(Hello {
             protocol: PROTOCOL_VERSION,
             host_id: "h_1".into(),
+            incarnation: "5f0e3c8a9b7d4e21a6c3f08d2b9e7a14".into(),
+            draining: false,
             facts: facts(),
             machines: vec![record()],
         }),
     );
-    check("record", HostMessage::Record { record: record() });
+    check(
+        "record",
+        HostMessage::Record {
+            record: record(),
+            cause: Cause::Command {
+                command: "c_2".into(),
+            },
+        },
+    );
+    check(
+        "record_memory_pressure",
+        HostMessage::Record {
+            record: record(),
+            cause: Cause::MemoryPressure,
+        },
+    );
     check(
         "reply_ok",
         HostMessage::Reply(Reply {
@@ -145,7 +166,9 @@ fn the_wire_matches_the_fixtures() {
         "command_create",
         ServerMessage::Command(Command {
             id: "c_1".into(),
-            kind: CommandKind::Create { spec: spec() },
+            kind: CommandKind::Create {
+                spec: Box::new(spec()),
+            },
         }),
     );
     check(

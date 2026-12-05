@@ -1,4 +1,0 @@
-# machined-proto's ServerMessage holds a whole Command next to a bool (clippy's
-# large_enum_variant). The wire crate is frozen while the control plane builds against it, so the
-# threshold is raised here instead of boxing the variant.
-enum-variant-size-threshold = 512
