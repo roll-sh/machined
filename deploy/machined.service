@@ -1,5 +1,5 @@
 [Unit]
-Description=machined: runs machines (gVisor sandboxes) for the machines control plane
+Description=machined: runs machines (gVisor sandboxes and Cloud Hypervisor VMs) for the machines control plane
 Wants=network-online.target
 After=network-online.target nftables.service
 # The data volume must be mounted (and, once the installer does LUKS, unlocked) first.
@@ -16,8 +16,9 @@ ExecStart=/usr/local/bin/machined run \
   $MACHINED_ARGS
 Restart=always
 RestartSec=2
-# Sandboxes are runsc's processes in their own cgroups; restarting machined must not kill them.
-# machined finds them again at startup.
+# Sandboxes (runsc) and VMs (cloud-hypervisor) run in their own cgroups and sessions;
+# restarting machined must not kill them. machined finds them again at startup. MACHINED_VM in
+# the env file turns the vm tier on.
 KillMode=process
 LimitNOFILE=1048576
 TasksMax=infinity
