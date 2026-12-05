@@ -6,7 +6,21 @@
 # the tier on (MACHINED_VM=1); --no-vm leaves it off.
 #
 #   MACHINED_CONTROL_PLANE=https://machines.roll.sh MACHINED_ENROLL_TOKEN=me_… \
-#     install.sh [--binary ./machined] [--allow-unencrypted] [--no-vm]
+#     install.sh [--binary ./machined] [--allow-unencrypted] [--no-vm] \
+#       [--zfs-disks "/dev/nvme1n1 /dev/nvme2n1" [--zfs-wipe]] \
+#       [--private-addr 10.1.0.5/16 [--private-iface eno2]] [--fleet-network 10.0.0.0/8] [--aws]
+#
+# Replication and moves (README, "Moves") need ZFS and the private network:
+# - --zfs-disks: the data disks for the pool `fleet` (a mirror of two, else a stripe), zstd,
+#   ashift 12; machines' disks are natively encrypted datasets under fleet/m, each with its own
+#   key from the control plane, and the data dir (images, mountpoints) is fleet/srv at
+#   /srv/machined. Disks that hold partitions or a filesystem are refused unless --zfs-wipe.
+#   ZFS's ARC is capped at 8 GB so it never competes with machines. An existing pool `fleet`
+#   is used as it is.
+# - --private-addr: the server's address on the vRack (OVH) or WireGuard (AWS). The move
+#   listener binds there (port 7443), and accepts only --fleet-network addresses. With
+#   --private-iface the address is configured on that interface (netplan) if it isn't yet.
+# - --aws: the server is an AWS instance: machined watches for spot interruptions.
 #
 # It runs from the bundle deploy/bundle.sh makes (machined, machined-init, this script and
 # machined.service side by side); --binary defaults to the machined beside it. The enrollment token comes only from the
@@ -40,6 +54,7 @@ KERNEL_SHA512_aarch64=a5228e3cb81aa43476dde597cca76c117ad7ca164c59316008d785b00a
 
 here=$(cd "$(dirname "$0")" && pwd)
 binary="$here/machined" args="" want_vm=1
+zfs_disks="" zfs_wipe=0 private_addr="" private_iface="" fleet_network="10.0.0.0/8" aws=0
 control_plane="${MACHINED_CONTROL_PLANE:-}" enroll_token="${MACHINED_ENROLL_TOKEN:-}"
 unset MACHINED_ENROLL_TOKEN
 while [[ $# -gt 0 ]]; do
@@ -47,12 +62,21 @@ while [[ $# -gt 0 ]]; do
     --binary) binary="$2"; shift 2 ;;
     --allow-unencrypted) args="--allow-unencrypted"; shift ;;
     --no-vm) want_vm=0; shift ;;
+    --zfs-disks) zfs_disks="$2"; shift 2 ;;
+    --zfs-wipe) zfs_wipe=1; shift ;;
+    --private-addr) private_addr="$2"; shift 2 ;;
+    --private-iface) private_iface="$2"; shift 2 ;;
+    --fleet-network) fleet_network="$2"; shift 2 ;;
+    --aws) aws=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [[ -f "$binary" ]] || { echo "no machined binary at $binary (--binary)" >&2; exit 2; }
 [[ "$control_plane" =~ ^https?://[^[:space:]]+$ ]] \
   || { echo "MACHINED_CONTROL_PLANE must be the control plane's URL" >&2; exit 2; }
+[[ -z "$private_addr" || "$private_addr" =~ ^[0-9]+(\.[0-9]+){3}(/[0-9]+)?$ ]] \
+  || { echo "--private-addr must be an IPv4 address (with its /prefix)" >&2; exit 2; }
+[[ "$fleet_network" =~ ^[0-9./,]+$ ]] || { echo "--fleet-network must be CIDRs" >&2; exit 2; }
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 . /etc/os-release
 [[ "$ID" == ubuntu && "$VERSION_ID" == 24.04 ]] || echo "warning: tested on Ubuntu 24.04 only" >&2
@@ -64,6 +88,9 @@ sha_var="RUNSC_SHA512_$arch"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends nftables iproute2 xfsprogs e2fsprogs zstd ca-certificates curl
+if [[ -n "$zfs_disks" ]]; then
+  apt-get install -y -qq --no-install-recommends zfsutils-linux
+fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -107,13 +134,58 @@ if [[ $want_vm -eq 1 ]]; then
   fi
 fi
 
+# ZFS: the pool, the data dir and the parent of machines' datasets, and the ARC's cap.
+if [[ -n "$zfs_disks" ]]; then
+  arc=$((8 << 30))
+  echo "options zfs zfs_arc_max=$arc" > /etc/modprobe.d/machined-zfs.conf
+  modprobe zfs
+  echo "$arc" > /sys/module/zfs/parameters/zfs_arc_max
+  if ! zpool list -H fleet >/dev/null 2>&1; then
+    read -r -a disks <<< "$zfs_disks"
+    for d in "${disks[@]}"; do
+      [[ -b "$d" ]] || { echo "$d isn't a block device" >&2; exit 2; }
+      if [[ $zfs_wipe -eq 0 && ( -n "$(lsblk -nro FSTYPE "$d" | tr -d '[:space:]')" \
+            || $(lsblk -nro NAME "$d" | wc -l) -gt 1 ) ]]; then
+        echo "$d holds partitions or a filesystem; --zfs-wipe to use it anyway" >&2; exit 2
+      fi
+    done
+    layout=()
+    [[ ${#disks[@]} -eq 2 ]] && layout=(mirror)
+    zpool create -f -o ashift=12 -O compression=zstd -O atime=off -O xattr=sa \
+      -O acltype=posixacl -O mountpoint=none fleet "${layout[@]}" "${disks[@]}"
+  fi
+  zfs list -H fleet/m >/dev/null 2>&1 || zfs create -o mountpoint=none fleet/m
+  zfs list -H fleet/srv >/dev/null 2>&1 || zfs create -o mountpoint=/srv/machined fleet/srv
+  args="$args --zfs-root fleet/m"
+fi
+
+# The private network: the address the move listener binds, configured if asked.
+if [[ -n "$private_addr" ]]; then
+  addr=${private_addr%/*}
+  if ! ip -4 -o addr show | grep -qw "inet $addr"; then
+    [[ -n "$private_iface" ]] || { echo "$addr isn't on any interface; --private-iface to configure it" >&2; exit 2; }
+    [[ "$private_addr" == */* ]] || { echo "--private-addr needs its /prefix to be configured" >&2; exit 2; }
+    cat > /etc/netplan/60-machined-private.yaml <<NETPLAN
+network:
+  version: 2
+  ethernets:
+    $private_iface:
+      addresses: [$private_addr]
+NETPLAN
+    chmod 600 /etc/netplan/60-machined-private.yaml
+    netplan apply
+  fi
+  args="$args --private-addr $addr --fleet-network $fleet_network"
+fi
+[[ $aws -eq 1 ]] && args="$args --aws"
+
 install -m 0755 "$binary" /usr/local/bin/machined
 install -d -m 0700 /etc/machined /var/lib/machined
 install -d -m 0711 /srv/machined
 umask 077
 cat > /etc/machined/env <<ENV
 MACHINED_CONTROL_PLANE=$control_plane
-MACHINED_ARGS=$args
+MACHINED_ARGS=${args# }
 MACHINED_VM=$vm
 ENV
 if [[ ! -f /var/lib/machined/host.json ]]; then
@@ -127,4 +199,4 @@ systemctl daemon-reload
 systemctl enable --now nftables
 systemctl enable --now machined
 systemctl restart machined
-echo "machined installed (vm tier: $([[ $vm -eq 1 ]] && echo on || echo off)); journalctl -u machined -f"
+echo "machined installed (vm tier: $([[ $vm -eq 1 ]] && echo on || echo off), replication and moves: $([[ -n "$zfs_disks" && -n "$private_addr" ]] && echo on || echo off)); journalctl -u machined -f"

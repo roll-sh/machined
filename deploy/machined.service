@@ -1,8 +1,9 @@
 [Unit]
 Description=machined: runs machines (gVisor sandboxes and Cloud Hypervisor VMs) for the machines control plane
 Wants=network-online.target
-After=network-online.target nftables.service
-# The data volume must be mounted (and, once the installer does LUKS, unlocked) first.
+After=network-online.target nftables.service zfs-mount.service
+# The data volume must be mounted (and, once the installer does LUKS, unlocked) first. On ZFS
+# hosts it's fleet/srv; machines' own datasets are opened by machined with their keys.
 RequiresMountsFor=/var/lib/machined /srv/machined
 
 [Service]
