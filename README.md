@@ -15,7 +15,9 @@ user: each one is a machine running `roll agent up`.
                                             │ ├─ runtimes: runsc (shared tier),       │
                                             │ │   cloud-hypervisor (vm tier) │ fake   │
                                             │ ├─ images: OCI pull → rootfs cache      │
-                                            │ ├─ disks: home per machine, quota       │
+                                            │ ├─ disks: encrypted ZFS datasets, quota │
+                                            │ ├─ replication: increments → R2         │
+                                            │ ├─ moves: TLS listener on vRack         │
                                             │ └─ network: bridge, nftables, TAP/veth  │
                                             └─────────────────────────────────────────┘
 ```
@@ -34,7 +36,12 @@ user: each one is a machine running `roll agent up`.
     (`cloud-hypervisor` and its API socket driven directly));
   - `image/` (registry pulls by digest, the hostile-layer unpacker), `bundle.rs` (`config.json`);
   - `network/` (the fabric both runtimes share: bridge, the nftables ruleset over every port,
-    veth or TAP, the SNI proxy), `disk.rs`, `usage.rs`.
+    veth or TAP, fleet addresses' `/32` routes, the SNI proxy), `disk.rs`, `usage.rs`;
+  - `storage/` (machines' disks as datasets: `zfs.rs` on Linux, `fake.rs` for tests, `Plain`
+    elsewhere), `keys.rs` (disk keys, in memory only), `quiet.rs` (cgroup CPU and conntrack);
+  - `moves/` (the move listener's TLS, bounded frames, memory diffs, Cloud Hypervisor's
+    migration protocol and its relay) and `agent/{moves,target,replicate}.rs` (a move's source,
+    its target, replication and the spot interruption watch).
 - `crates/machined-init`: a `vm` machine's PID 1 (static, musl), and the config disk's format
   it shares with machined.
 
@@ -154,9 +161,76 @@ user: each one is a machine running `roll agent up`.
     API socket, the VMM's pid and the guest's console;
   - `<state>/vm-logs/<id>.log`, and `<data>/vm/initramfs.cpio` (`machined-init`, rewritten at
     every start).
-- **Disks are encrypted at rest** (LUKS2 on the data volume, key fetched at boot, never on the
-  disk). That's the installer's job, not machined's; machined refuses to start on a data dir that
-  isn't on an encrypted device unless `--allow-unencrypted` (development).
+- **Disks are encrypted at rest.** With `--zfs-root` each machine's disks are natively
+  encrypted ZFS datasets with its own key (below). Without it, LUKS2 on the data volume (key
+  fetched at boot, never on the disk) is the installer's job, and machined refuses to start on a
+  data dir that isn't on an encrypted device unless `--allow-unencrypted` (development).
+
+## Moves
+
+Invisible moves (docs/moves.md in the machines repo): a machine changes hosts without a
+connection resetting or a process restarting. Its targets, measured by `scripts/e2e-moves.sh`:
+
+| Move | Pause p50 | Pause p99 | Connections reset | Processes restarted |
+|---|---|---|---|---|
+| a quiet machine | not visible (in a gap) | | 0 | 0 |
+| a busy shared machine | ≤ 1 s | ≤ 3 s | 0 | 0 |
+| a busy VM | ≤ 300 ms | ≤ 1 s | 0 | 0 |
+
+- **Disks are ZFS datasets** (`--zfs-root fleet/m`; `facts.replication` is true only then).
+  `<root>/<id>` is the machine's encryption root (AES-256-GCM, its 32-byte key fed on stdin,
+  never on disk), with `home` (`refquota` = `disk_gb`, so `disk_quota_enforced`), `upper` (the
+  writable OS layer) and `ckpt` (memory checkpoints) under it; a VM's `home` and `upper` are
+  zvols, linked from its machine dir where the runtime expects its files. Every send is raw
+  (`zfs send -w`): object storage and the private network only ever see ciphertext, and a
+  receive excludes `mountpoint` and `canmount`. Anything that empties a checkpoint dir empties
+  it (it's a mountpoint), never removes it.
+- **Keys.** The control plane sends `keys` (machine, generation, key) after every `hello` and
+  before any command that needs one. machined keeps them in memory only (zeroed on drop, never
+  logged, never in a `Debug` or an error); a machine whose key hasn't come can't be made,
+  started, woken, prepared or received (`no_key`). Every spec carries a `generation`: a command
+  or key for an older generation than the one held is refused (`invalid_state`), and records
+  say their generation.
+- **Replication**, every `--replicate-every-secs` (60; 0 turns it off): each running machine is
+  snapshotted (`r<seq>`, under its lock, skipped while busy), and the increment since its last
+  upload, or a full send when it has no chain or the chain is a day old, is spooled with its
+  sha256, then `replica_upload` → the control plane's `replica_url` (a presigned PUT) → a
+  streamed PUT with its length → `replica_stored`. Failures back off (30 s up to 30 min); four
+  machines go up at once; it never blocks a machine. A sleeping machine goes up once when it
+  sleeps, its checkpoint with it. Usage carries each machine's `replica_seq`. The last three
+  snapshots are kept.
+- **Quiet.** Usage says `quiet` when a machine used under 2% of a vCPU and moved no bytes on
+  any flow but its long-lived idle ones (conntrack, `nf_conntrack_acct`) over 30 s. A
+  cut-over waits for the same test over 100 ms (a gap).
+- **Fleet addresses.** A machine with `spec.address` (10.64.0.0/10) has it for life: its port
+  is on the bridge as usual, isolated like a slot address, routed here as a `/32` (from
+  10.64.0.1 on `mbr0`), reachable from the private interface and not masqueraded towards it.
+  Only a machine with one moves while running; a sleeping or stopped one moves without.
+- **The move listener**: TLS on `--private-addr:--move-port` (7443) with a self-signed
+  certificate made once (`<state>/move-tls`, 0600), its SHA-256 in the facts for sources to
+  pin. It accepts connections only from `--fleet-network` (10.0.0.0/8), and a source proves
+  itself with the one-use token the target's `prepare` named (`incoming_move.token_sha256`).
+  Every frame is bounded before anything is allocated.
+- **A move.** `prepare` on the target (image, replica chain fetched and checked against each
+  object's sha256, network; `incoming`), then `send_to` on the source, which:
+  1. catches the target's disk up with increments while the machine runs (until one is under
+     64 MB, 8 rounds, or the deadline);
+  2. shared tier: sends a memory base (the last sleep's checkpoint if under 30 min old, else
+     `runsc checkpoint --leave-running` in a gap), waits for a gap (or `deadline_secs`), then
+     cuts over: checkpoint, the last disk increment and the memory diff against the base,
+     restore on the target (`runsc restore --background`);
+  3. VM: Cloud Hypervisor's live migration between the two VMMs, relayed over the connection,
+     with the last disk increment sent in the pause before the device state;
+  4. replies with a `MoveReport` (base, catch-up rounds and bytes, gap wait, `in_gap`,
+     `pause_ms`, `pause_bytes`, total) and the machine is `moved` here: stopped, data kept,
+     until `delete`. The target sends the record with cause `moved_in`.
+
+  A failure before the target runs it resumes the machine here (from the cut-over image, else
+  a cold boot) and answers `move_failed`. Once the target was told to start it, a failure is
+  in doubt: the machine stays `moved` (never running in two places) and `abort` resumes it.
+  `abort` on a target discards what it received.
+- **Spot interruptions** (`--aws`): machined polls IMDSv2's `spot/instance-action`; on one it
+  says `leaving { at }` (again every 30 s) and pushes a last increment of every machine at once.
 
 ## Rules
 
@@ -164,7 +238,10 @@ user: each one is a machine running `roll agent up`.
 - Never size an allocation from a length the control plane sent. Bound frames and bodies.
 - Linux-only code is behind `cfg(target_os = "linux")`; everything else, tests included, builds
   and runs on macOS with the fake runtime.
-- No test needs root, gVisor or the network. Real gVisor runs in the Docker e2e (`scripts/e2e.sh`).
+- No test needs root, gVisor, KVM, ZFS or the network. Real gVisor runs in the Docker e2e
+  (`scripts/e2e.sh`), real VMs in `scripts/e2e-vm.sh`, real moves in `scripts/e2e-moves.sh`.
+- Keys, tokens and presigned URLs are never logged, never in a `Debug` or an error, and kept in
+  memory only (`Secret`, `keys.rs`).
 - Run `cargo clippy --all-targets -- -D warnings` and `cargo test` before you finish.
 
 ## Running it
@@ -197,6 +274,25 @@ user: each one is a machine running `roll agent up`.
 - `scripts/e2e.sh` runs real gVisor in a privileged Docker container: Linux clippy, then one
   machine through create → sleep → wake (restored) → a broken checkpoint (cold boot) → delete,
   and three machines probing the egress policies from inside.
+- Moves: `--zfs-root <pool>/m`, `--private-addr <ip>` (the move listener's address, which also
+  names the private interface), `--move-port` (7443), `--fleet-network` (who may connect,
+  10.0.0.0/8), `--replicate-every-secs` (60), `--move-dir` (`/dev/shm/machined-moves`: memory
+  images in flight), `--aws` (with `--imds-url`), and `--cgroup-parent` (`machined`; another per
+  machined sharing a host's cgroups, as the e2e does). The installer's operator inputs:
+  `--zfs-disks "<disk> <disk>"` (the pool `fleet`, a mirror of two, zstd, ashift 12; disks with
+  partitions or a filesystem are refused unless `--zfs-wipe`; ARC capped at 8 GB; `fleet/m` for
+  machines, `fleet/srv` at `/srv/machined` for the data dir), `--private-addr <ip/len>` with
+  `--private-iface <if>` (the vRack interface, configured through netplan when it isn't yet),
+  `--fleet-network` and `--aws`.
+- `scripts/e2e-moves.sh` measures every row of the targets table: two machineds on one Linux
+  host (each in its own network and mount namespace, its own ZFS pool on a loop file, private
+  addresses 10.99.0.2 and .3 on one bridge) and the moves control plane
+  (`crates/machined/examples/e2e_moves.rs`), which prepares each target from the replica chain
+  the holder uploaded, moves a quiet machine, a busy shared machine and a busy VM back and forth
+  (`E2E_MOVES`, 10; `E2E_QUIET_MOVES`, 3) with a busy loop and a TCP stream open across every
+  move, switches the fleet address's route on `moved_in`, and fails on a missed target, a reset,
+  a gap in the stream's counter or a second boot. It needs `/dev/zfs` where Docker runs (exit 77
+  without it) and `/dev/kvm` for the VM row.
 - `scripts/e2e-vm.sh` does the same with real VMs (one VM through create → sleep → wake
   (restored) → a broken snapshot (cold boot) → stop → delete; three VMs probing the policies),
   in a privileged container with `/dev/kvm` and the installer's pins. It needs KVM where Docker
@@ -204,6 +300,22 @@ user: each one is a machine running `roll agent up`.
   macOS has none.
 
 ## Next
+
+- Moves:
+  - `scripts/e2e-moves.sh` hasn't run on a host with ZFS yet (Docker Desktop here has no ZFS
+    module and no KVM: it exits 77), so none of the targets is measured yet. Unverified with
+    the real programs: `runsc restore --background` and whether gVisor's restore keeps
+    established TCP connections, `runsc checkpoint --leave-running` on a busy sandbox, Cloud
+    Hypervisor's `send-migration`/`receive-migration` over the relay, and ZFS's raw receives of
+    each other's increments across hosts.
+  - The egress gateways (docs/moves.md §1) are the fleet's, not machined's, and don't exist
+    yet: a fleet machine's traffic still leaves through the host's default route (masqueraded
+    when that's the public interface), so its outbound connections don't survive a move until
+    hosts route fleet sources to the gateways (`ip rule iif mbr0 from 10.64.0.0/10`). Inbound
+    must come from the gateways unNATed: a machine can't send to a private address, a reply
+    included.
+  - WireGuard to the fleet for AWS hosts (the installer takes the address, not the tunnel).
+  - Moves of `incoming` machines that never arrive aren't swept: the control plane aborts them.
 
 - LUKS on the data volume in the installer (key fetched at boot); machined already refuses an
   unencrypted data dir.
