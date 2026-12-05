@@ -188,12 +188,14 @@ fn mount_root(disks: &Disks, config: &GuestConfig) -> Result<()> {
         libc::MS_RDONLY,
         None,
     )?;
+    // The host made these sparse with uninitialized inode tables (which read as zeros):
+    // noinit_itable keeps the guest from writing zeros over them, growing the host's files.
     mount(
         Some(path_str(&disks.scratch)?),
         "/scratch",
         Some("ext4"),
         libc::MS_NOATIME,
-        None,
+        Some("noinit_itable"),
     )?;
     mkdir("/scratch/upper")?;
     mkdir("/scratch/work")?;
@@ -212,7 +214,7 @@ fn mount_root(disks: &Disks, config: &GuestConfig) -> Result<()> {
         &home,
         Some("ext4"),
         libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME,
-        Some("discard"),
+        Some("discard,noinit_itable"),
     )?;
     let _ = HOME.set(config.home.clone());
     Ok(())
