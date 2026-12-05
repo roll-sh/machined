@@ -121,13 +121,12 @@ fn path(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// What every VMM is started with: its API socket and its own log.
+/// What every VMM is started with: its API socket. It logs to its stderr, which machined
+/// points at [`Layout::log`] (one writer, so the log and its exit errors never interleave).
 fn vmm_args(layout: &Layout, id: &str) -> Vec<String> {
     vec![
         "--api-socket".into(),
         format!("path={}", path(&layout.api_socket(id))),
-        "--log-file".into(),
-        path(&layout.log(id)),
     ]
 }
 
@@ -139,7 +138,8 @@ pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
     let mut args = vmm_args(layout, id);
     let disk = |p: &Path, serial: &str, readonly: bool| {
         let ro = if readonly { ",readonly=on" } else { "" };
-        format!("path={}{ro},serial={serial}", path(p))
+        // Cloud Hypervisor (v55) wants the image type spelled out.
+        format!("path={},image_type=raw{ro},serial={serial}", path(p))
     };
     args.extend([
         "--kernel".into(),
@@ -203,6 +203,42 @@ pub fn write_config_disk(layout: &Layout, id: &str, config: &GuestConfig) -> std
     crate::files::private_dir(&layout.state.join("vm"))?;
     crate::files::private_dir(&layout.vm_dir(id))?;
     crate::files::write_private(&layout.config_disk(id), &disk)
+}
+
+/// What went wrong, from the VMM's log (what it writes to stderr, never the guest's
+/// console): the chain of errors it exits with, or else the last error it logged.
+pub fn vmm_error(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    let chain: Vec<&str> = lines
+        .iter()
+        .rposition(|l| l.contains("chain of errors"))
+        .map(|at| {
+            lines[at + 1..]
+                .iter()
+                .map_while(|l| {
+                    let (n, message) = l.trim().split_once(": ")?;
+                    n.parse::<u32>().is_ok().then_some(message)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let message = if chain.is_empty() {
+        lines
+            .iter()
+            .rev()
+            .find(|l| l.contains("ERROR") || l.contains("Error") || l.contains("error"))
+            .or(lines.last())
+            .map(|l| l.split_once(" -- ").map_or(*l, |(_, m)| m))
+            .unwrap_or("no log")
+            .to_string()
+    } else {
+        chain.join(": ")
+    };
+    let start = message.len().saturating_sub(600);
+    let start = (start..message.len())
+        .find(|&i| message.is_char_boundary(i))
+        .unwrap_or(0);
+    message[start..].to_string()
 }
 
 /// How big the read-only ext4 of an image's rootfs is, from the bytes its files take and how
@@ -271,10 +307,7 @@ mod tests {
             value_after(&args, "--api-socket"),
             "path=/var/lib/machined/vm/m_vm/api.sock"
         );
-        assert_eq!(
-            value_after(&args, "--log-file"),
-            "/var/lib/machined/vm-logs/m_vm.log"
-        );
+        assert!(!args.iter().any(|a| a == "--log-file"), "it logs to stderr");
         assert_eq!(
             value_after(&args, "--kernel"),
             "/usr/local/lib/machined/vmlinux"
@@ -292,10 +325,10 @@ mod tests {
         assert_eq!(
             args[i + 1..i + 5],
             [
-                "path=/srv/machined/images/ab/rootfs.ext4,readonly=on,serial=machined-root",
-                "path=/srv/machined/machines/m_vm/scratch.ext4,serial=machined-scratch",
-                "path=/srv/machined/machines/m_vm/home.ext4,serial=machined-home",
-                "path=/var/lib/machined/vm/m_vm/config.img,readonly=on,serial=machined-config",
+                "path=/srv/machined/images/ab/rootfs.ext4,image_type=raw,readonly=on,serial=machined-root",
+                "path=/srv/machined/machines/m_vm/scratch.ext4,image_type=raw,serial=machined-scratch",
+                "path=/srv/machined/machines/m_vm/home.ext4,image_type=raw,serial=machined-home",
+                "path=/var/lib/machined/vm/m_vm/config.img,image_type=raw,readonly=on,serial=machined-config",
             ]
         );
         assert_eq!(
@@ -318,8 +351,6 @@ mod tests {
             [
                 "--api-socket",
                 "path=/var/lib/machined/vm/m_vm/api.sock",
-                "--log-file",
-                "/var/lib/machined/vm-logs/m_vm.log",
                 "--restore",
                 "source_url=file:///srv/machined/checkpoints/m_vm",
             ]
@@ -399,6 +430,26 @@ mod tests {
     fn paths_cloud_hypervisor_would_misparse_are_refused() {
         assert!(Layout::new("/var/lib/a,b".into(), "/srv".into()).is_err());
         assert!(Layout::new("/var/lib".into(), "/srv/x=y".into()).is_err());
+    }
+
+    #[test]
+    fn vmm_errors_come_from_its_log() {
+        // What cloud-hypervisor v55 writes when it can't start.
+        let log = "cloud-hypervisor:   0.000565s: <main> ERROR:/project/cloud-hypervisor/src/lib.rs:24 \
+                   -- Fatal error: CreateHypervisor(HypervisorCreate(no supported hypervisor))\n\
+                   Error: Cloud Hypervisor exited with the following chain of errors:\n  \
+                   0: Failed to open hypervisor interface (is hypervisor interface available?)\n  \
+                   1: Failed to create the hypervisor\n  \
+                   2: no supported hypervisor\n";
+        assert_eq!(
+            vmm_error(log),
+            "Failed to open hypervisor interface (is hypervisor interface available?): \
+             Failed to create the hypervisor: no supported hypervisor"
+        );
+        let logged = "cloud-hypervisor: 1.2s: <vmm> WARN:vmm/src/lib.rs:1 -- slow\n\
+                      cloud-hypervisor: 1.3s: <vmm> ERROR:vmm/src/lib.rs:9 -- Error restoring VM: bad state\n";
+        assert_eq!(vmm_error(logged), "Error restoring VM: bad state");
+        assert_eq!(vmm_error(""), "no log");
     }
 
     #[test]

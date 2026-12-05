@@ -1,11 +1,19 @@
-//! The control plane `scripts/e2e.sh` runs machined against: it enrolls the host, then drives
-//! one real machine through create → sleep → wake → delete over the link, checking each record
-//! and what's on the host's disk. Exits 0 when every step held.
+//! The control plane `scripts/e2e.sh` and `scripts/e2e-vm.sh` run machined against: it enrolls
+//! the host, then drives one real machine through create → sleep → wake → a broken checkpoint →
+//! delete over the link, checking each record and what's on the host, then three machines with
+//! each egress policy. Exits 0 when every step held.
 //!
-//! `e2e_control_plane <listen addr> <image> <data dir>`
+//! `e2e_control_plane <listen addr> <image> <data dir> [shared|vm]`
+//!
+//! A `shared` machine is probed with `runsc exec` and its home directory read from the host. A
+//! `vm` machine's home is an ext4 image, so the VM runs a shell on TCP 7000 (busybox `nc -e`)
+//! that the host reaches on the bridge (machines can't reach each other, but the host can open
+//! connections to them), and checks run through it.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -27,8 +35,11 @@ struct App {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let [_, listen, image, data] = &args[..] else {
-        panic!("usage: e2e_control_plane <listen addr> <image> <data dir>");
+    let (listen, image, data, tier) = match &args[..] {
+        [_, listen, image, data] => (listen, image, data, Tier::Shared),
+        [_, listen, image, data, tier] if tier == "vm" => (listen, image, data, Tier::Vm),
+        [_, listen, image, data, tier] if tier == "shared" => (listen, image, data, Tier::Shared),
+        _ => panic!("usage: e2e_control_plane <listen addr> <image> <data dir> [shared|vm]"),
     };
     let (tx, mut links) = mpsc::unbounded_channel();
     let app = Router::new()
@@ -49,7 +60,10 @@ async fn main() {
         socket,
         seen: String::new(),
     };
-    let result = run.scenario(image, Path::new(data)).await;
+    let result = match tier {
+        Tier::Shared => run.scenario(image, Path::new(data)).await,
+        Tier::Vm => run.scenario_vm(image, Path::new(data)).await,
+    };
     if run.seen.contains(SECRET) {
         fail("an env value came up the link");
     }
@@ -453,4 +467,323 @@ fn read_counter(home: &Path) -> Result<u64, String> {
 fn expect(ok: bool, what: &str) -> Result<(), String> {
     println!("control plane: {} {what}", if ok { "ok  " } else { "FAIL" });
     if ok { Ok(()) } else { Err(what.into()) }
+}
+
+/// The VM's command: a boot counter and a ticking counter on its home disk, and a shell on TCP
+/// 7000 for the checks.
+const VM_COMMAND: &str = "echo boot >> \"$HOME/boots\"; \
+    (i=0; while true; do i=$((i+1)); echo $i > \"$HOME/counter\"; sleep 1; done) & \
+    exec nc -lk -p 7000 -e /bin/sh";
+const SHELL_PORT: u16 = 7000;
+
+fn vm_ip(slot: u32) -> String {
+    format!("10.200.{}.{}", slot >> 8, slot & 0xff)
+}
+
+/// Runs `script` in the VM at `ip` through its shell; its output, or `None` when the VM didn't
+/// answer.
+async fn vm_sh(ip: &str, script: &str) -> Option<String> {
+    let run = async {
+        let mut stream = tokio::net::TcpStream::connect((ip, SHELL_PORT))
+            .await
+            .ok()?;
+        stream
+            .write_all(format!("{script}\nexit\n").as_bytes())
+            .await
+            .ok()?;
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.ok()?;
+        Some(String::from_utf8_lossy(&out).into_owned())
+    };
+    tokio::time::timeout(Duration::from_secs(40), run)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Waits for the VM's shell (a cold boot takes a moment after the VMM is up).
+async fn vm_ready(ip: &str) -> bool {
+    for _ in 0..120 {
+        if vm_sh(ip, "true").await.is_some() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    false
+}
+
+/// True when `check` exits 0 in the VM.
+async fn vm_ok(ip: &str, check: &str) -> bool {
+    let out = vm_sh(
+        ip,
+        &format!("{check} >/dev/null 2>&1 && echo E2E-YES || echo E2E-NO"),
+    )
+    .await
+    .unwrap_or_default();
+    if !out.contains("E2E-YES") {
+        println!("control plane:      ({ip}: {check}: {})", out.trim());
+    }
+    out.contains("E2E-YES")
+}
+
+async fn vm_number(ip: &str, file: &str) -> Result<u64, String> {
+    let out = vm_sh(ip, &format!("cat \"$HOME/{file}\""))
+        .await
+        .ok_or(format!("the VM didn't answer reading {file}"))?;
+    out.trim()
+        .parse()
+        .map_err(|e| format!("{file}: {e}: {out:?}"))
+}
+
+async fn vm_boots(ip: &str) -> Result<usize, String> {
+    let out = vm_sh(ip, "cat \"$HOME/boots\"")
+        .await
+        .ok_or("the VM didn't answer reading boots")?;
+    Ok(out.lines().filter(|l| *l == "boot").count())
+}
+
+fn vm_spec(id: &str, image: &str, network: NetworkPolicy, env: Env) -> MachineSpec {
+    MachineSpec {
+        id: id.into(),
+        image: image.into(),
+        size: Size {
+            vcpus: 1,
+            memory_mb: 256,
+            disk_gb: 1,
+        },
+        tier: Tier::Vm,
+        env,
+        command: vec!["/bin/sh".into(), "-c".into(), VM_COMMAND.into()],
+        home: "/home/roll".into(),
+        metadata: Default::default(),
+        network,
+    }
+}
+
+impl Run {
+    async fn scenario_vm(&mut self, image: &str, data: &Path) -> Result<(), String> {
+        let HostMessage::Hello(hello) = self.recv().await? else {
+            return Err("the first message wasn't hello".into());
+        };
+        println!("control plane: hello {:?}", hello.facts);
+        expect(
+            hello.facts.tiers.contains(&Tier::Vm),
+            "hello: the host runs vm machines",
+        )?;
+        let ip = vm_ip(2);
+        let home = data.join("machines").join(ID).join("home.ext4");
+        let snapshot = data.join("checkpoints").join(ID);
+
+        let spec = vm_spec(
+            ID,
+            image,
+            NetworkPolicy::Public,
+            Env([("E2E_SECRET".to_string(), SECRET.to_string())].into()),
+        );
+        let record = self
+            .command(
+                "c_create",
+                CommandKind::Create {
+                    spec: Box::new(spec),
+                },
+            )
+            .await?
+            .ok_or("no record")?;
+        expect(record.state == MachineState::Running, "create: running")?;
+        expect(record.tier == Tier::Vm, "create: a vm")?;
+        expect(vm_ready(&ip).await, "create: the VM booted and answers")?;
+        expect(
+            vm_ok(
+                &ip,
+                "test \"$(id -u)\" = 1000 && test \"$E2E_SECRET\" = e2e-secret-value",
+            )
+            .await,
+            "create: the command runs as uid 1000 with its env",
+        )?;
+        expect(
+            vm_boots(&ip).await? == 1,
+            "create: it wrote to its home disk",
+        )?;
+        let memory_max =
+            std::fs::read_to_string(format!("/sys/fs/cgroup/machined/{ID}/memory.max"))
+                .map_err(|e| format!("the VMM's cgroup: {e}"))?;
+        expect(
+            memory_max.trim() == ((256u64 + 160) << 20).to_string(),
+            "create: the VMM's cgroup caps memory + 160 MiB",
+        )?;
+        let quota = std::fs::metadata(&home).map_err(|e| e.to_string())?.len();
+        expect(quota == 1 << 30, "create: the home disk is disk_gb")?;
+
+        let counter_at_sleep = vm_number(&ip, "counter").await?;
+        let record = self
+            .command("c_sleep", CommandKind::Sleep { machine: ID.into() })
+            .await?
+            .ok_or("no record")?;
+        expect(record.state == MachineState::Sleeping, "sleep: sleeping")?;
+        expect(
+            snapshot.join("complete").exists(),
+            "sleep: the snapshot is on disk",
+        )?;
+        expect(
+            vm_sh(&ip, "true").await.is_none(),
+            "sleep: nothing answers while asleep",
+        )?;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+
+        let record = self
+            .command("c_wake", CommandKind::Wake { machine: ID.into() })
+            .await?
+            .ok_or("no record")?;
+        println!("control plane: woke with {:?}", record.last_wake);
+        expect(record.state == MachineState::Running, "wake: running")?;
+        expect(
+            record.last_wake == Some(WakeKind::Restored),
+            "wake: restored from the snapshot",
+        )?;
+        let counter = vm_number(&ip, "counter").await?;
+        expect(
+            counter < counter_at_sleep + 4,
+            "wake: nothing ran while asleep",
+        )?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        expect(
+            vm_number(&ip, "counter").await? > counter,
+            "wake: the loop carries on",
+        )?;
+        expect(
+            vm_boots(&ip).await? == 1,
+            "wake: restored, not booted again",
+        )?;
+        expect(!snapshot.exists(), "wake: the restored snapshot is dropped")?;
+
+        // A snapshot that can't be restored: the VM boots fresh on the same disks.
+        self.command("c_sleep2", CommandKind::Sleep { machine: ID.into() })
+            .await?;
+        for entry in std::fs::read_dir(&snapshot).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.file_name().is_some_and(|n| n != "complete") && path.is_file() {
+                std::fs::write(&path, b"corrupt").map_err(|e| e.to_string())?;
+            }
+        }
+        let record = self
+            .command("c_wake2", CommandKind::Wake { machine: ID.into() })
+            .await?
+            .ok_or("no record")?;
+        expect(
+            record.state == MachineState::Running,
+            "broken snapshot: running",
+        )?;
+        expect(
+            record.last_wake == Some(WakeKind::ColdBoot),
+            "broken snapshot: cold-booted",
+        )?;
+        expect(vm_ready(&ip).await, "broken snapshot: the VM answers")?;
+        expect(
+            vm_boots(&ip).await? == 2,
+            "broken snapshot: booted on the same home disk",
+        )?;
+
+        let record = self
+            .command("c_stop", CommandKind::Stop { machine: ID.into() })
+            .await?
+            .ok_or("no record")?;
+        expect(record.state == MachineState::Stopped, "stop: stopped")?;
+        let record = self
+            .command("c_delete", CommandKind::Delete { machine: ID.into() })
+            .await?;
+        expect(record.is_none(), "delete: no record")?;
+        expect(!home.exists(), "delete: the home disk is erased")?;
+        expect(!snapshot.exists(), "delete: no snapshot")?;
+
+        self.network_vm(image).await
+    }
+
+    /// Three VMs with each egress policy, probed from inside through their shells.
+    async fn network_vm(&mut self, image: &str) -> Result<(), String> {
+        let policies = [
+            ("m_e2epublic00000000000000000", NetworkPolicy::Public),
+            ("m_e2enone0000000000000000000", NetworkPolicy::None),
+            (
+                "m_e2eallow000000000000000000",
+                NetworkPolicy::Allow {
+                    domains: vec!["example.com".into()],
+                },
+            ),
+        ];
+        for (i, (id, network)) in policies.iter().enumerate() {
+            let spec = vm_spec(id, image, network.clone(), Env::default());
+            let record = self
+                .command(
+                    &format!("c_net{i}"),
+                    CommandKind::Create {
+                        spec: Box::new(spec),
+                    },
+                )
+                .await?
+                .ok_or("no record")?;
+            expect(
+                record.state == MachineState::Running,
+                &format!("network: {id} running"),
+            )?;
+        }
+        // Slots are handed out lowest first, from 2: the first machine's was freed.
+        let [public, none, allow] = [vm_ip(2), vm_ip(3), vm_ip(4)];
+        for ip in [&public, &none, &allow] {
+            expect(vm_ready(ip).await, &format!("network: {ip} answers"))?;
+        }
+        expect(
+            vm_ok(&none, &format!("ip -4 addr | grep -q {none}/")).await,
+            "network: slots give addresses",
+        )?;
+
+        expect(
+            vm_ok(&public, "wget -q -T 10 -O /dev/null http://example.com").await,
+            "public: reaches the internet (DNS too)",
+        )?;
+        expect(
+            !vm_ok(&public, &format!("nc -z -w 3 {none} {SHELL_PORT}")).await,
+            "public: can't reach another machine",
+        )?;
+        expect(
+            !vm_ok(&public, "nc -z -w 3 10.200.0.1 15443").await,
+            "public: can't reach the host",
+        )?;
+        expect(
+            !vm_ok(&public, "nc -z -w 3 169.254.169.254 80").await,
+            "public: can't reach metadata",
+        )?;
+        expect(
+            !vm_ok(&public, "nc -z -w 3 172.17.0.1 53").await,
+            "public: can't reach private ranges",
+        )?;
+
+        expect(
+            !vm_ok(&none, "nc -z -w 3 1.1.1.1 443").await,
+            "none: no egress",
+        )?;
+
+        expect(
+            vm_ok(&allow, "wget -q -T 10 -O /dev/null https://example.com").await,
+            "allow: HTTPS to an allowed name",
+        )?;
+        expect(
+            !vm_ok(&allow, "wget -q -T 10 -O /dev/null https://www.iana.org").await,
+            "allow: not to other names",
+        )?;
+        expect(
+            !vm_ok(&allow, "wget -q -T 5 -O /dev/null http://example.com").await,
+            "allow: HTTPS only",
+        )?;
+
+        for (i, (id, _)) in policies.iter().enumerate() {
+            self.command(
+                &format!("c_netdel{i}"),
+                CommandKind::Delete {
+                    machine: (*id).into(),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
 }

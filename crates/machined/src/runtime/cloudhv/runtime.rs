@@ -305,7 +305,8 @@ impl CloudHv {
 
     /// An error from the VMM's own log (never the guest's console).
     fn vmm_error(&self, id: &str, what: &str) -> RuntimeError {
-        RuntimeError::internal(format!("{what}: {}", last_error(&self.layout.log(id))))
+        let log = std::fs::read_to_string(self.layout.log(id)).unwrap_or_default();
+        RuntimeError::internal(format!("{what}: {}", layout::vmm_error(&log)))
     }
 
     /// The VMM's pid, if it's still the VMM this machine's API socket belongs to.
@@ -658,19 +659,4 @@ fn count(root: &Path) -> (u64, u64) {
         }
     }
     (bytes, entries)
-}
-
-/// The last error line the VMM logged, or its last line.
-fn last_error(log: &Path) -> String {
-    let text = std::fs::read_to_string(log).unwrap_or_default();
-    let line = text
-        .lines()
-        .rev()
-        .find(|l| l.contains("ERROR") || l.contains("Error") || l.contains("error"))
-        .unwrap_or_else(|| text.lines().last().unwrap_or("no log"));
-    let start = line.len().saturating_sub(600);
-    let start = (start..line.len())
-        .find(|&i| line.is_char_boundary(i))
-        .unwrap_or(0);
-    line[start..].to_string()
 }
