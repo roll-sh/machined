@@ -807,6 +807,7 @@ impl Fleet {
                     from_host: self.hosts[from].host_id.clone(),
                     token_sha256: hex::encode(Sha256::digest(token.as_bytes())),
                 }),
+                arrive: Default::default(),
             })
             .await?;
         if record.map(|r| r.state) != Some(MachineState::Incoming) {

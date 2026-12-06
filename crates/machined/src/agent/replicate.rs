@@ -1,8 +1,12 @@
 //! Replication (docs/moves.md §2): every interval each running machine is snapshotted and the
 //! increment since its last upload (a full send when there's no chain at its generation, or the
-//! chain is a day old) goes to object storage, still encrypted. A sleeping machine goes up once
-//! when it sleeps, its checkpoint with it. Uploads never hold a machine's lock: only taking the
-//! snapshot does, and a busy machine waits for the next round.
+//! chain is a day old) goes to object storage, still encrypted. A sleeping or stopped machine
+//! goes up once when it comes to rest (a sleeping one's checkpoint with it), marked
+//! `resting_seq`: that object holds it whole, so the control plane may evict its copy here once
+//! it verified the chain (docs/cache.md in the machines repo). Each `PUT` carries the object's
+//! SHA-256 as `x-amz-checksum-sha256` (signed into the URL): object storage refuses other bytes
+//! and keeps the checksum for the control plane's check. Uploads never hold a machine's lock:
+//! only taking the snapshot does, and a busy machine waits for the next round.
 //!
 //! And the spot interruption watch: an AWS host told it's going away says `leaving` and pushes
 //! a last increment of every machine at once.
@@ -14,6 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine;
 use futures_util::StreamExt;
 use machined_proto::{HostMessage, MachineState, ReplicaObject, Secret};
 use sha2::{Digest, Sha256};
@@ -27,6 +32,9 @@ use crate::runtime::Runtime;
 use crate::storage::replica_snapshot;
 use crate::store::{Chain, Stored};
 
+/// The header a `PUT` carries its object's SHA-256 in (base64): signed into the presigned URL
+/// by the control plane.
+pub const CHECKSUM_HEADER: &str = "x-amz-checksum-sha256";
 /// A chain restarts from a full send once a day.
 const FULL_EVERY: i64 = 86_400;
 /// Replica snapshots kept per machine (the newest is the next increment's base).
@@ -99,8 +107,9 @@ impl<R: Runtime> Agent<R> {
         }
     }
 
-    /// Machines with something to upload: running ones, and sleeping ones whose checkpoint
-    /// hasn't gone up. Skips those backing off, unless the host is leaving.
+    /// Machines with something to upload: running ones, and sleeping or stopped ones not up as
+    /// they rest now. Skips those backing off, unless the host is leaving, and those being
+    /// evicted.
     fn due(
         &self,
         failures: &Mutex<HashMap<String, (u32, Instant)>>,
@@ -113,11 +122,11 @@ impl<R: Runtime> Agent<R> {
             let chain = shared.store.chain(&m.spec.id)?;
             let wanted = match m.record.state {
                 MachineState::Running => true,
-                MachineState::Sleeping => {
+                MachineState::Sleeping | MachineState::Stopped => {
                     chain.generation != m.spec.generation || chain.record_seq != m.record.seq
                 }
                 _ => false,
-            };
+            } && shared.store.evicting(&m.spec.id)?.is_none();
             let waiting = failures
                 .get(&m.spec.id)
                 .is_some_and(|(_, until)| Instant::now() < *until);
@@ -173,10 +182,18 @@ impl<R: Runtime> Agent<R> {
         let Some(m) = self.shared().store.machine(id).map_err(store_err)? else {
             return Ok(None);
         };
-        if !matches!(
+        let resting = matches!(
             m.record.state,
-            MachineState::Running | MachineState::Sleeping
-        ) {
+            MachineState::Sleeping | MachineState::Stopped
+        );
+        if !(resting || m.record.state == MachineState::Running)
+            || self
+                .shared()
+                .store
+                .evicting(id)
+                .map_err(store_err)?
+                .is_some()
+        {
             return Ok(None);
         }
         let mut chain = self.shared().store.chain(id).map_err(store_err)?;
@@ -207,6 +224,7 @@ impl<R: Runtime> Agent<R> {
                 base_seq: base.as_ref().map(|(s, _)| *s),
                 bytes: 0,
                 sha256: None,
+                resting_seq: resting.then_some(m.record.seq),
             },
             name,
             base,
@@ -258,7 +276,8 @@ impl<R: Runtime> Agent<R> {
             ..taken.object.clone()
         };
         let url = self.upload_url(&object).await?;
-        self.put(&url, path, bytes).await?;
+        let sha = object.sha256.as_deref().unwrap_or_default();
+        self.put(&url, path, bytes, sha).await?;
         Ok(object)
     }
 
@@ -285,8 +304,12 @@ impl<R: Runtime> Agent<R> {
         }
     }
 
-    /// Streams the spooled object to a presigned URL (never whole in memory).
-    async fn put(&self, url: &Secret, path: &Path, bytes: u64) -> Result<(), String> {
+    /// Streams the spooled object to a presigned URL (never whole in memory), with its SHA-256
+    /// for object storage to check.
+    async fn put(&self, url: &Secret, path: &Path, bytes: u64, sha: &str) -> Result<(), String> {
+        let checksum = hex::decode(sha)
+            .map(|raw| base64::engine::general_purpose::STANDARD.encode(raw))
+            .map_err(|_| "an object without its SHA-256".to_string())?;
         let file = tokio::fs::File::open(path)
             .await
             .map_err(|e| format!("reading the spool: {e}"))?;
@@ -306,6 +329,7 @@ impl<R: Runtime> Agent<R> {
             .http
             .put(url.0.as_str())
             .header(reqwest::header::CONTENT_LENGTH, bytes)
+            .header(CHECKSUM_HEADER, checksum)
             .body(reqwest::Body::wrap_stream(chunks))
             .timeout(Duration::from_secs(3600))
             .send()

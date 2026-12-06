@@ -315,6 +315,9 @@ impl Host {
     pub fn start(&mut self) {
         let config = self.config.clone();
         let runtime = self.runtime.clone();
+        if let Some(zfs) = &self.zfs {
+            runtime.keep_checkpoints_on(zfs.clone());
+        }
         let parts = machined::Parts {
             storage: match &self.zfs {
                 Some(zfs) => zfs.clone(),
@@ -368,48 +371,94 @@ pub fn key(machine: &str, generation: u64) -> machined_proto::MachineKey {
     }
 }
 
-/// Object storage for replicas: PUT and GET under `/o/<key>`, bodies kept in memory.
+/// Object storage for replicas: PUT and GET under `/o/<key>`, bodies kept in memory. A PUT
+/// must carry its SHA-256 (`x-amz-checksum-sha256`, base64) and is refused when the body isn't
+/// that, as S3 and R2 refuse it; GETs take a `Range` unless `ranges` is turned off.
 #[derive(Clone, Default)]
 pub struct Objects {
     pub url: String,
     pub stored: Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>>,
+    /// Answer ranged GETs with 206 (else the whole object, as a store without ranges would).
+    pub ranges: Arc<std::sync::atomic::AtomicBool>,
+    /// Ranged GETs answered with 206.
+    pub ranged_gets: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Objects {
     pub async fn start() -> Objects {
         use axum::body::Bytes;
         use axum::extract::Path;
+        use base64::Engine;
+        use sha2::Digest;
+        use std::sync::atomic::Ordering;
         let stored: Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+        let ranges = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ranged_gets: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
         let (put_to, get_from) = (stored.clone(), stored.clone());
-        let app = Router::new().route(
-            "/o/{key}",
-            axum::routing::put(
-                move |Path(key): Path<String>, headers: HeaderMap, body: Bytes| {
-                    let stored = put_to.clone();
-                    async move {
-                        // Object storage needs the length up front: never a chunked upload.
-                        if headers.get("content-length").is_none() {
-                            return StatusCode::LENGTH_REQUIRED;
+        let (takes_ranges, counted) = (ranges.clone(), ranged_gets.clone());
+        let app = Router::new()
+            .route(
+                "/o/{key}",
+                axum::routing::put(
+                    move |Path(key): Path<String>, headers: HeaderMap, body: Bytes| {
+                        let stored = put_to.clone();
+                        async move {
+                            // Object storage needs the length up front: never a chunked upload.
+                            if headers.get("content-length").is_none() {
+                                return StatusCode::LENGTH_REQUIRED;
+                            }
+                            let sha = base64::engine::general_purpose::STANDARD
+                                .encode(sha2::Sha256::digest(&body));
+                            if headers
+                                .get("x-amz-checksum-sha256")
+                                .is_none_or(|h| h.as_bytes() != sha.as_bytes())
+                            {
+                                return StatusCode::BAD_REQUEST;
+                            }
+                            stored.lock().unwrap().insert(key, body.to_vec());
+                            StatusCode::OK
                         }
-                        stored.lock().unwrap().insert(key, body.to_vec());
-                        StatusCode::OK
+                    },
+                )
+                .get(move |Path(key): Path<String>, headers: HeaderMap| {
+                    let stored = get_from.clone();
+                    let (takes_ranges, counted) = (takes_ranges.clone(), counted.clone());
+                    async move {
+                        let Some(body) = stored.lock().unwrap().get(&key).cloned() else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        let range = headers
+                            .get("range")
+                            .and_then(|r| r.to_str().ok())
+                            .and_then(|r| r.strip_prefix("bytes="))
+                            .and_then(|r| r.split_once('-'))
+                            .and_then(|(a, b)| {
+                                Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                            });
+                        match range {
+                            Some((a, b))
+                                if takes_ranges.load(Ordering::SeqCst)
+                                    && a <= b
+                                    && b < body.len() =>
+                            {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                                (StatusCode::PARTIAL_CONTENT, body[a..=b].to_vec()).into_response()
+                            }
+                            _ => (StatusCode::OK, body).into_response(),
+                        }
                     }
-                },
+                }),
             )
-            .get(move |Path(key): Path<String>| {
-                let stored = get_from.clone();
-                async move {
-                    match stored.lock().unwrap().get(&key) {
-                        Some(body) => (StatusCode::OK, body.clone()).into_response(),
-                        None => StatusCode::NOT_FOUND.into_response(),
-                    }
-                }
-            }),
-        );
+            .layer(axum::extract::DefaultBodyLimit::max(256 << 20));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Objects { url, stored }
+        Objects {
+            url,
+            stored,
+            ranges,
+            ranged_gets,
+        }
     }
 
     pub fn url_for(&self, object: &machined_proto::ReplicaObject) -> String {

@@ -52,6 +52,7 @@ fn prepare(id: &str, tier: Tier, generation: u64) -> CommandKind {
             from_host: "h_a".into(),
             token_sha256: hex::encode(Sha256::digest(TOKEN.as_bytes())),
         }),
+        arrive: Default::default(),
     }
 }
 
@@ -377,6 +378,7 @@ async fn replicas_go_up_as_increments_and_a_prepare_restores_from_them() {
         spec: Box::new(moving_spec(id, Tier::Shared, 2)),
         replica: parts,
         incoming_move: None,
+        arrive: Default::default(),
     };
 
     // An object that isn't what was stored is refused.

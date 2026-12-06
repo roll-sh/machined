@@ -15,9 +15,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use machined_proto::{
-    Cause, Command, CommandKind, ErrorCode, Hello, HostError, HostFacts, HostMessage, HostUsage,
-    MachineKey, MachineRecord, MachineState, MachineUsage, MemoryHealth, MoveReport, Outcome,
-    PROTOCOL_VERSION, ReplicaObject, Reply, Secret, Usage,
+    Cause, Command, CommandKind, ErrorCode, FetchReport, Hello, HostError, HostFacts, HostMessage,
+    HostUsage, MachineKey, MachineRecord, MachineState, MachineUsage, MemoryHealth, MoveReport,
+    Outcome, PROTOCOL_VERSION, ReplicaObject, Reply, Secret, Usage,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
@@ -399,8 +399,12 @@ impl<R: Runtime> Agent<R> {
         let op = commands::op_name(&command.kind);
         let machine = command.kind.machine().to_string();
         info!(command = %command.id, %machine, op, "command");
-        let ((change, result), moved) = match self.execute(&command.id, command.kind).await {
-            Ok(done) => done,
+        let commands::Ran {
+            done: (change, result),
+            moved,
+            fetched,
+        } = match self.execute(&command.id, command.kind).await {
+            Ok(ran) => ran,
             Err(e) => {
                 // The store failed: reply nothing, so the control plane asks again.
                 warn!(command = %command.id, error = %e, "command failed on the host");
@@ -418,7 +422,14 @@ impl<R: Runtime> Agent<R> {
                 pause_bytes = m.pause_bytes, total_ms = m.total_ms, "move"
             );
         }
-        if let Err(e) = self.finish(&command.id, change, result, moved) {
+        if let Some(f) = &fetched {
+            info!(
+                command = %command.id, %machine, objects = f.objects, bytes = f.bytes,
+                parallel = f.parallel, fetch_ms = f.fetch_ms, total_ms = f.total_ms,
+                "fetched from object storage"
+            );
+        }
+        if let Err(e) = self.finish(&command.id, change, result, moved, fetched) {
             warn!(command = %command.id, error = %e, "storing the reply");
         }
     }
@@ -430,6 +441,7 @@ impl<R: Runtime> Agent<R> {
         change: Change,
         result: Result<(), HostError>,
         moved: Option<MoveReport>,
+        fetched: Option<FetchReport>,
     ) -> anyhow::Result<()> {
         let mut shared = self.shared();
         let tx = shared.store.transaction()?;
@@ -456,6 +468,7 @@ impl<R: Runtime> Agent<R> {
                 Err(error) => Outcome::Error { error },
             },
             moved,
+            fetched,
         };
         tx.save_reply(&reply)?;
         tx.commit()?;

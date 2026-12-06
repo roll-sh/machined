@@ -271,10 +271,26 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
   snapshotted (`r<seq>`, under its lock, skipped while busy), and the increment since its last
   upload, or a full send when it has no chain or the chain is a day old, is spooled with its
   sha256, then `replica_upload` → the control plane's `replica_url` (a presigned PUT) → a
-  streamed PUT with its length → `replica_stored`. Failures back off (30 s up to 30 min); four
-  machines go up at once; it never blocks a machine. A sleeping machine goes up once when it
-  sleeps, its checkpoint with it. Usage carries each machine's `replica_seq`. The last three
-  snapshots are kept.
+  streamed PUT with its length and SHA-256 (`x-amz-checksum-sha256`, signed into the URL: object
+  storage refuses other bytes) → `replica_stored`. Failures back off (30 s up to 30 min); four
+  machines go up at once; it never blocks a machine. A sleeping or stopped machine goes up once
+  each time its record changes, its checkpoint with it: a *resting* upload (`resting_seq`, the
+  record it holds whole), which is what lets the control plane evict it. Usage carries each
+  machine's `replica_seq`. The last three snapshots are kept.
+- **The disk is a cache** (the control plane's docs/cache.md). `evict {machine, seq}` erases a
+  sleeping or stopped machine's copy here once its resting replica is verified in object
+  storage: only if this host's chain is still at `seq`, at its generation, with the record that
+  upload was taken of (else `invalid_state`, and it stays). The machine is marked `evicting`
+  durably before anything is erased; from then every command but `evict` and `delete` is
+  refused, and a crash mid-erase is finished by the same command resent. Its keys go with it.
+  A cold machine comes back with `prepare {arrive: sleeping | stopped}` at its own generation:
+  the chain is fetched with ranged GETs in parallel (`--fetch-parallel` 8, `--fetch-part-mb`
+  16; one GET when the store ignores `Range`), streamed in order into `zfs receive`, hashed on
+  the way (a wrong byte fails the prepare, which erases what it got); the machine is recorded
+  asleep (its checkpoint kept) or stopped (dropped), and its chain goes on from the object it
+  received, so it can be evicted again without an upload. The reply carries a `fetched`
+  report (objects, bytes, parallelism, fetch and total ms). `examples/cold_fetch_bench.rs`
+  measures the fetch against an S3 endpoint.
 - **Quiet.** Usage says `quiet` when a machine used under 2% of a vCPU and moved no bytes on
   any flow but its long-lived idle ones (conntrack, `nf_conntrack_acct`) over 30 s. A
   cut-over waits for the same test over 100 ms (a gap).

@@ -5,6 +5,7 @@ pub mod bundle;
 pub mod config;
 pub mod disk;
 pub mod enroll;
+pub mod fetch;
 pub mod files;
 pub mod gateway;
 pub mod image;

@@ -424,9 +424,17 @@ pub struct ReplicaObject {
     pub base_seq: Option<u64>,
     pub bytes: u64,
     /// SHA-256 (lowercase hex) of the object's bytes. Set on `replica_stored`; on an upload
-    /// request it's the expected value, when known.
+    /// request it's the expected value, when known. The presigned `PUT` signs it as
+    /// `x-amz-checksum-sha256`, so object storage refuses bytes that aren't these and keeps the
+    /// checksum for a later `HEAD` to check (what an eviction's verification reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// Set when the machine was asleep or stopped as the snapshot was taken: its record's `seq`
+    /// then. While its record still has that `seq`, the chain up to this object holds the
+    /// machine whole (its disks, and a sleeping one's memory checkpoint): what an
+    /// [`CommandKind::Evict`] needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resting_seq: Option<u64>,
 }
 
 /// An object to fetch when receiving a machine: a presigned `GET`, valid for an hour.
@@ -535,12 +543,20 @@ pub enum CommandKind {
     /// ready. For a move's target, `incoming_move` says who'll send the rest; a restore after a
     /// lost host is a `prepare` and then a `start` (a cold boot). The same id at the same
     /// generation is a no-op; at a newer generation it replaces what's held.
+    ///
+    /// A cold machine coming back from object storage (a wake, or a prefetch that doesn't start
+    /// it) arrives as it rested (`arrive`): `sleeping`, its memory checkpoint received with its
+    /// disks so a `wake` restores it, or `stopped` (any checkpoint dropped). Objects are fetched
+    /// with parallel ranged `GET`s and streamed into the receive, each checked against its
+    /// SHA-256; the reply's `fetched` says how it went.
     Prepare {
         spec: Box<MachineSpec>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         replica: Vec<ReplicaPart>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         incoming_move: Option<IncomingMove>,
+        #[serde(default, skip_serializing_if = "Arrival::is_incoming")]
+        arrive: Arrival,
     },
     /// Move a running, sleeping or stopped machine to `target` (the source's side; the target
     /// got a `prepare` first): send disk increments while it runs, a memory base (shared tier),
@@ -557,6 +573,17 @@ pub enum CommandKind {
     /// Cancel a move. A target discards what it received; a source whose machine is `moved`
     /// resumes it (from the cut-over checkpoint, or a cold boot). Anywhere else it's a no-op.
     Abort { machine: MachineId },
+    /// Drop the host's copy of a sleeping or stopped machine (docs/cache.md in the machines
+    /// repo): its datasets, memory checkpoint and files go, and it lives on only in object
+    /// storage ("cold"). Only when its newest replica is `seq` and holds it as it is now (that
+    /// object's `resting_seq` is its record's `seq`); the control plane sends it only after it
+    /// verified the whole chain up to `seq` in object storage. The host marks the machine as
+    /// being evicted (durably) before it erases anything, and refuses anything but `evict`,
+    /// `delete` and a newer `prepare` for it from then, so a crash at any step leaves it
+    /// wakeable from that chain. Answers `ok` without a record; an unknown id succeeds. A
+    /// machine in any other state, or whose replica isn't current, is `invalid_state` and
+    /// nothing is touched.
+    Evict { machine: MachineId, seq: u64 },
     /// Change the machine's memory. A running machine only grows, and at once: a shared
     /// machine's limit rises; a VM's memory is plugged in live (virtio-mem) up to four times
     /// what it last cold-booted with (past that it's `invalid_state`: stop it, resize, start).
@@ -564,6 +591,47 @@ pub enum CommandKind {
     /// `invalid_state` (wake it). Growing past what the host can fit is `no_capacity`. The
     /// same size is a no-op success.
     Resize { machine: MachineId, memory_mb: u64 },
+}
+
+/// What a `prepare` leaves the machine as.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Arrival {
+    /// Not started, waiting for a move's source or a restore's `start`.
+    #[default]
+    Incoming,
+    /// Asleep: a `wake` restores the memory checkpoint that came with its disks.
+    Sleeping,
+    /// Stopped: the next `start` or `wake` is a cold boot.
+    Stopped,
+}
+
+impl Arrival {
+    pub fn is_incoming(&self) -> bool {
+        *self == Arrival::Incoming
+    }
+
+    /// The state a machine prepared this way is left in.
+    pub fn state(self) -> MachineState {
+        match self {
+            Arrival::Incoming => MachineState::Incoming,
+            Arrival::Sleeping => MachineState::Sleeping,
+            Arrival::Stopped => MachineState::Stopped,
+        }
+    }
+}
+
+/// How a `prepare` fetched its replica chain from object storage.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FetchReport {
+    pub objects: u32,
+    pub bytes: u64,
+    /// Ranged `GET`s in flight at most.
+    pub parallel: u32,
+    /// From the first `GET` to the last object received into the datasets.
+    pub fetch_ms: u64,
+    /// The whole `prepare`: the image, the fetch, the network.
+    pub total_ms: u64,
 }
 
 /// Where a source sends a machine.
@@ -597,6 +665,7 @@ impl CommandKind {
             | CommandKind::Delete { machine }
             | CommandKind::SendTo { machine, .. }
             | CommandKind::Abort { machine }
+            | CommandKind::Evict { machine, .. }
             | CommandKind::Resize { machine, .. } => machine,
             CommandKind::Prepare { spec, .. } => &spec.id,
         }
@@ -611,6 +680,9 @@ pub struct Reply {
     /// A `send_to`'s phases, whether it succeeded or not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved: Option<MoveReport>,
+    /// A `prepare`'s fetch from object storage, when it fetched anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched: Option<FetchReport>,
 }
 
 /// How a move went, measured on its source: what the machine noticed is `pause_ms`.

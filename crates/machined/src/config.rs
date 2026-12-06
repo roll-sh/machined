@@ -39,6 +39,9 @@ pub struct Config {
     pub replicate_every: Option<Duration>,
     /// Memory images in flight during a move (tmpfs: they're RAM-speed and never hit disk).
     pub move_dir: PathBuf,
+    /// How replica objects are fetched from object storage: ranged `GET`s in flight and their
+    /// size (`--fetch-parallel`, `--fetch-part-mb`).
+    pub fetch: crate::fetch::Fetch,
     /// The instance metadata service to watch for a spot interruption (AWS hosts only).
     pub imds_url: Option<String>,
 }
@@ -62,6 +65,7 @@ impl Config {
             fleet_networks: vec![crate::moves::Net(Ipv4Addr::new(10, 0, 0, 0), 8)],
             replicate_every: None,
             move_dir: PathBuf::from("/dev/shm/machined-moves"),
+            fetch: crate::fetch::Fetch::default(),
             imds_url: None,
         }
     }

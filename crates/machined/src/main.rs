@@ -174,6 +174,13 @@ struct RunArgs {
     /// Memory images in flight during a move: tmpfs, so a cut-over never waits on a disk.
     #[arg(long, default_value = "/dev/shm/machined-moves")]
     move_dir: PathBuf,
+    /// Ranged GETs in flight when fetching a replica object (a cold wake, a restore, a move's
+    /// target).
+    #[arg(long, default_value_t = 8)]
+    fetch_parallel: usize,
+    /// MiB per ranged GET.
+    #[arg(long, default_value_t = 16)]
+    fetch_part_mb: u64,
     /// The host is an AWS instance: watch the instance metadata service for a spot
     /// interruption, and say `leaving` when one comes.
     #[arg(long)]
@@ -318,6 +325,10 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     config.replicate_every = (args.replicate_every_secs > 0)
         .then(|| std::time::Duration::from_secs(args.replicate_every_secs));
     config.move_dir = args.move_dir.clone();
+    config.fetch = machined::fetch::Fetch {
+        parallel: args.fetch_parallel.clamp(1, 64),
+        part: args.fetch_part_mb.clamp(1, 256) << 20,
+    };
     config.imds_url = args.aws.then(|| args.imds_url.clone());
     machined::config::set_cgroup_parent(&args.cgroup_parent);
     std::fs::create_dir_all(&config.data_dir)

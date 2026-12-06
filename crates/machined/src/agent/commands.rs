@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use machined_proto::{
-    CommandKind, Env, ErrorCode, HostError, MachineRecord, MachineSpec, MachineState, MoveReport,
-    Tier, WakeKind,
+    CommandKind, Env, ErrorCode, FetchReport, HostError, MachineRecord, MachineSpec, MachineState,
+    MoveReport, Tier, WakeKind,
 };
 use tracing::{info, warn};
 
@@ -14,6 +14,23 @@ use crate::runtime::{Runtime, RuntimeError, VM_OVERHEAD_MIB};
 use crate::store::Stored;
 
 pub(super) type Done = (Change, Result<(), HostError>);
+
+/// What running a command did, and what its reply reports besides.
+pub(super) struct Ran {
+    pub done: Done,
+    pub moved: Option<MoveReport>,
+    pub fetched: Option<FetchReport>,
+}
+
+impl From<Done> for Ran {
+    fn from(done: Done) -> Ran {
+        Ran {
+            done,
+            moved: None,
+            fetched: None,
+        }
+    }
+}
 
 pub(super) fn op_name(kind: &CommandKind) -> &'static str {
     match kind {
@@ -27,6 +44,7 @@ pub(super) fn op_name(kind: &CommandKind) -> &'static str {
         CommandKind::SendTo { .. } => "send_to",
         CommandKind::Abort { .. } => "abort",
         CommandKind::Resize { .. } => "resize",
+        CommandKind::Evict { .. } => "evict",
     }
 }
 
@@ -52,54 +70,125 @@ pub(super) fn invalid(m: &Stored, op: &str) -> Done {
 impl<R: Runtime> Agent<R> {
     /// Runs the command. `Err` only when the store fails; the command's own failure is the
     /// `Result` in [`Done`].
-    pub(super) async fn execute(
-        &self,
-        command: &str,
-        kind: CommandKind,
-    ) -> anyhow::Result<(Done, Option<MoveReport>)> {
+    pub(super) async fn execute(&self, command: &str, kind: CommandKind) -> anyhow::Result<Ran> {
         let kind = match kind {
-            CommandKind::Create { spec } => return Ok((self.create(command, *spec).await?, None)),
+            CommandKind::Create { spec } => return Ok(self.create(command, *spec).await?.into()),
             CommandKind::Prepare {
                 spec,
                 replica,
                 incoming_move,
+                arrive,
             } => {
-                let done = self.prepare(command, *spec, replica, incoming_move).await?;
-                return Ok((done, None));
+                let (done, fetched) = self
+                    .prepare(command, *spec, replica, incoming_move, arrive)
+                    .await?;
+                return Ok(Ran {
+                    done,
+                    moved: None,
+                    fetched,
+                });
             }
             kind => kind,
         };
         let id = kind.machine().to_string();
         let Some(m) = self.shared().store.machine(&id)? else {
-            return Ok((
-                match kind {
-                    CommandKind::Delete { .. } | CommandKind::Abort { .. } => {
-                        (Change::Unchanged(None), Ok(()))
-                    }
-                    _ => refuse(ErrorCode::NotFound, format!("no machine {id} on this host")),
-                },
-                None,
-            ));
+            return Ok(match kind {
+                // Gone already: an evicted machine's copy is erased, a deleted one's too.
+                CommandKind::Delete { .. }
+                | CommandKind::Abort { .. }
+                | CommandKind::Evict { .. } => (Change::Unchanged(None), Ok(())),
+                _ => refuse(ErrorCode::NotFound, format!("no machine {id} on this host")),
+            }
+            .into());
         };
+        let evicting = self.shared().store.evicting(&id)?;
+        if let Some(seq) = evicting
+            && !matches!(kind, CommandKind::Evict { .. } | CommandKind::Delete { .. })
+        {
+            return Ok(refuse(
+                ErrorCode::InvalidState,
+                format!(
+                    "{id} is being evicted: it lives in object storage from replica {seq}, and \
+                     only finishing the eviction touches it here"
+                ),
+            )
+            .into());
+        }
         Ok(match kind {
             CommandKind::Create { .. } | CommandKind::Prepare { .. } => {
                 unreachable!("handled above")
             }
-            CommandKind::Start { env, .. } => (self.start(m, env).await, None),
-            CommandKind::Stop { .. } => (self.stop(m).await, None),
-            CommandKind::Sleep { .. } => (self.sleep(m).await, None),
-            CommandKind::Wake { .. } => (self.wake(m).await, None),
-            CommandKind::Delete { .. } => (self.delete(m).await, None),
-            CommandKind::Abort { .. } => (self.abort(m).await, None),
-            CommandKind::Resize { memory_mb, .. } => (self.resize(m, memory_mb).await, None),
+            CommandKind::Start { env, .. } => self.start(m, env).await.into(),
+            CommandKind::Stop { .. } => self.stop(m).await.into(),
+            CommandKind::Sleep { .. } => self.sleep(m).await.into(),
+            CommandKind::Wake { .. } => self.wake(m).await.into(),
+            CommandKind::Delete { .. } => self.delete(m).await.into(),
+            CommandKind::Abort { .. } => self.abort(m).await.into(),
+            CommandKind::Evict { seq, .. } => self.evict(m, seq, evicting).await?.into(),
+            CommandKind::Resize { memory_mb, .. } => self.resize(m, memory_mb).await.into(),
             CommandKind::SendTo {
                 target,
                 deadline_secs,
                 ..
             } => {
                 let (done, report) = self.send_to(m, target, deadline_secs).await;
-                (done, Some(report))
+                Ran {
+                    done,
+                    moved: Some(report),
+                    fetched: None,
+                }
             }
+        })
+    }
+
+    /// Drops the copy of a resting machine whose newest replica holds it as it is now
+    /// ([`CommandKind::Evict`]). The mark goes into the store before anything is erased, so a
+    /// crash part way leaves a machine that only the same eviction (resent by the control
+    /// plane) finishes; a mark already there skips the checks, which the first try passed.
+    async fn evict(&self, m: Stored, seq: u64, marked: Option<u64>) -> anyhow::Result<Done> {
+        let id = m.spec.id.clone();
+        match marked {
+            Some(at) if at != seq => {
+                return Ok(refuse(
+                    ErrorCode::InvalidState,
+                    format!("{id} is being evicted down to replica {at}, not {seq}"),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                if !matches!(
+                    m.record.state,
+                    MachineState::Sleeping | MachineState::Stopped
+                ) {
+                    return Ok(invalid(&m, "evict"));
+                }
+                let chain = self.shared().store.chain(&id)?;
+                let newest = chain
+                    .last
+                    .as_ref()
+                    .filter(|_| chain.generation == m.spec.generation)
+                    .map(|(s, _)| *s);
+                if newest != Some(seq) || chain.record_seq != m.record.seq {
+                    return Ok(refuse(
+                        ErrorCode::InvalidState,
+                        format!(
+                            "{id}'s replica {seq} isn't its newest as it is now (newest: {}); \
+                             nothing was erased",
+                            newest.map_or("none".to_string(), |s| s.to_string())
+                        ),
+                    ));
+                }
+                self.shared().store.set_evicting(&id, seq)?;
+            }
+        }
+        Ok(match self.erase(&m).await {
+            Ok(()) => {
+                info!(machine = %id, replica = seq, "evicted: it lives in object storage now");
+                self.keys.forget(&id);
+                (Change::Removed(id), Ok(()))
+            }
+            // The mark stays: the control plane sends the eviction again.
+            Err(e) => (Change::Unchanged(Some(m.record)), Err(e.into())),
         })
     }
 

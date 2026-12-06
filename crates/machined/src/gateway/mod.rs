@@ -437,6 +437,7 @@ impl Peer for Gateway {
                         },
                     },
                     moved: None,
+                    fetched: None,
                 })),
                 ServerMessage::Drain { .. }
                 | ServerMessage::Keys { .. }

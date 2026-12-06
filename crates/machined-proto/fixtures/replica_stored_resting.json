@@ -1,0 +1,10 @@
+{
+  "type": "replica_stored",
+  "machine": "m_0123456789abcdefghijklmnop",
+  "generation": 3,
+  "seq": 44,
+  "base_seq": 43,
+  "bytes": 1048576,
+  "sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "resting_seq": 17
+}

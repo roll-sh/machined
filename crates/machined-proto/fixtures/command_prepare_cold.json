@@ -1,0 +1,40 @@
+{
+  "type": "command",
+  "id": "c_9",
+  "op": "prepare",
+  "spec": {
+    "id": "m_0123456789abcdefghijklmnop",
+    "image": "ghcr.io/roll-sh/agent@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "size": {
+      "vcpus": 2,
+      "memory_mb": 4096,
+      "disk_gb": 8
+    },
+    "tier": "shared",
+    "env": {
+      "ROLL_AGENT_TOKEN": "rlm_secret"
+    },
+    "home": "/home/roll",
+    "metadata": {
+      "roll_sandbox": "sbx_1"
+    },
+    "network": {
+      "egress": "public"
+    },
+    "address": "10.64.0.7",
+    "generation": 3
+  },
+  "replica": [
+    {
+      "object": {
+        "machine": "m_0123456789abcdefghijklmnop",
+        "generation": 3,
+        "seq": 40,
+        "bytes": 1048576,
+        "sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      },
+      "url": "https://r2.example/full?sig=x"
+    }
+  ],
+  "arrive": "sleeping"
+}

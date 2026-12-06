@@ -190,6 +190,7 @@ fn the_wire_matches_the_fixtures() {
                 record: Some(record()),
             },
             moved: None,
+            fetched: None,
         }),
     );
     check(
@@ -214,6 +215,7 @@ fn the_wire_matches_the_fixtures() {
                 pause_bytes: 48 << 20,
                 total_ms: 9800,
             }),
+            fetched: None,
         }),
     );
     check(
@@ -227,6 +229,7 @@ fn the_wire_matches_the_fixtures() {
                 },
             },
             moved: None,
+            fetched: None,
         }),
     );
     check(
@@ -287,6 +290,7 @@ fn the_wire_matches_the_fixtures() {
         base_seq,
         bytes: 1 << 20,
         sha256: Some("cd".repeat(32)),
+        resting_seq: None,
     };
     check(
         "command_prepare",
@@ -311,7 +315,56 @@ fn the_wire_matches_the_fixtures() {
                     from_host: "h_1".into(),
                     token_sha256: "ef".repeat(32),
                 }),
+                arrive: Arrival::Incoming,
             },
+        }),
+    );
+    check(
+        "command_prepare_cold",
+        ServerMessage::Command(Command {
+            id: "c_9".into(),
+            kind: CommandKind::Prepare {
+                spec: Box::new(MachineSpec {
+                    generation: 3,
+                    ..spec()
+                }),
+                replica: vec![ReplicaPart {
+                    object: object(40, None),
+                    url: Secret("https://r2.example/full?sig=x".into()),
+                }],
+                incoming_move: None,
+                arrive: Arrival::Sleeping,
+            },
+        }),
+    );
+    check(
+        "command_evict",
+        ServerMessage::Command(Command {
+            id: "c_10".into(),
+            kind: CommandKind::Evict {
+                machine: "m_0123456789abcdefghijklmnop".into(),
+                seq: 44,
+            },
+        }),
+    );
+    check(
+        "reply_fetched",
+        HostMessage::Reply(Reply {
+            command: "c_9".into(),
+            outcome: Outcome::Ok {
+                record: Some(MachineRecord {
+                    state: MachineState::Sleeping,
+                    ..record()
+                }),
+            },
+            moved: None,
+            fetched: Some(FetchReport {
+                objects: 2,
+                bytes: 3 << 30,
+                parallel: 8,
+                fetch_ms: 4200,
+                total_ms: 4800,
+            }),
         }),
     );
     check(
@@ -373,6 +426,13 @@ fn the_wire_matches_the_fixtures() {
     check(
         "replica_stored",
         HostMessage::ReplicaStored(object(43, Some(42))),
+    );
+    check(
+        "replica_stored_resting",
+        HostMessage::ReplicaStored(ReplicaObject {
+            resting_seq: Some(17),
+            ..object(44, Some(43))
+        }),
     );
     check(
         "leaving",
@@ -632,6 +692,7 @@ fn debug_never_prints_secrets() {
                 base_seq: None,
                 bytes: 1,
                 sha256: None,
+                resting_seq: None,
             },
             url: Secret("https://r2.example/?sig=url_secret".into()),
         },

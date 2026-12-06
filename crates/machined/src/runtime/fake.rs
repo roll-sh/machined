@@ -29,6 +29,9 @@ pub enum Op {
     Resize,
 }
 
+/// A checkpoint's memory on the machine's (fake) `ckpt` dataset.
+pub const CHECKPOINT_FILE: &str = "ckpt/memory";
+
 /// Each fake machine's memory, as its images hold it.
 pub const FAKE_MEMORY: usize = 4 << 20;
 /// What a fake migration's receiver accepts at most.
@@ -82,6 +85,10 @@ struct State {
 
 pub struct Fake {
     state: Mutex<State>,
+    /// Where checkpoints are kept besides memory, when set: the machine's (fake) `ckpt`
+    /// dataset, as the real runtimes keep them, so a checkpoint goes wherever the machine's
+    /// replica goes (a move, an eviction and a cold wake on another host).
+    disks: Mutex<Option<std::sync::Arc<crate::storage::fake::Fake>>>,
     tiers: Vec<Tier>,
     memory_total: u64,
     /// What the host uses besides machines.
@@ -105,10 +112,20 @@ impl Fake {
     pub fn with_tiers(tiers: &[Tier]) -> Fake {
         Fake {
             state: Mutex::default(),
+            disks: Mutex::default(),
             tiers: tiers.to_vec(),
             memory_total: 16 << 30,
             base_used: 1 << 30,
         }
+    }
+
+    /// Keeps each checkpoint on the machine's (fake) datasets too, as [`CHECKPOINT_FILE`].
+    pub fn keep_checkpoints_on(&self, disks: std::sync::Arc<crate::storage::fake::Fake>) {
+        *self.disks.lock().unwrap_or_else(|e| e.into_inner()) = Some(disks);
+    }
+
+    fn disks(&self) -> Option<std::sync::Arc<crate::storage::fake::Fake>> {
+        self.disks.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The next call of `op` fails with `code`.
@@ -340,27 +357,54 @@ impl Runtime for Fake {
     }
 
     async fn checkpoint(&self, machine: Machine<'_>) -> Result<()> {
-        let mut state = self.enter(Op::Checkpoint)?;
-        let m = state
-            .machines
-            .get_mut(&machine.spec.id)
-            .filter(|m| m.running)
-            .ok_or_else(|| RuntimeError::internal("no sandbox to checkpoint"))?;
-        m.running = false;
-        m.checkpoint = true;
-        m.broken_checkpoint = false;
+        let id = machine.spec.id.as_str();
+        let memory = {
+            let mut state = self.enter(Op::Checkpoint)?;
+            let m = state
+                .machines
+                .get_mut(id)
+                .filter(|m| m.running)
+                .ok_or_else(|| RuntimeError::internal("no sandbox to checkpoint"))?;
+            m.running = false;
+            m.checkpoint = true;
+            m.broken_checkpoint = false;
+            m.memory.clone()
+        };
+        if let Some(disks) = self.disks() {
+            disks.write(id, CHECKPOINT_FILE, &memory);
+        }
         Ok(())
     }
 
     async fn restore(&self, machine: Machine<'_>) -> Result<()> {
-        let mut state = self.enter(Op::Restore)?;
-        let m = state
-            .machines
-            .get_mut(&machine.spec.id)
-            .filter(|m| m.checkpoint && !m.broken_checkpoint)
-            .ok_or_else(|| RuntimeError::internal("the checkpoint can't be restored"))?;
-        m.running = true;
-        m.checkpoint = false;
+        let id = machine.spec.id.as_str();
+        let on_disk = self.disks().and_then(|d| d.read(id, CHECKPOINT_FILE));
+        {
+            let mut state = self.enter(Op::Restore)?;
+            match state.machines.get_mut(id) {
+                Some(m) if m.broken_checkpoint => {
+                    return Err(RuntimeError::internal("the checkpoint can't be restored"));
+                }
+                Some(m) if m.checkpoint => {
+                    m.running = true;
+                    m.checkpoint = false;
+                }
+                // Only on its disks: received from another host.
+                _ => {
+                    let memory = on_disk.ok_or_else(|| {
+                        RuntimeError::internal("the checkpoint can't be restored")
+                    })?;
+                    let m = state.machines.entry(id.to_string()).or_default();
+                    m.memory = memory;
+                    m.memory_bytes = DEFAULT_MACHINE_MEMORY;
+                    m.running = true;
+                    m.checkpoint = false;
+                }
+            }
+        }
+        if let Some(disks) = self.disks() {
+            disks.remove(id, CHECKPOINT_FILE);
+        }
         Ok(())
     }
 
@@ -368,6 +412,9 @@ impl Runtime for Fake {
         if let Some(m) = self.lock().machines.get_mut(&machine.spec.id) {
             m.checkpoint = false;
             m.broken_checkpoint = false;
+        }
+        if let Some(disks) = self.disks() {
+            disks.remove(&machine.spec.id, CHECKPOINT_FILE);
         }
         Ok(())
     }
@@ -378,6 +425,7 @@ impl Runtime for Fake {
     }
 
     async fn list(&self) -> Result<Vec<Observed>> {
+        let disks = self.disks();
         Ok(self
             .lock()
             .machines
@@ -385,7 +433,10 @@ impl Runtime for Fake {
             .map(|(id, m)| Observed {
                 id: id.clone(),
                 running: m.running,
-                checkpoint: m.checkpoint,
+                checkpoint: m.checkpoint
+                    || disks
+                        .as_ref()
+                        .is_some_and(|d| d.read(id, CHECKPOINT_FILE).is_some()),
             })
             .collect())
     }

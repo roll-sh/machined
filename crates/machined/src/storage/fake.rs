@@ -67,6 +67,12 @@ impl Fake {
         }
     }
 
+    pub fn remove(&self, id: &str, name: &str) {
+        if let Some(d) = self.lock().get_mut(id) {
+            d.files.remove(name);
+        }
+    }
+
     pub fn read(&self, id: &str, name: &str) -> Option<Vec<u8>> {
         self.lock().get(id)?.files.get(name).cloned()
     }

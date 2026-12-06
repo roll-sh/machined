@@ -5,11 +5,11 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
-use futures_util::StreamExt;
 use machined_proto::{
-    Cause, ErrorCode, IncomingMove, MachineSpec, MachineState, ReplicaPart, Secret,
+    Arrival, Cause, ErrorCode, FetchReport, IncomingMove, MachineSpec, MachineState, ReplicaPart,
+    Secret,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -22,8 +22,8 @@ use crate::moves::relay::{self, DiskSink};
 use crate::moves::wire::{self, Control, Frame};
 use crate::moves::{self, Sessions, Stream};
 use crate::runtime::{Runtime, RuntimeError};
-use crate::storage::{BoxFuture, zfs};
-use crate::store::Stored;
+use crate::storage::{BoxFuture, replica_snapshot, zfs};
+use crate::store::{Chain, Stored};
 
 /// Where replica objects wait between object storage and `zfs receive` (or the other way).
 pub(super) const SPOOL: &str = "replica-spool";
@@ -48,11 +48,24 @@ impl<R: Runtime> Agent<R> {
         spec: MachineSpec,
         replica: Vec<ReplicaPart>,
         incoming: Option<IncomingMove>,
-    ) -> anyhow::Result<Done> {
+        arrive: Arrival,
+    ) -> anyhow::Result<(Done, Option<FetchReport>)> {
+        let started = Instant::now();
         let held = self.shared().store.machine(&spec.id)?;
         if let Some(m) = &held {
             if spec.generation < m.spec.generation {
-                return Ok(stale(m, spec.generation));
+                return Ok((stale(m, spec.generation), None));
+            }
+            if spec.generation == m.spec.generation
+                && self.shared().store.evicting(&m.spec.id)?.is_some()
+            {
+                return Ok((
+                    refuse(
+                        ErrorCode::InvalidState,
+                        format!("{} is being evicted here; finish that first", m.spec.id),
+                    ),
+                    None,
+                ));
             }
             let cut_short = matches!(
                 m.record.state,
@@ -62,29 +75,47 @@ impl<R: Runtime> Agent<R> {
                 if let (Some(incoming), MachineState::Incoming) = (&incoming, m.record.state) {
                     self.expect_move(&m.spec.id, incoming);
                 }
-                return Ok(unchanged(m.clone()));
+                return Ok((unchanged(m.clone()), None));
             }
         }
         if (!replica.is_empty() || incoming.is_some()) && !self.storage.replication() {
-            return Ok(refuse(
-                ErrorCode::InvalidState,
-                "this host's disks aren't ZFS datasets: it can't receive machines",
+            return Ok((
+                refuse(
+                    ErrorCode::InvalidState,
+                    "this host's disks aren't ZFS datasets: it can't receive machines",
+                ),
+                None,
             ));
         }
         if replica.iter().any(|p| p.object.machine != spec.id) {
-            return Ok(refuse(
-                ErrorCode::InvalidSpec,
-                "a replica object of another machine",
+            return Ok((
+                refuse(
+                    ErrorCode::InvalidSpec,
+                    "a replica object of another machine",
+                ),
+                None,
+            ));
+        }
+        if !arrive.is_incoming() && (replica.is_empty() || incoming.is_some()) {
+            return Ok((
+                refuse(
+                    ErrorCode::InvalidSpec,
+                    "a cold machine comes back only from its replica chain, never in a move",
+                ),
+                None,
             ));
         }
         if let Some(refused) = self.admit(&spec).await {
-            return Ok(refused);
+            return Ok((refused, None));
         }
         // A newer placement (or a prepare cut short) replaces what's here.
         if let Some(m) = held {
             info!(machine = %m.spec.id, from = m.spec.generation, to = spec.generation, "replacing an older placement");
             if let Err(e) = self.erase(&m).await {
-                return Ok((super::Change::Unchanged(Some(m.record)), Err(e.into())));
+                return Ok((
+                    (super::Change::Unchanged(Some(m.record)), Err(e.into())),
+                    None,
+                ));
             }
             let seq = self.shared().store.chain(&m.spec.id)?.seq;
             let mut shared = self.shared();
@@ -95,9 +126,18 @@ impl<R: Runtime> Agent<R> {
         }
         let mut m = new_machine(spec, MachineState::Creating);
         if !self.store_new(&mut m, command)? {
-            return Ok(refuse(ErrorCode::NoCapacity, "the host has no free slots"));
+            return Ok((
+                refuse(ErrorCode::NoCapacity, "the host has no free slots"),
+                None,
+            ));
         }
-        let result = self.receive_machine(&m, &replica, incoming.is_some()).await;
+        let mut fetched = FetchReport::default();
+        let mut result = self
+            .receive_machine(&m, &replica, incoming.is_some(), &mut fetched)
+            .await;
+        if result.is_ok() && !arrive.is_incoming() {
+            result = self.rest(&m, arrive).await;
+        }
         match &result {
             Ok(()) => {
                 if let Some(incoming) = &incoming {
@@ -110,9 +150,51 @@ impl<R: Runtime> Agent<R> {
                 }
             }
         }
-        Ok(self
-            .finish_op(m, result, MachineState::Incoming, None)
-            .await)
+        fetched.total_ms = started.elapsed().as_millis() as u64;
+        let fetched = (fetched.objects > 0).then_some(fetched);
+        let ok = result.is_ok();
+        let done = self.finish_op(m, result, arrive.state(), None).await;
+        if !ok || arrive.is_incoming() {
+            return Ok((done, fetched));
+        }
+        // Back from object storage: the chain it came from holds it as it is now, so it can be
+        // evicted again without an upload, and the next upload is an increment on it.
+        let (super::Change::Put(mut m), result) = done else {
+            return Ok((done, fetched));
+        };
+        self.store_record(
+            &mut m,
+            Cause::Command {
+                command: command.to_string(),
+            },
+        )?;
+        let top = replica.iter().map(|p| p.object.seq).max().unwrap_or(0);
+        let held = self.shared().store.chain(&m.spec.id)?;
+        let chain = Chain {
+            generation: m.spec.generation,
+            seq: held.seq.max(top),
+            last: Some((top, replica_snapshot(top))),
+            full_at: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            record_seq: m.record.seq,
+        };
+        self.shared().store.set_chain(&m.spec.id, &chain)?;
+        info!(machine = %m.spec.id, state = ?m.record.state, replica = top, "back from object storage");
+        Ok(((super::Change::Unchanged(Some(m.record)), result), fetched))
+    }
+
+    /// A machine received from object storage, left as it rested: its datasets mounted, and a
+    /// stopped one's memory checkpoint (it came with the disks) dropped, so it boots cold.
+    async fn rest(&self, m: &Stored, arrive: Arrival) -> Result<(), RuntimeError> {
+        self.open_disks(m)
+            .await
+            .map_err(|e| RuntimeError::new(e.code, e.message))?;
+        if arrive == Arrival::Stopped {
+            self.runtime.drop_checkpoint(m.machine()).await?;
+        }
+        Ok(())
     }
 
     fn expect_move(&self, id: &str, incoming: &IncomingMove) {
@@ -130,15 +212,21 @@ impl<R: Runtime> Agent<R> {
         m: &Stored,
         replica: &[ReplicaPart],
         moving: bool,
+        fetched: &mut FetchReport,
     ) -> Result<(), RuntimeError> {
         let id = m.spec.id.as_str();
         self.runtime.prepare(m.machine()).await?;
         if !self.storage.replication() {
             return Ok(());
         }
+        let started = Instant::now();
         for part in replica {
-            self.receive_part(m, part).await?;
+            let parallel = self.receive_part(m, part).await?;
+            fetched.objects += 1;
+            fetched.bytes += part.object.bytes;
+            fetched.parallel = fetched.parallel.max(parallel);
         }
+        fetched.fetch_ms = started.elapsed().as_millis() as u64;
         let top = replica.iter().map(|p| p.object.seq).max().unwrap_or(0);
         self.shared()
             .store
@@ -155,9 +243,11 @@ impl<R: Runtime> Agent<R> {
         Ok(())
     }
 
-    /// One replica object: fetched to the spool (bounded by its announced size and the room
-    /// here), checked against its SHA-256, then received.
-    async fn receive_part(&self, m: &Stored, part: &ReplicaPart) -> Result<(), RuntimeError> {
+    /// One replica object, streamed from object storage straight into the receive (parallel
+    /// ranged `GET`s, [`crate::fetch`]) and hashed on the way. A hash that isn't the one stored
+    /// fails it after the receive: the prepare then erases everything it received. Answers the
+    /// ranged `GET`s it had in flight at most.
+    async fn receive_part(&self, m: &Stored, part: &ReplicaPart) -> Result<u32, RuntimeError> {
         let object = &part.object;
         let expected = object
             .sha256
@@ -174,71 +264,30 @@ impl<R: Runtime> Agent<R> {
                 ),
             ));
         }
-        let spool = self.config.data_dir.join(SPOOL);
-        std::fs::create_dir_all(&spool)
-            .map_err(|e| RuntimeError::internal(format!("making the spool: {e}")))?;
-        let path = spool.join(format!("{}-{}.in", m.spec.id, object.seq));
-        let fetched = self.fetch(&part.url, &path, object.bytes).await;
-        let result = async {
-            let sha = fetched.map_err(RuntimeError::internal)?;
-            if !same_digest(&sha, &expected.to_ascii_lowercase()) {
-                return Err(RuntimeError::internal(format!(
-                    "replica object {} isn't what was stored (SHA-256 differs)",
-                    object.seq
-                )));
-            }
-            let file = tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| RuntimeError::internal(format!("reading the spool: {e}")))?;
-            self.storage.receive(m.machine(), Box::pin(file)).await
+        let (mut tx, rx) = tokio::io::duplex(8 << 20);
+        let receive = self.storage.receive(m.machine(), Box::pin(rx));
+        let how = self.config.fetch;
+        let pump = async move {
+            let fetched =
+                crate::fetch::fetch(&self.http, &part.url, object.bytes, how, &mut tx).await;
+            // The receive sees the end of the stream either way.
+            let _ = tx.shutdown().await;
+            fetched
+        };
+        let fetched = match tokio::join!(receive, pump) {
+            (Ok(()), Ok(fetched)) => fetched,
+            // The receive stopping early is its own error, not the write it broke.
+            (Err(e), Err(f)) if f.starts_with("writing the stream") => return Err(e),
+            (_, Err(f)) => return Err(RuntimeError::internal(f)),
+            (Err(e), Ok(_)) => return Err(e),
+        };
+        if !same_digest(&fetched.sha256, &expected.to_ascii_lowercase()) {
+            return Err(RuntimeError::internal(format!(
+                "replica object {} isn't what was stored (SHA-256 differs)",
+                object.seq
+            )));
         }
-        .await;
-        let _ = std::fs::remove_file(&path);
-        result
-    }
-
-    /// GETs a presigned URL into `path`, refusing more than `bytes`. Returns the SHA-256.
-    async fn fetch(&self, url: &Secret, path: &Path, bytes: u64) -> Result<String, String> {
-        let response = self
-            .http
-            .get(url.0.as_str())
-            .timeout(Duration::from_secs(3600))
-            .send()
-            .await
-            .map_err(|e| format!("fetching a replica object: {}", e.without_url()))?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "fetching a replica object: object storage answered {}",
-                response.status()
-            ));
-        }
-        let mut file = tokio::fs::File::create(path)
-            .await
-            .map_err(|e| format!("writing the spool: {e}"))?;
-        let mut hash = Sha256::new();
-        let mut got = 0u64;
-        let mut body = response.bytes_stream();
-        while let Some(chunk) = body.next().await {
-            let chunk =
-                chunk.map_err(|e| format!("fetching a replica object: {}", e.without_url()))?;
-            got += chunk.len() as u64;
-            if got > bytes {
-                return Err("a replica object larger than announced".into());
-            }
-            hash.update(&chunk);
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("writing the spool: {e}"))?;
-        }
-        file.sync_all()
-            .await
-            .map_err(|e| format!("writing the spool: {e}"))?;
-        if got != bytes {
-            return Err(format!(
-                "a replica object of {got} bytes, announced as {bytes}"
-            ));
-        }
-        Ok(hex::encode(hash.finalize()))
+        Ok(fetched.parallel)
     }
 
     /// One move's connection, until the machine runs here or the move fails.
