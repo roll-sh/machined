@@ -15,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Context;
 use machined_proto::{
     Cause, Command, CommandKind, ErrorCode, Hello, HostError, HostFacts, HostMessage, HostUsage,
-    MachineKey, MachineRecord, MachineState, MachineUsage, MoveReport, Outcome, PROTOCOL_VERSION,
-    ReplicaObject, Reply, Secret, Usage,
+    MachineKey, MachineRecord, MachineState, MachineUsage, MemoryHealth, MoveReport, Outcome,
+    PROTOCOL_VERSION, ReplicaObject, Reply, Secret, Usage,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
@@ -84,6 +84,10 @@ pub struct Agent<R> {
     /// One command at a time per machine; a repeated command id waits here for the first.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     cpu_seen: Mutex<HashMap<String, u64>>,
+    /// Each running machine's `memory.high` count at its last report, for `throttled`.
+    high_seen: Mutex<HashMap<String, u64>>,
+    /// Since when each machine has been stalled on memory, for `thrashing`.
+    stalled_since: Mutex<HashMap<String, Instant>>,
     /// Disk keys, in memory only.
     keys: Keys,
     /// CPU and flow samples per machine, for `quiet`.
@@ -166,6 +170,8 @@ impl<R: Runtime> Agent<R> {
             draining: AtomicBool::new(draining),
             locks: Mutex::default(),
             cpu_seen: Mutex::default(),
+            high_seen: Mutex::default(),
+            stalled_since: Mutex::default(),
             keys: Keys::default(),
             watch: Mutex::default(),
             uploads: Mutex::default(),
@@ -563,21 +569,50 @@ impl<R: Runtime> Agent<R> {
         };
         let watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen = self.cpu_seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut high_seen = self.high_seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stalled = self.stalled_since.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         let machines = sandboxes
             .into_iter()
             .map(|s| {
                 let before = seen.insert(s.id.clone(), s.cpu_total_ms).unwrap_or(0);
+                let memory = s.memory.map(|m| {
+                    let high_before = high_seen.insert(s.id.clone(), m.high_events).unwrap_or(0);
+                    let thrashing = if m.full_avg10 >= crate::memory::THRASH_PERCENT {
+                        let since = *stalled.entry(s.id.clone()).or_insert(now);
+                        now.duration_since(since) >= self.config.thrash_after
+                    } else {
+                        stalled.remove(&s.id);
+                        false
+                    };
+                    if thrashing {
+                        warn!(machine = %s.id, stall_percent = m.full_avg10, "the machine is thrashing: stalled on memory");
+                    }
+                    MemoryHealth {
+                        oom_kills: m.oom_kills,
+                        swap_bytes: m.swap_bytes,
+                        // A restarted sandbox counts from zero again.
+                        throttled: m.high_events > high_before
+                            || (m.high_events > 0 && m.high_events < high_before),
+                        thrashing,
+                        killed: m.killed,
+                        from_guest: m.from_guest,
+                    }
+                });
                 MachineUsage {
                     // A restarted sandbox counts from zero again.
                     cpu_ms: s.cpu_total_ms.checked_sub(before).unwrap_or(s.cpu_total_ms),
                     memory_bytes: s.memory_bytes,
                     quiet: watch.quiet(&s.id),
                     replica_seq: replica_seqs.get(&s.id).copied(),
+                    memory,
                     id: s.id,
                 }
             })
             .collect::<Vec<_>>();
         seen.retain(|id, _| machines.iter().any(|m| &m.id == id));
+        high_seen.retain(|id, _| machines.iter().any(|m| &m.id == id));
+        stalled.retain(|id, _| machines.iter().any(|m| &m.id == id));
         Usage {
             at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
             host: HostUsage {
@@ -620,9 +655,19 @@ impl<R: Runtime> Agent<R> {
             if m.record.state == MachineState::Running
                 && settle(&mut m.record, seen, "the machine's processes exited")
             {
-                info!(machine = %m.spec.id, "the machine exited");
                 m.record.disk_used_bytes = self.disk_used(&m).await;
-                self.store_record(&mut m, Cause::Exited)?;
+                let cause = match self.runtime.out_of_memory(m.machine()).await {
+                    Some(why) if m.record.state == MachineState::Stopped => {
+                        warn!(machine = %m.spec.id, "the machine ran out of memory");
+                        m.record.error = Some(host_error(ErrorCode::OutOfMemory, why));
+                        Cause::Oom
+                    }
+                    _ => {
+                        info!(machine = %m.spec.id, "the machine exited");
+                        Cause::Exited
+                    }
+                };
+                self.store_record(&mut m, cause)?;
             }
         }
         Ok(())

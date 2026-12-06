@@ -438,6 +438,18 @@ pub struct ReplicaPart {
 
 pub const USAGE_INTERVAL_SECS: u64 = 10;
 
+/// The most [`MemoryHealth::killed`] holds.
+pub const MAX_KILLED: usize = 80;
+
+/// Untrusted text (a guest's process name) made safe to store and show: printable ASCII only,
+/// at most `max` characters.
+pub fn bounded_text(raw: &str, max: usize) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(max)
+        .collect()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Hello {
     pub protocol: u32,
@@ -453,8 +465,10 @@ pub struct Hello {
     pub machines: Vec<MachineRecord>,
 }
 
-/// Why a [`HostMessage::Record`] was sent. Only `exited`, `memory_pressure` and `idle` are the
-/// host deciding on its own; the control plane takes those as what's wanted too.
+/// Why a [`HostMessage::Record`] was sent. `exited`, `oom`, `memory_pressure` and `idle` are the
+/// host deciding on its own. The control plane takes `exited` and `idle` as what's wanted too;
+/// a machine stopped by `oom` or `memory_pressure` didn't choose to stop, so it's brought back
+/// (on a host with room).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Cause {
@@ -462,8 +476,13 @@ pub enum Cause {
     Command { command: CommandId },
     /// The machine's processes ended on their own; it's `stopped`.
     Exited,
-    /// The host ran short of memory and stopped the machine using the most.
+    /// The host ran short of memory and put the machine using the most to sleep (or stopped it,
+    /// when it couldn't sleep).
     MemoryPressure,
+    /// The machine ran out of its own memory: its main process (a VM's command) or its whole
+    /// sandbox (a shared machine) was killed by the kernel's OOM killer. It's `stopped`, with
+    /// an `out_of_memory` error saying what was killed.
+    Oom,
     /// machined or the host restarted and found the machine changed (a running machine is
     /// gone, a create was cut short). The machine didn't choose this, so what's wanted stands.
     HostRestart,
@@ -660,6 +679,8 @@ pub enum ErrorCode {
     InvalidSpec,
     /// Pulling or unpacking the image failed.
     Image,
+    /// The machine ran out of its own memory (a record's error with the cause `oom`).
+    OutOfMemory,
     /// Anything else on the host.
     Internal,
 }
@@ -897,6 +918,37 @@ pub struct MachineUsage {
     /// The newest snapshot of it in object storage (`replica_stored`), when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replica_seq: Option<u64>,
+    /// How the machine is doing inside its own memory, when the runtime can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryHealth>,
+}
+
+/// A machine near or at its own memory limit: what its owner should be warned about. A shared
+/// machine's comes from its cgroup on the host (the host's kernel: trusted). A VM's comes from
+/// the guest itself (`from_guest`): the guest is hostile, so it's only ever shown to the
+/// machine's owner, never used for placement or billing.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryHealth {
+    /// Processes the OOM killer ended inside the machine since it booted.
+    pub oom_kills: u64,
+    /// Bytes of the machine's memory swapped out now.
+    pub swap_bytes: u64,
+    /// The kernel held the machine at its soft limit (`memory.high`, reclaiming and slowing it)
+    /// since the last report.
+    #[serde(default)]
+    pub throttled: bool,
+    /// The machine has been stalled on memory for a minute or more (its cgroup's PSI): it's
+    /// stuck, and more memory would help. Never left silent.
+    #[serde(default)]
+    pub thrashing: bool,
+    /// What the OOM killer last ended inside it, `name (pid N)`, at most
+    /// [`MAX_KILLED`] printable characters, when known (a VM's guest says; gVisor kills nothing
+    /// inside, so a shared machine has none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killed: Option<String>,
+    /// Said by the guest (a VM's init over vsock), not seen by the host.
+    #[serde(default)]
+    pub from_guest: bool,
 }
 
 #[cfg(test)]

@@ -180,6 +180,7 @@ impl Gvisor {
                     BOOT_TIMEOUT,
                 )
                 .await?;
+            self.tune(machine);
             self.runsc.run(id, &["start", id], None, SHORT).await
         }
         .await;
@@ -238,7 +239,20 @@ impl Gvisor {
             self.remove_sandbox(id).await;
             return Err(e);
         }
+        self.tune(machine);
         Ok(())
+    }
+
+    /// The machine's cgroup past what runsc sets from the bundle: `memory.high` under its
+    /// limit, swap when the host has some, and its CPU weight (`crate::memory`). runsc makes
+    /// the cgroup at `create` (or `restore`), before the sandbox runs the machine's processes.
+    fn tune(&self, machine: Machine<'_>) {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let tuning = crate::memory::shared(machine.spec.size, crate::memory::host_swap(&meminfo));
+        let dir = crate::memory::cgroup_dir(&Self::cgroup(&machine.spec.id));
+        if let Err(e) = crate::memory::apply(&dir, &tuning) {
+            warn!(machine = %machine.spec.id, error = %e, "tuning the machine's cgroup");
+        }
     }
 
     /// Kills and forgets the sandbox, if there is one.
@@ -402,10 +416,12 @@ impl Runtime for Gvisor {
                 Some(stats) => stats,
                 None => self.runsc.stats(&c.id).await.unwrap_or((0, 0)),
             };
+            let memory = crate::memory::signals(&crate::memory::cgroup_dir(&Self::cgroup(&c.id)));
             out.push(SandboxUsage {
                 id: c.id,
                 memory_bytes,
                 cpu_total_ms,
+                memory,
             });
         }
         out
@@ -457,5 +473,31 @@ impl Runtime for Gvisor {
 
     async fn cpu_ms(&self, machine: Machine<'_>) -> Option<u64> {
         usage::cgroup_stats(&Self::cgroup(&machine.spec.id)).map(|(_, cpu)| cpu)
+    }
+
+    /// At its limit the host's OOM killer ends the whole sandbox (gVisor kills nothing inside
+    /// first); the cgroup counts it until the sandbox is removed, and it's made afresh at
+    /// every boot.
+    async fn out_of_memory(&self, machine: Machine<'_>) -> Option<String> {
+        let dir = crate::memory::cgroup_dir(&Self::cgroup(&machine.spec.id));
+        let signals = crate::memory::signals(&dir)?;
+        // Its swap is empty once it's dead: what it was allowed says whether it had any.
+        let swap_mib = std::fs::read_to_string(dir.join("memory.swap.max"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            >> 20;
+        (signals.oom_kills > 0).then(|| {
+            format!(
+                "out of memory: the machine used all of its {} MiB of memory{}, and the host's \
+                 OOM killer ended its sandbox (every process in it: gVisor ends none on its own)",
+                machine.spec.size.memory_mb,
+                if swap_mib > 0 {
+                    format!(" and {swap_mib} MiB of swap")
+                } else {
+                    String::new()
+                },
+            )
+        })
     }
 }

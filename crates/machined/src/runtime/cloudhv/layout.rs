@@ -4,7 +4,9 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use machined_init::{CONFIG_SERIAL, GuestConfig, HOME_SERIAL, ROOT_SERIAL, SCRATCH_SERIAL};
+use machined_init::{
+    CONFIG_SERIAL, GuestConfig, HOME_SERIAL, REPORT_PORT, ROOT_SERIAL, SCRATCH_SERIAL, SWAP_SERIAL,
+};
 
 use crate::bundle::{self, GID, UID};
 use crate::image::ImageConfig;
@@ -45,6 +47,17 @@ impl Layout {
         self.vm_dir(id).join("api.sock")
     }
 
+    /// The VM's vsock device: Cloud Hypervisor connects a guest's connection to port `p` to
+    /// the UNIX socket `<this>_<p>`.
+    pub fn vsock(&self, id: &str) -> PathBuf {
+        self.vm_dir(id).join("vsock.sock")
+    }
+
+    /// Where machined listens for the guest's memory reports.
+    pub fn reports(&self, id: &str) -> PathBuf {
+        self.vm_dir(id).join(format!("vsock.sock_{REPORT_PORT}"))
+    }
+
     pub fn pid_file(&self, id: &str) -> PathBuf {
         self.vm_dir(id).join("pid")
     }
@@ -73,6 +86,12 @@ impl Layout {
 
     pub fn scratch_disk(&self, id: &str) -> PathBuf {
         self.machine_dir(id).join("scratch.ext4")
+    }
+
+    /// The guest's swap disk: a sparse file the size of its memory (fresh at every cold boot),
+    /// or with ZFS a link to its encrypted `swap` zvol.
+    pub fn swap_disk(&self, id: &str) -> PathBuf {
+        self.machine_dir(id).join("swap.img")
     }
 
     pub fn snapshot(&self, id: &str) -> PathBuf {
@@ -112,6 +131,8 @@ pub struct Boot<'a> {
     pub kernel: &'a Path,
     pub rootfs_image: &'a Path,
     pub dns: &'a [Ipv4Addr],
+    /// Whether the VM has a swap disk ([`Layout::swap_disk`]).
+    pub swap: bool,
 }
 
 fn path(p: &Path) -> String {
@@ -160,6 +181,13 @@ pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
         disk(&layout.scratch_disk(id), SCRATCH_SERIAL, false),
         disk(&layout.home_disk(id), HOME_SERIAL, false),
         disk(&layout.config_disk(id), CONFIG_SERIAL, true),
+    ]);
+    if boot.swap {
+        args.push(disk(&layout.swap_disk(id), SWAP_SERIAL, false));
+    }
+    args.extend([
+        "--vsock".into(),
+        format!("cid=3,socket={}", path(&layout.vsock(id))),
         "--net".into(),
         format!("tap={},mac={}", network::tap_for(boot.machine), net.mac),
         "--console".into(),
@@ -305,6 +333,7 @@ mod tests {
             kernel: Path::new("/usr/local/lib/machined/vmlinux"),
             rootfs_image: Path::new("/srv/machined/images/ab/rootfs.ext4"),
             dns: &[Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)],
+            swap: true,
         });
         assert_eq!(value_after(&args, "--cpus"), "boot=2");
         assert_eq!(value_after(&args, "--memory"), "size=4096M");
@@ -328,13 +357,18 @@ mod tests {
         );
         let i = args.iter().position(|a| a == "--disk").unwrap();
         assert_eq!(
-            args[i + 1..i + 5],
+            args[i + 1..i + 6],
             [
                 "path=/srv/machined/images/ab/rootfs.ext4,image_type=raw,readonly=on,serial=machined-root",
                 "path=/srv/machined/machines/m_vm/scratch.ext4,image_type=raw,serial=machined-scratch",
                 "path=/srv/machined/machines/m_vm/home.ext4,image_type=raw,serial=machined-home",
                 "path=/var/lib/machined/vm/m_vm/config.img,image_type=raw,readonly=on,serial=machined-config",
+                "path=/srv/machined/machines/m_vm/swap.img,image_type=raw,serial=machined-swap",
             ]
+        );
+        assert_eq!(
+            value_after(&args, "--vsock"),
+            "cid=3,socket=/var/lib/machined/vm/m_vm/vsock.sock"
         );
         assert_eq!(
             value_after(&args, "--net"),

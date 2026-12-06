@@ -19,6 +19,8 @@ pub struct Config {
     pub usage_interval: Duration,
     /// Below this much available host memory, machined stops the heaviest machines.
     pub pressure_available_bytes: u64,
+    /// How long a machine stays stalled on memory before usage says it's thrashing.
+    pub thrash_after: Duration,
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
     /// The host's address on the fleet's private network; the move listener binds there.
@@ -45,6 +47,7 @@ impl Config {
             enroll_token_file: None,
             usage_interval: Duration::from_secs(USAGE_INTERVAL_SECS),
             pressure_available_bytes: 1 << 30,
+            thrash_after: crate::memory::THRASH_FOR,
             backoff_base: Duration::from_millis(500),
             backoff_cap: Duration::from_secs(30),
             private_addr: None,

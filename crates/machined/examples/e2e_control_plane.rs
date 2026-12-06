@@ -265,7 +265,168 @@ impl Run {
         expect(record.is_none(), "delete: no record")?;
         expect(!home.exists(), "delete: the home disk is erased")?;
 
-        self.network(image).await
+        self.network(image).await?;
+        self.out_of_memory(image).await
+    }
+
+    /// A process that allocates twice its machine's memory: the machine is throttled at
+    /// `memory.high` and swaps (when the host has swap) before the host's OOM killer ends its
+    /// sandbox, which the host records as `oom`.
+    async fn out_of_memory(&mut self, image: &str) -> Result<(), String> {
+        const OOM: &str = "m_e2eoom00000000000000000000";
+        const LIMIT: u64 = 128 << 20;
+        let spec = MachineSpec {
+            id: OOM.into(),
+            image: image.into(),
+            size: Size {
+                vcpus: 1,
+                memory_mb: 128,
+                disk_gb: 1,
+            },
+            tier: machined_proto::Tier::Shared,
+            env: Env::default(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "sleep 3; x=$(head -c {} /dev/zero | tr '\\000' a); echo ${{#x}}; sleep 1000",
+                    2 * LIMIT
+                ),
+            ],
+            home: "/home/roll".into(),
+            metadata: Default::default(),
+            network: NetworkPolicy::None,
+            address: None,
+            generation: 0,
+        };
+        let record = self
+            .command(
+                "c_oom_create",
+                CommandKind::Create {
+                    spec: Box::new(spec),
+                },
+            )
+            .await?
+            .ok_or("no record")?;
+        expect(record.state == MachineState::Running, "oom: running")?;
+        let cgroup = Path::new("/sys/fs/cgroup/machined").join(OOM);
+        let read = |f: &str| {
+            std::fs::read_to_string(cgroup.join(f))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|e| format!("({e})"))
+        };
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let host_swap = machined::memory::host_swap(&meminfo);
+        println!(
+            "control plane: oom: memory.max {} memory.high {} memory.swap.max {} cpu.weight {} \
+             cpu.max {} (host swap: {host_swap})",
+            read("memory.max"),
+            read("memory.high"),
+            read("memory.swap.max"),
+            read("cpu.weight"),
+            read("cpu.max"),
+        );
+        expect(
+            read("memory.max") == LIMIT.to_string(),
+            "oom: memory.max is its size",
+        )?;
+        expect(
+            read("memory.high")
+                == if host_swap {
+                    (LIMIT / 100 * 90 / 4096 * 4096).to_string()
+                } else {
+                    "max".to_string()
+                },
+            "oom: memory.high is 90% of it with host swap, none without",
+        )?;
+        let swap = if host_swap { LIMIT } else { 0 };
+        expect(
+            read("memory.swap.max") == swap.to_string(),
+            "oom: swap up to its size when the host has swap",
+        )?;
+        expect(read("cpu.weight") == "100", "oom: a shared vCPU's weight")?;
+
+        let started = std::time::Instant::now();
+        let (mut throttled, mut swapped, mut thrashing) = (false, 0u64, false);
+        let stopped = loop {
+            if started.elapsed() > Duration::from_secs(600) {
+                return Err("oom: the machine neither stopped nor survived in 10 minutes".into());
+            }
+            match self.recv().await? {
+                HostMessage::Usage(u) => {
+                    if let Some(m) = u.machines.iter().find(|m| m.id == OOM) {
+                        println!(
+                            "control plane: oom: {:>4}s memory {} MiB, stalled {:?} % {:?}",
+                            started.elapsed().as_secs(),
+                            m.memory_bytes >> 20,
+                            machined::memory::full_avg10(&read("memory.pressure")),
+                            m.memory
+                        );
+                        if let Some(h) = &m.memory {
+                            throttled |= h.throttled;
+                            thrashing |= h.thrashing;
+                            swapped = swapped.max(h.swap_bytes);
+                        }
+                    }
+                }
+                HostMessage::Record { record, cause } if record.id == OOM => {
+                    println!(
+                        "control plane: oom: record {:?} ({cause:?}) after {}s: {:?}",
+                        record.state,
+                        started.elapsed().as_secs(),
+                        record.error
+                    );
+                    if record.state != MachineState::Running {
+                        break (record, cause);
+                    }
+                }
+                m => println!("control plane: oom: {m:?}"),
+            }
+        };
+        println!(
+            "control plane: oom: throttled {throttled}, thrashing {thrashing}, swapped up to {} MiB",
+            swapped >> 20
+        );
+        if host_swap {
+            expect(throttled, "oom: throttled at memory.high before the limit")?;
+            expect(swapped > 0, "oom: swapped before the limit")?;
+            // machined runs with --thrash-after-secs 10: a sandbox stalls over 20 % for longer.
+            expect(thrashing, "oom: stalled on memory for 10 s: thrashing")?;
+        }
+        let (record, cause) = stopped;
+        expect(
+            record.state == MachineState::Stopped && cause == Cause::Oom,
+            "oom: stopped with the cause oom",
+        )?;
+        expect(
+            record
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == ErrorCode::OutOfMemory),
+            "oom: the error is out_of_memory",
+        )?;
+        let record = self
+            .command(
+                "c_oom_start",
+                CommandKind::Start {
+                    machine: OOM.into(),
+                    env: None,
+                },
+            )
+            .await?
+            .ok_or("no record")?;
+        expect(
+            record.state == MachineState::Running,
+            "oom: it starts again",
+        )?;
+        self.command(
+            "c_oom_delete",
+            CommandKind::Delete {
+                machine: OOM.into(),
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     /// Three machines with each egress policy, probed from inside with `runsc exec`.
@@ -701,7 +862,105 @@ impl Run {
         expect(!home.exists(), "delete: the home disk is erased")?;
         expect(!snapshot.exists(), "delete: no snapshot")?;
 
-        self.network_vm(image).await
+        self.network_vm(image).await?;
+        self.out_of_memory_vm(image).await
+    }
+
+    /// A VM whose command allocates 1 GiB with 256 MiB of memory: its guest swaps (zram, then
+    /// the host's swap disk) and then its OOM killer ends the command, which the guest reports
+    /// over vsock. The record says `oom`, naming the process.
+    async fn out_of_memory_vm(&mut self, image: &str) -> Result<(), String> {
+        const OOM: &str = "m_e2evmoom000000000000000000";
+        let mut spec = vm_spec(OOM, image, NetworkPolicy::None, Env::default());
+        spec.command = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "sleep 15; x=$(head -c 1073741824 /dev/zero | tr '\\000' a); echo ${#x}; sleep 1000"
+                .into(),
+        ];
+        let record = self
+            .command(
+                "c_vmoom_create",
+                CommandKind::Create {
+                    spec: Box::new(spec),
+                },
+            )
+            .await?
+            .ok_or("no record")?;
+        expect(record.state == MachineState::Running, "vm oom: running")?;
+        let started = std::time::Instant::now();
+        let (mut reported, mut swapped) = (false, 0u64);
+        let (record, cause) = loop {
+            if started.elapsed() > Duration::from_secs(300) {
+                return Err("vm oom: the machine neither stopped nor survived in 5 minutes".into());
+            }
+            match self.recv().await? {
+                HostMessage::Usage(u) => {
+                    if let Some(m) = u.machines.iter().find(|m| m.id == OOM) {
+                        println!(
+                            "control plane: vm oom: {:>4}s memory {} MiB {:?}",
+                            started.elapsed().as_secs(),
+                            m.memory_bytes >> 20,
+                            m.memory
+                        );
+                        if let Some(h) = &m.memory {
+                            reported |= h.from_guest;
+                            swapped = swapped.max(h.swap_bytes);
+                        }
+                    }
+                }
+                HostMessage::Record { record, cause } if record.id == OOM => {
+                    println!(
+                        "control plane: vm oom: record {:?} ({cause:?}) after {}s: {:?}",
+                        record.state,
+                        started.elapsed().as_secs(),
+                        record.error
+                    );
+                    if record.state != MachineState::Running {
+                        break (record, cause);
+                    }
+                }
+                m => println!("control plane: vm oom: {m:?}"),
+            }
+        };
+        expect(reported, "vm oom: the guest reported its memory over vsock")?;
+        expect(
+            swapped > 0,
+            "vm oom: the guest swapped before its OOM killer acted",
+        )?;
+        expect(
+            record.state == MachineState::Stopped && cause == Cause::Oom,
+            "vm oom: stopped with the cause oom",
+        )?;
+        expect(
+            record
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == ErrorCode::OutOfMemory && e.message.contains("(pid ")),
+            "vm oom: the error is out_of_memory and names the process",
+        )?;
+        let record = self
+            .command(
+                "c_vmoom_start",
+                CommandKind::Start {
+                    machine: OOM.into(),
+                    env: None,
+                },
+            )
+            .await?
+            .ok_or("no record")?;
+        expect(
+            record.state == MachineState::Running,
+            "vm oom: it starts again",
+        )?;
+        self.command(
+            "c_vmoom_delete",
+            CommandKind::Delete {
+                machine: OOM.into(),
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     /// Three VMs with each egress policy, probed from inside through their shells.

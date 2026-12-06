@@ -14,7 +14,14 @@
       "memory_bytes": 943718400,
       "cpu_ms": 1200,
       "quiet": true,
-      "replica_seq": 42
+      "replica_seq": 42,
+      "memory": {
+        "oom_kills": 1,
+        "swap_bytes": 67108864,
+        "throttled": true,
+        "thrashing": true,
+        "from_guest": false
+      }
     }
   ]
 }

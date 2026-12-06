@@ -46,6 +46,9 @@ struct FakeMachine {
     busy_since: Option<Instant>,
     cpu_spent: u64,
     paused: bool,
+    /// The OOM killer ended it (cleared by its next boot).
+    oom: bool,
+    signals: Option<crate::memory::Signals>,
 }
 
 /// Distinct, incompressible-ish bytes per machine.
@@ -129,6 +132,28 @@ impl Fake {
         }
     }
 
+    /// The machine ran out of its own memory: the OOM killer ended it.
+    pub fn oom(&self, id: &str) {
+        if let Some(m) = self.lock().machines.get_mut(id) {
+            m.running = false;
+            m.oom = true;
+        }
+    }
+
+    /// The machine's processes end on their own (an ordinary exit).
+    pub fn stop_on_its_own(&self, id: &str) {
+        if let Some(m) = self.lock().machines.get_mut(id) {
+            m.running = false;
+        }
+    }
+
+    /// What the machine's cgroup (or guest) says about its memory from now on.
+    pub fn set_signals(&self, id: &str, signals: crate::memory::Signals) {
+        if let Some(m) = self.lock().machines.get_mut(id) {
+            m.signals = Some(signals);
+        }
+    }
+
     pub fn running(&self, id: &str) -> bool {
         self.lock().machines.get(id).is_some_and(|m| m.running)
     }
@@ -181,6 +206,8 @@ impl Fake {
         let mut state = self.enter(op)?;
         let m = state.machines.entry(id.to_string()).or_default();
         m.running = true;
+        m.oom = false;
+        m.signals = None;
         if m.memory_bytes == 0 {
             m.memory_bytes = DEFAULT_MACHINE_MEMORY;
         }
@@ -355,6 +382,7 @@ impl Runtime for Fake {
                     id: id.clone(),
                     memory_bytes: m.memory_bytes,
                     cpu_total_ms: m.cpu_ms,
+                    memory: m.signals.clone(),
                 }
             })
             .collect()
@@ -521,6 +549,17 @@ impl Runtime for Fake {
             .machines
             .get(&machine.spec.id)
             .is_some_and(|m| m.paused)
+    }
+
+    async fn out_of_memory(&self, machine: Machine<'_>) -> Option<String> {
+        let state = self.lock();
+        let m = state.machines.get(&machine.spec.id)?;
+        (m.oom && !m.running).then(|| {
+            format!(
+                "the machine used all of its {} MiB of memory and the OOM killer ended it",
+                machine.spec.size.memory_mb
+            )
+        })
     }
 
     async fn cpu_ms(&self, machine: Machine<'_>) -> Option<u64> {

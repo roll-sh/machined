@@ -46,6 +46,12 @@
 #   facts. The gateways' peer comes from the control plane. --gateway is then the VIP reached
 #   through the tunnel, and --via-gateway the vRack's range.
 #
+# Host swap (README, "Memory"): zswap, and an encrypted swap file on the system disk
+# (/var/lib/machined-swap/swap.img, --swap-gb, default half the memory up to 64; 0 for none).
+# Its dm-crypt key is random at every boot and never written down, so nothing a machine swapped
+# outlives a reboot. With swap, shared machines slow down at memory.high instead of dying at
+# their limit; without it machined sets no memory.high.
+#
 # It runs from the bundle deploy/bundle.sh makes (machined, machined-init, this script and
 # machined.service side by side); --binary defaults to the machined beside it. The enrollment token comes only from the
 # environment, never the command line, and goes to /etc/machined/enroll-token (0600) without
@@ -79,6 +85,7 @@ KERNEL_SHA512_aarch64=a5228e3cb81aa43476dde597cca76c117ad7ca164c59316008d785b00a
 here=$(cd "$(dirname "$0")" && pwd)
 binary="$here/machined" args="" want_vm=1
 zfs_disks="" zfs_wipe=0 private_addr="" private_iface="" fleet_network="10.0.0.0/8" aws=0
+swap_gb=""
 gateway="" via_gateway="" role=machines
 site="" vip="" peer="" router_id="" priority=100 public_iface="" public_addr="" public_gateway=""
 control_plane="${MACHINED_CONTROL_PLANE:-}" enroll_token="${MACHINED_ENROLL_TOKEN:-}"
@@ -106,6 +113,7 @@ while [[ $# -gt 0 ]]; do
     --private-iface) private_iface="$2"; shift 2 ;;
     --fleet-network) fleet_network="$2"; shift 2 ;;
     --aws) aws=1; shift ;;
+    --swap-gb) swap_gb="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -123,6 +131,7 @@ done
   || { echo "--vip must be an IPv4 address with its /prefix" >&2; exit 2; }
 [[ -z "$via_gateway" || "$via_gateway" =~ ^[0-9./,]+$ ]] || { echo "--via-gateway must be CIDRs" >&2; exit 2; }
 [[ "$priority" =~ ^[0-9]+$ ]] || { echo "--priority must be a number" >&2; exit 2; }
+[[ -z "$swap_gb" || "$swap_gb" =~ ^[0-9]+$ ]] || { echo "--swap-gb must be a number" >&2; exit 2; }
 [[ "$site$router_id$public_iface" =~ ^[A-Za-z0-9._-]*$ ]] \
   || { echo "--site, --router-id and --public-iface are names" >&2; exit 2; }
 [[ -z "$wireguard_key" || "$wireguard_key" =~ ^[A-Za-z0-9+/]{43}=$ ]] \
@@ -188,6 +197,56 @@ setup_wireguard() {
   echo "wg-roll: public key $(wg pubkey < /etc/wireguard/wg-roll.key)"
 }
 
+# setup_swap: zswap (compressed in memory first) and an encrypted swap file behind it, on at
+# every boot before machined starts (machined decides memory.high from whether there's swap).
+setup_swap() {
+  if [[ -z "$swap_gb" ]]; then
+    local mem_gb
+    mem_gb=$(awk '/^MemTotal:/ { print int($2 / 1048576) }' /proc/meminfo)
+    swap_gb=$(( mem_gb / 2 > 64 ? 64 : mem_gb / 2 ))
+  fi
+  cat > /etc/tmpfiles.d/machined-zswap.conf <<'ZSWAP'
+w /sys/module/zswap/parameters/enabled - - - - Y
+w /sys/module/zswap/parameters/compressor - - - - zstd
+w /sys/module/zswap/parameters/max_pool_percent - - - - 20
+ZSWAP
+  systemd-tmpfiles --create /etc/tmpfiles.d/machined-zswap.conf || echo "warning: zswap not enabled" >&2
+  [[ $swap_gb -gt 0 ]] || return 0
+  local file=/var/lib/machined-swap/swap.img
+  install -d -m 0700 /var/lib/machined-swap
+  if [[ ! -f $file || $(stat -c %s "$file") -ne $((swap_gb << 30)) ]]; then
+    swapoff /dev/mapper/machined-swap 2>/dev/null || :
+    cryptsetup close machined-swap 2>/dev/null || :
+    rm -f "$file"
+    # Allocated, not sparse: swap must never find its blocks missing on a full disk.
+    fallocate -l "${swap_gb}G" "$file"
+    chmod 0600 "$file"
+  fi
+  cat > /etc/systemd/system/machined-swap.service <<UNIT
+[Unit]
+Description=machined: encrypted host swap (a new random key every boot)
+DefaultDependencies=no
+After=local-fs.target
+Before=machined.service swap.target
+RequiresMountsFor=/var/lib/machined-swap
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/cryptsetup open --type plain --cipher aes-xts-plain64 --key-size 512 --key-file /dev/urandom $file machined-swap
+ExecStart=/usr/sbin/mkswap -q /dev/mapper/machined-swap
+ExecStart=/usr/sbin/swapon --discard --priority 10 /dev/mapper/machined-swap
+ExecStop=/usr/sbin/swapoff /dev/mapper/machined-swap
+ExecStop=/usr/sbin/cryptsetup close machined-swap
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable -q machined-swap
+  systemctl restart machined-swap
+}
+
 # write_enroll_token: the one-use token, 0600, never printed.
 write_enroll_token() {
   if [[ ! -f /var/lib/machined/host.json ]]; then
@@ -239,7 +298,9 @@ sha_var="RUNSC_SHA512_$arch"
 [[ -n "${!sha_var:-}" ]] || { echo "no runsc for $arch" >&2; exit 1; }
 
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends nftables iproute2 xfsprogs e2fsprogs zstd ca-certificates curl
+apt-get install -y -qq --no-install-recommends nftables iproute2 xfsprogs e2fsprogs zstd ca-certificates curl \
+  cryptsetup-bin
+setup_swap
 if [[ -n "$zfs_disks" ]]; then
   apt-get install -y -qq --no-install-recommends zfsutils-linux
 fi

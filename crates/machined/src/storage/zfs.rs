@@ -7,10 +7,13 @@
 //!   `<data>/machines/<id>/home` (shared), or a sparse zvol of `disk_gb` holding an ext4 (vm);
 //! - `upper`: the writable OS layer. A filesystem at `<data>/machines/<id>/overlay` (shared), or a
 //!   sparse zvol the guest formats at each cold boot (vm);
+//! - `swap` (vm only): the guest's swap disk, a sparse zvol the size of its memory that the
+//!   guest formats at each cold boot. It's the guest's memory, so it's encrypted with the rest
+//!   and moves with it. VMs made before it existed have none (their guest runs zram only);
 //! - `ckpt`: memory checkpoints, a filesystem at `<data>/checkpoints/<id>`.
 //!
-//! The runtimes keep their paths: a VM's `home.ext4` and `scratch.ext4` in its machine dir are
-//! symlinks to its zvols. Filesystems are `canmount=noauto` (a reboot mounts nothing before
+//! The runtimes keep their paths: a VM's `home.ext4`, `scratch.ext4` and `swap.img` in its
+//! machine dir are symlinks to its zvols. Filesystems are `canmount=noauto` (a reboot mounts nothing before
 //! its key comes), and a receive excludes `mountpoint` and `canmount`, so what a host received
 //! is mounted only where this host says, once its key is loaded.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -58,6 +61,12 @@ impl Layout {
             (dir.join("home.ext4"), self.zvol(id, "home")),
             (dir.join("scratch.ext4"), self.zvol(id, "upper")),
         ]
+    }
+
+    /// A VM's swap zvol and its link, which only VMs made since it existed have.
+    pub fn swap_link(&self, id: &str) -> (PathBuf, PathBuf) {
+        let dir = self.data_dir.join("machines").join(id);
+        (dir.join("swap.img"), self.zvol(id, "swap"))
     }
 
     /// The machine's filesystems and where this host mounts them.
@@ -119,7 +128,12 @@ impl Layout {
                 ));
             }
             Tier::Vm => {
-                for (child, size) in [("home", disk), ("upper", self.overlay_bytes.to_string())] {
+                let swap = format!("{}M", machine.spec.size.memory_mb);
+                for (child, size) in [
+                    ("home", disk),
+                    ("upper", self.overlay_bytes.to_string()),
+                    ("swap", swap),
+                ] {
                     all.push(vec![
                         s("create"),
                         s("-s"),
@@ -315,6 +329,14 @@ mod linux {
                     if let Some(dir) = link.parent() {
                         std::fs::create_dir_all(dir).map_err(|e| internal(e.to_string()))?;
                     }
+                    let _ = std::fs::remove_file(&link);
+                    std::os::unix::fs::symlink(&device, &link)
+                        .map_err(|e| internal(format!("linking {}: {e}", link.display())))?;
+                }
+                let (link, device) = self.layout.swap_link(&machine.spec.id);
+                let swap = format!("{}/swap", self.layout.dataset(&machine.spec.id));
+                if get("type", &swap).await.is_ok() {
+                    wait_for(&device).await?;
                     let _ = std::fs::remove_file(&link);
                     std::os::unix::fs::symlink(&device, &link)
                         .map_err(|e| internal(format!("linking {}: {e}", link.display())))?;
@@ -681,8 +703,19 @@ mod tests {
             args[2],
             "create -s -V 2147483648 -o volblocksize=16k fleet/m/m_a/upper"
         );
-        assert_eq!(args[3], "create -o canmount=noauto fleet/m/m_a/ckpt");
+        assert_eq!(
+            args[3],
+            "create -s -V 512M -o volblocksize=16k fleet/m/m_a/swap"
+        );
+        assert_eq!(args[4], "create -o canmount=noauto fleet/m/m_a/ckpt");
         assert_eq!(layout().mounts(m).len(), 1, "only ckpt is a filesystem");
+        assert_eq!(
+            layout().swap_link("m_a"),
+            (
+                "/srv/machined/machines/m_a/swap.img".into(),
+                "/dev/zvol/fleet/m/m_a/swap".into()
+            )
+        );
         assert_eq!(
             layout().vm_links("m_a"),
             [

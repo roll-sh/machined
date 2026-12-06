@@ -128,6 +128,9 @@ struct RunArgs {
     /// Stop the heaviest machines when available memory drops under this.
     #[arg(long, default_value_t = 1024)]
     pressure_available_mb: u64,
+    /// How long a machine stays stalled on memory (PSI) before usage says it's thrashing.
+    #[arg(long, default_value_t = 60)]
+    thrash_after_secs: u64,
     /// The writable OS layer's cap per machine (writes outside home).
     #[arg(long, default_value_t = 2048)]
     overlay_mb: u64,
@@ -303,6 +306,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     );
     config.enroll_token_file = args.enroll_token_file.clone();
     config.pressure_available_bytes = args.pressure_available_mb << 20;
+    config.thrash_after = std::time::Duration::from_secs(args.thrash_after_secs);
     config.private_addr = args.private_addr;
     config.move_port = args.move_port;
     config.fleet_networks = args.fleet_network.clone();
@@ -392,6 +396,9 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
             binary: args.cloud_hypervisor,
             kernel: args.vm_kernel,
             init: args.vm_init,
+            // With ZFS a VM's swap is an encrypted zvol of its own; the data dir isn't
+            // encrypted there, so no swap file goes in it.
+            swap_files: !storage.replication(),
         };
         match CloudHv::unavailable(&opts) {
             None => Some(CloudHv::new(opts, fabric, registry).await?),

@@ -37,6 +37,8 @@ pub struct SandboxUsage {
     pub memory_bytes: u64,
     /// CPU time since the sandbox started.
     pub cpu_total_ms: u64,
+    /// How it's doing inside its own memory, when the runtime can tell.
+    pub memory: Option<crate::memory::Signals>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,6 +183,13 @@ pub trait Runtime: Send + Sync + 'static {
     fn paused(&self, machine: Machine<'_>) -> impl Future<Output = bool> + Send {
         let _ = machine;
         async { false }
+    }
+
+    /// Why a machine that stopped on its own did, when it was the OOM killer: a message for
+    /// its owner. Asked before the machine's sandbox or VMM is cleaned up.
+    fn out_of_memory(&self, machine: Machine<'_>) -> impl Future<Output = Option<String>> + Send {
+        let _ = machine;
+        async { None }
     }
 
     /// CPU time the machine used since it started (ms), read cheaply enough to sample every

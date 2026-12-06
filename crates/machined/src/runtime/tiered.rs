@@ -186,6 +186,14 @@ impl<S: Runtime, V: Runtime> Runtime for Tiered<S, V> {
         }
     }
 
+    async fn out_of_memory(&self, machine: Machine<'_>) -> Option<String> {
+        match (machine.spec.tier, &self.vm) {
+            (Tier::Vm, Some(vm)) => vm.out_of_memory(machine).await,
+            (Tier::Vm, None) => None,
+            (Tier::Shared, _) => self.shared.out_of_memory(machine).await,
+        }
+    }
+
     async fn disk_used(&self, machine: Machine<'_>) -> u64 {
         match (machine.spec.tier, &self.vm) {
             (Tier::Vm, Some(vm)) => vm.disk_used(machine).await,

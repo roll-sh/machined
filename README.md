@@ -31,6 +31,8 @@ user: each one is a machine running `roll agent up`.
   - `link.rs` (the WebSocket, 1 MiB frames, jittered backoff), `enroll.rs`;
   - `store.rs` (SQLite: machines with their spec and env, `seq`, command replies);
   - `agent/` (commands, startup reconcile, exits, memory pressure, usage);
+  - `memory.rs` (each machine's cgroup tuning: `memory.high`, swap, `cpu.weight`, `cpu.max`,
+    and the memory signals it reads back);
   - `runtime/` (`fake.rs` for tests, both tiers; `tiered.rs`, which sends each machine to its
     tier's runtime; on Linux `gvisor/` (`runsc` driven directly) and `cloudhv/`
     (`cloud-hypervisor` and its API socket driven directly));
@@ -57,7 +59,7 @@ user: each one is a machine running `roll agent up`.
   host holds, whether it's draining, and its `incarnation`.
 - **machined owns the truth for its host.** It stores every machine's record and sends each change
   (`record`, with a rising `seq` and its `cause`: the command that made it, or `exited`,
-  `memory_pressure`, `host_restart`, `idle`). The cause is stored on the record too
+  `memory_pressure`, `oom`, `host_restart`, `idle`). The cause is stored on the record too
   (`last_cause`), so a `hello` carries why each machine is as it is, including a stop the host
   made while the link was down. The control plane only asks. `seq` is numbered by
   the state database, and the `incarnation` (128 random bits, hex) is made with it: a host that
@@ -85,6 +87,39 @@ user: each one is a machine running `roll agent up`.
   it. Under memory pressure machined stops the heaviest shared machines first (VMs only when no
   shared machine is left: their memory is reserved and counted) and says so in their records
   (`error`, and the cause `memory_pressure`).
+- **A machine that fills its own memory slows down; it's never silently stuck** (`memory.rs`):
+  - **Shared**: `memory.max` is its size. On a host with swap (the installer's zswap and
+    encrypted swap file), its cgroup also gets `memory.swap.max` = its size and `memory.high`
+    at 90 %, so the kernel reclaims it to swap and slows it before the limit. Without host swap
+    it gets no `memory.high`: a soft limit with nowhere to reclaim into only stalls a machine.
+    gVisor has no OOM killer of its own: past `memory.max` and its swap the host's OOM killer
+    ends the whole sandbox (`scripts/e2e.sh` shows it, below).
+  - **VM**: the guest manages its own memory. `machined-init` turns on zram (half its memory,
+    priority 100) and a swap disk from the host (serial `machined-swap`, its memory's size,
+    priority 10, `discard`): on ZFS a sparse, encrypted `swap` zvol in the machine's dataset;
+    otherwise a sparse file in its directory on the encrypted data volume. Init
+    (`oom_score_adj` −1000) and `dockerd` (−900) are the last the guest's OOM killer picks, so
+    it ends the command's processes, not the machine.
+  - **When the OOM killer ends a machine**, the record says so in the same pass that notices
+    the exit: state `stopped`, cause `oom`, error `out_of_memory` with what happened ("out of
+    memory: the machine used all of its 128 MiB of memory and its swap, and the host's OOM
+    killer ended its sandbox…"). A shared machine's is the cgroup's `oom_kill` count; a VM's is
+    its guest's report (below) that its command died of SIGKILL while its OOM count rose, with
+    the process the kernel log names (`python3 (pid 812)`). The control plane restarts it.
+  - **Usage carries each machine's memory health** (`MachineUsage.memory`): OOM kills since
+    boot, swap in use, `throttled` (went over `memory.high` since the last report),
+    `thrashing` (its cgroup's PSI `memory.pressure` `full avg10` at 20 % or more for 60 s:
+    stuck on memory, so its owner hears it and can be offered more), and the last process
+    killed. A VM's come from its guest (`from_guest`), its stall from the VMM's cgroup.
+  - **Guest reports are untrusted.** `machined-init` sends one JSON line every 10 s (and on
+    exit) over vsock to port 1024 (`--vsock cid=3`, the host's unix socket
+    `<vm>/vsock.sock_1024`). machined reads at most 512 bytes per connection, one at a time,
+    for at most 2 s, and keeps only printable text (80 characters) of a process name. Reports
+    only become warnings to the machine's owner: never placement, billing or pressure.
+- **CPU: no machine starves its neighbours.** Every machine's cgroup has `cpu.max` of its vCPUs
+  (a VM's VMM a quarter CPU more, for its I/O threads), so one pegging its vCPUs gets exactly
+  them. `cpu.weight` is 100 per vCPU for a shared machine and 200 for a VM's: under contention
+  VMs' vCPUs win, and shared machines share by size.
 - **Isolation, always on:**
   - gVisor (`runsc`, systrap platform), every machine its own sandbox, non-root inside.
   - A network namespace per machine on a bridge where machines can't reach each other, and an
@@ -105,8 +140,9 @@ user: each one is a machine running `roll agent up`.
 - **The VM tier: one Cloud Hypervisor microVM per machine**, driven through `cloud-hypervisor`
   and its HTTP API socket (no libvirt; `ch-remote` is only for people):
   - **Boot**: `--kernel <vmlinux> --initramfs <machined-init> --cpus boot=<vcpus> --memory
-    size=<memory_mb>M`, four virtio disks the guest finds by serial (never by order), a
-    virtio-net on the machine's TAP, the console to a file in the state dir, and
+    size=<memory_mb>M`, virtio disks the guest finds by serial (never by order: rootfs, home,
+    scratch, config and its swap disk), a virtio-net on the machine's TAP, vsock (CID 3) for
+    its memory reports, the console to a file in the state dir, and
     `--guest-reset-action exit-vmm`. The VMM runs in its own session (it outlives a machined
     restart, which finds it again by its API socket) and in cgroup `/machined/<id>` with
     `memory.max` = memory + 160 MiB, entered before it allocates guest memory. Usage is that
@@ -334,7 +370,15 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   `Accept: application/octet-stream`; or a presigned object URL with no token).
 - `scripts/e2e.sh` runs real gVisor in a privileged Docker container: Linux clippy, then one
   machine through create → sleep → wake (restored) → a broken checkpoint (cold boot) → delete,
-  and three machines probing the egress policies from inside.
+  and three machines probing the egress policies from inside. Then out of memory: a 128 MiB
+  machine allocating 256 MiB (on Docker Desktop's 1 GiB of host swap): its cgroup has
+  `memory.high` at 90 %, `memory.swap.max` 128 MiB and `cpu.weight` 100; it's throttled and
+  swaps to its limit, is stalled on memory (PSI `full avg10`: 15 % at 28 s, 36 % at 39 s, 53 %
+  at 58 s), so usage says `thrashing` (machined runs with `--thrash-after-secs 10` here), and
+  the host's OOM killer ends the sandbox at about 60 s: the record is `stopped`, cause `oom`,
+  error `out_of_memory`, in the same pass. It starts again.
+- Memory: `--pressure-available-mb` (1024), `--thrash-after-secs` (60). The installer's
+  `--swap-gb` (default half the memory, at most 64; 0 for none).
 - Moves: `--zfs-root <pool>/m`, `--private-addr <ip>` (the move listener's address, which also
   names the private interface), `--move-port` (7443), `--fleet-network` (who may connect,
   10.0.0.0/8), `--replicate-every-secs` (60), `--move-dir` (`/dev/shm/machined-moves`: memory
@@ -378,7 +422,9 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   connection from 198.51.100.10 with the longest gap 845 ms.
 - `scripts/e2e-vm.sh` does the same with real VMs (one VM through create → sleep → wake
   (restored) → a broken snapshot (cold boot) → stop → delete; three VMs probing the policies),
-  in a privileged container with `/dev/kvm` and the installer's pins. It needs KVM where Docker
+  in a privileged container with `/dev/kvm` and the installer's pins, then a 256 MiB VM whose
+  command allocates 1 GiB: its guest must report over vsock, swap, and end with cause `oom`
+  naming the process. It needs KVM where Docker
   runs: without `/dev/kvm` it says so and exits 77 (skipped, never passed). Docker Desktop on
   macOS has none.
 
@@ -422,5 +468,16 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
     both), and then have the control plane count a VM's real use instead of its full size.
   - A guest kernel of our own with netfilter, bridge and IPv6, so Docker's default network
     works in a VM.
-  - `cpu.max` for a VM's cgroup (its vCPU count is the only cap now).
+  - The pinned guest kernel has no PSI (`# CONFIG_PSI is not set`), so a VM's `thrashing`
+    comes only from its VMM's cgroup on the host, which sees the host starving it, not a guest
+    thrashing its own swap. A kernel of our own with PSI would let the guest report it.
+  - A VM's swap zvol is in its dataset, so replication sends what it swapped too; a swap
+    dataset of its own, never replicated, would save that traffic.
+  - The VM e2e's out-of-memory case (`scripts/e2e-vm.sh`) hasn't run: no KVM here.
+- Memory:
+  - The installer's host swap hasn't run on a real host: its swap file and the unit's
+    dm-crypt, `mkswap` and `swapon` steps ran in a privileged Ubuntu 24.04 container (systemd
+    stubbed); zswap turned on there, but that kernel has no `zstd` for it.
+  - Under host pressure machined stops the heaviest shared machine; sleeping it first, and
+    picking machines that grew most recently, is the next change.
   - Garbage-collect `rootfs.ext4` images with the other rootfs caches.

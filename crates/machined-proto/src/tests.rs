@@ -168,6 +168,21 @@ fn the_wire_matches_the_fixtures() {
         },
     );
     check(
+        "record_oom",
+        HostMessage::Record {
+            record: MachineRecord {
+                state: MachineState::Stopped,
+                error: Some(HostError {
+                    code: ErrorCode::OutOfMemory,
+                    message: "the machine ran out of memory".into(),
+                }),
+                last_cause: Some(Cause::Oom),
+                ..record()
+            },
+            cause: Cause::Oom,
+        },
+    );
+    check(
         "reply_ok",
         HostMessage::Reply(Reply {
             command: "c_1".into(),
@@ -231,6 +246,14 @@ fn the_wire_matches_the_fixtures() {
                 cpu_ms: 1200,
                 quiet: true,
                 replica_seq: Some(42),
+                memory: Some(MemoryHealth {
+                    oom_kills: 1,
+                    swap_bytes: 64 << 20,
+                    throttled: true,
+                    thrashing: true,
+                    killed: None,
+                    from_guest: false,
+                }),
             }],
         }),
     );

@@ -68,6 +68,7 @@ RUST_LOG=info,machined=debug target/debug/machined run \
   --data-dir /srv/machined \
   --enroll-token-file /tmp/enroll-token \
   --runtime gvisor \
+  --thrash-after-secs 10 \
   --allow-unencrypted >/tmp/machined.log 2>&1 &
 machined_pid=$!
 

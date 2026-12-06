@@ -10,7 +10,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use machined_init::{GuestReport, MAX_REPORT};
 use machined_proto::{ErrorCode, RuntimeKind, Tier};
+use tokio::io::AsyncReadExt;
 use tracing::{info, warn};
 
 use super::api::{Api, VmState};
@@ -40,6 +42,9 @@ pub struct Options {
     pub kernel: PathBuf,
     /// `machined-init`, a static Linux binary: the guest's PID 1.
     pub init: PathBuf,
+    /// Make each VM a sparse swap file in its machine dir (the data dir is encrypted). Off
+    /// with ZFS, where a VM's swap is its own encrypted zvol.
+    pub swap_files: bool,
 }
 
 pub struct CloudHv {
@@ -49,7 +54,14 @@ pub struct CloudHv {
     fabric: Arc<Fabric>,
     /// One build at a time per image's ext4.
     images: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// Each VM's last memory report from its guest (untrusted: warnings only).
+    reports: Arc<Mutex<HashMap<String, GuestReport>>>,
+    /// The task listening for each VM's reports.
+    listeners: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
 }
+
+/// How long a guest has to send its report on a connection.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn internal(context: &str) -> impl Fn(std::io::Error) -> RuntimeError + '_ {
     move |e| RuntimeError::internal(format!("{context}: {e}"))
@@ -105,7 +117,74 @@ impl CloudHv {
             registry,
             fabric,
             images: Mutex::default(),
+            reports: Arc::default(),
+            listeners: Mutex::default(),
         })
+    }
+
+    /// Listens for the VM's guest reports, unless that's already so (a restarted machined
+    /// listens again from its next usage pass). One connection at a time, each read for at
+    /// most [`MAX_REPORT`] bytes and [`REPORT_TIMEOUT`]: a hostile guest gets one small task.
+    fn listen(&self, id: &str) {
+        let mut listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        if listeners.get(id).is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let path = self.layout.reports(id);
+        let _ = std::fs::remove_file(&path);
+        let listener = match tokio::net::UnixListener::bind(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(machine = id, error = %e, "listening for the guest's reports");
+                return;
+            }
+        };
+        let (id_owned, reports) = (id.to_string(), self.reports.clone());
+        let task = tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut buf = Vec::with_capacity(MAX_REPORT);
+                let mut bounded = (&mut conn).take(MAX_REPORT as u64);
+                let read = bounded.read_to_end(&mut buf);
+                if tokio::time::timeout(REPORT_TIMEOUT, read).await.is_err() {
+                    continue;
+                }
+                let Some(mut report) = GuestReport::decode(&buf) else {
+                    continue;
+                };
+                let mut reports = reports.lock().unwrap_or_else(|e| e.into_inner());
+                // Once the command ended, how it ended stays until the next boot.
+                if let Some(before) = reports.get(&id_owned) {
+                    report.exit_oom = report.exit_oom.or(before.exit_oom);
+                    report.killed = report.killed.or_else(|| before.killed.clone());
+                }
+                reports.insert(id_owned.clone(), report);
+            }
+        });
+        listeners.insert(id.to_string(), task);
+    }
+
+    fn stop_listening(&self, id: &str) {
+        if let Some(task) = self
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+        {
+            task.abort();
+        }
+        let _ = std::fs::remove_file(self.layout.reports(id));
+    }
+
+    /// The guest's swap disk: a fresh sparse file the size of its memory, or (ZFS) the link to
+    /// its zvol. False when it has none (a ZFS VM made before swap zvols).
+    fn swap_disk(&self, machine: Machine<'_>) -> Result<bool> {
+        let disk = self.layout.swap_disk(&machine.spec.id);
+        if !self.opts.swap_files {
+            return Ok(std::fs::metadata(&disk).is_ok());
+        }
+        let _ = std::fs::remove_file(&disk);
+        sparse(&disk, machine.spec.size.memory_mb << 20)?;
+        Ok(true)
     }
 
     fn api(&self, id: &str) -> Api {
@@ -216,6 +295,7 @@ impl CloudHv {
         let rootfs = self.rootfs_image(&pulled).await?;
         self.home_disk(machine).await?;
         self.scratch_disk(id).await?;
+        let swap = self.swap_disk(machine)?;
         let config = layout::guest_config(machine, &pulled.config)
             .map_err(|e| RuntimeError::new(ErrorCode::Image, e))?;
         layout::write_config_disk(&self.layout, id, &config)
@@ -230,7 +310,13 @@ impl CloudHv {
             kernel: &self.opts.kernel,
             rootfs_image: &rootfs,
             dns: self.fabric.dns(),
+            swap,
         });
+        self.reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.listen(id);
         let result = async {
             match self.spawn(machine, &args).await? {
                 VmState::Running => Ok(()),
@@ -271,7 +357,7 @@ impl CloudHv {
             .append(true)
             .open(&log_path)
             .map_err(internal("opening the VMM's log"))?;
-        let procs = cgroup_prepare(id, layout::memory_max(machine))?;
+        let procs = cgroup_prepare(id, machine)?;
         let procs_fd = procs.as_raw_fd();
         let mut command = std::process::Command::new(&self.opts.binary);
         command
@@ -365,7 +451,12 @@ impl CloudHv {
     }
 
     async fn release(&self, id: &str) {
-        for path in [self.layout.api_socket(id), self.layout.pid_file(id)] {
+        self.stop_listening(id);
+        for path in [
+            self.layout.api_socket(id),
+            self.layout.pid_file(id),
+            self.layout.vsock(id),
+        ] {
             let _ = std::fs::remove_file(path);
         }
         let _ = std::fs::remove_dir(
@@ -477,6 +568,7 @@ impl Runtime for CloudHv {
         setup::tap_up(&network::tap_for(machine))
             .await
             .map_err(|e| RuntimeError::internal(format!("setting up the TAP: {e:#}")))?;
+        self.listen(id);
         let result = async {
             let state = self
                 .spawn(machine, &layout::restore_args(&self.layout, id))
@@ -581,10 +673,30 @@ impl Runtime for CloudHv {
             .filter(|o| o.running)
             .filter_map(|o| {
                 let (memory_bytes, cpu_total_ms) = usage::cgroup_stats(&layout::cgroup(&o.id))?;
+                self.listen(&o.id);
+                let memory = self
+                    .reports
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&o.id)
+                    .map(|r| crate::memory::Signals {
+                        oom_kills: r.oom_kills,
+                        high_events: 0,
+                        swap_bytes: r.swap_bytes,
+                        // The guest kernel has no PSI; the VMM's own cgroup says whether the
+                        // host is starving it.
+                        full_avg10: crate::memory::signals(&crate::memory::cgroup_dir(
+                            &layout::cgroup(&o.id),
+                        ))
+                        .map_or(0.0, |s| s.full_avg10),
+                        killed: r.killed.as_deref().map(crate::memory::killed_text),
+                        from_guest: true,
+                    });
                 Some(SandboxUsage {
                     id: o.id,
                     memory_bytes,
                     cpu_total_ms,
+                    memory,
                 })
             })
             .collect()
@@ -643,6 +755,7 @@ impl Runtime for CloudHv {
             .await
             .map_err(|e| RuntimeError::internal(format!("setting up the TAP: {e:#}")))?;
         let _ = std::fs::remove_file(socket);
+        self.listen(id);
         let args = layout::vmm_only_args(&self.layout, id);
         let result = async {
             self.spawn_vmm(machine, &args, true).await?;
@@ -671,6 +784,25 @@ impl Runtime for CloudHv {
     async fn cpu_ms(&self, machine: Machine<'_>) -> Option<u64> {
         usage::cgroup_stats(&layout::cgroup(&machine.spec.id)).map(|(_, cpu)| cpu)
     }
+
+    /// The guest's init says, as the VM powers off, whether the OOM killer ended its command.
+    /// The guest could lie: that only gets its own machine restarted.
+    async fn out_of_memory(&self, machine: Machine<'_>) -> Option<String> {
+        let reports = self.reports.lock().unwrap_or_else(|e| e.into_inner());
+        let report = reports.get(&machine.spec.id)?;
+        (report.exit_oom == Some(true)).then(|| {
+            let which = report
+                .killed
+                .as_deref()
+                .map(|k| format!(" (it ended {})", crate::memory::killed_text(k)))
+                .unwrap_or_default();
+            format!(
+                "out of memory: the machine's command used all of its {} MiB of memory and its \
+                 swap, and the VM's OOM killer ended it{which}, as its guest reported",
+                machine.spec.size.memory_mb
+            )
+        })
+    }
 }
 
 impl CloudHv {
@@ -690,7 +822,8 @@ impl CloudHv {
 
 /// The VMM's cgroup, `memory.max` set, with controllers on above it; its `cgroup.procs` open
 /// for the child to move itself into.
-fn cgroup_prepare(id: &str, memory_max: u64) -> Result<std::fs::File> {
+fn cgroup_prepare(id: &str, machine: Machine<'_>) -> Result<std::fs::File> {
+    let memory_max = layout::memory_max(machine);
     let root = Path::new(CGROUP_ROOT);
     let parent = root.join(crate::config::cgroup_parent());
     let dir = root.join(layout::cgroup(id).trim_start_matches('/'));
@@ -703,7 +836,11 @@ fn cgroup_prepare(id: &str, memory_max: u64) -> Result<std::fs::File> {
     }
     std::fs::write(dir.join("memory.max"), memory_max.to_string())
         .map_err(internal("setting the VM's memory.max"))?;
-    let _ = std::fs::write(dir.join("memory.swap.max"), "0");
+    // No host swap for guest memory, a VM's CPU weight over shared machines', and its vCPUs
+    // (plus a little for the VMM) as its CPU cap.
+    if let Err(e) = crate::memory::apply(&dir, &crate::memory::vm(machine.spec.size)) {
+        warn!(machine = id, error = %e, "tuning the VM's cgroup");
+    }
     std::fs::OpenOptions::new()
         .write(true)
         .open(dir.join("cgroup.procs"))

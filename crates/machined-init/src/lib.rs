@@ -15,6 +15,9 @@ pub const ROOT_SERIAL: &str = "machined-root";
 pub const SCRATCH_SERIAL: &str = "machined-scratch";
 pub const HOME_SERIAL: &str = "machined-home";
 pub const CONFIG_SERIAL: &str = "machined-config";
+/// The swap disk (raw, the size of the VM's memory): init writes its swap header at every
+/// cold boot. Optional: a VM made before it had none.
+pub const SWAP_SERIAL: &str = "machined-swap";
 
 /// Docker's data root, under the machine's home: images and containers live on the disk the
 /// machine pays for, and survive cold boots (the scratch disk doesn't).
@@ -107,6 +110,85 @@ pub fn decode(disk: &[u8]) -> Result<GuestConfig, ConfigError> {
     serde_json::from_slice(json).map_err(|_| ConfigError::Malformed)
 }
 
+/// The swap header for a device of `bytes` with `page` sized pages (Linux's
+/// `union swap_header`, version 1): one page, the signature in its last ten bytes. `None` when
+/// the device can't hold a page past the header.
+pub fn swap_header(page: usize, bytes: u64) -> Option<Vec<u8>> {
+    if page < 4096 || !page.is_power_of_two() {
+        return None;
+    }
+    let pages = bytes / page as u64;
+    if pages < 2 {
+        return None;
+    }
+    let last_page = u32::try_from(pages - 1).unwrap_or(u32::MAX);
+    let mut header = vec![0u8; page];
+    // bootbits[1024], then version, last_page, nr_badpages.
+    header[1024..1028].copy_from_slice(&1u32.to_ne_bytes());
+    header[1028..1032].copy_from_slice(&last_page.to_ne_bytes());
+    header[page - 10..].copy_from_slice(b"SWAPSPACE2");
+    Some(header)
+}
+
+/// The vsock port the host listens on for the guest's reports (CID 2, the host).
+pub const REPORT_PORT: u32 = 1024;
+/// The most one report may be; the host reads no more.
+pub const MAX_REPORT: usize = 512;
+
+/// What the guest tells the host about its memory, one JSON line per connection. The guest is
+/// hostile, so this is only ever shown to the machine's owner as a warning: never used for
+/// placement or billing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestReport {
+    /// `oom_kill` from `/proc/vmstat`: processes the guest's OOM killer ended since boot.
+    pub oom_kills: u64,
+    /// Swap in use (`SwapTotal` − `SwapFree`).
+    pub swap_bytes: u64,
+    /// `MemAvailable`.
+    pub available_bytes: u64,
+    /// Set once, when the command ended: whether the OOM killer ended it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_oom: Option<bool>,
+    /// What the guest's OOM killer last ended, `name (pid N)`, from its kernel log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killed: Option<String>,
+}
+
+/// The process in the kernel's last `Killed process <pid> (<name>)` line, as `name (pid N)`.
+pub fn last_killed(log: &str) -> Option<String> {
+    log.lines().rev().find_map(|line| {
+        let rest = &line[line.find("Killed process ")? + "Killed process ".len()..];
+        let (pid, rest) = rest.split_once(' ')?;
+        let pid: u32 = pid.parse().ok()?;
+        let name = rest.strip_prefix('(')?.split_once(')')?.0;
+        Some(format!("{name} (pid {pid})"))
+    })
+}
+
+impl GuestReport {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut line = serde_json::to_vec(self).unwrap_or_default();
+        line.push(b'\n');
+        line
+    }
+
+    /// One report from at most [`MAX_REPORT`] bytes the guest sent.
+    pub fn decode(bytes: &[u8]) -> Option<GuestReport> {
+        let bytes = bytes.get(..bytes.len().min(MAX_REPORT))?;
+        let line = bytes.split(|b| *b == b'\n').next()?;
+        serde_json::from_slice(line).ok()
+    }
+}
+
+/// Reads `/proc/vmstat`-style `name value` lines.
+pub fn proc_value(text: &str, name: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        let key = it.next()?.trim_end_matches(':');
+        (key == name).then(|| it.next()?.parse().ok()).flatten()
+    })
+}
+
 /// Whether the machine runs Docker: the image has `dockerd`.
 pub const DOCKERD: &[&str] = &[
     "/usr/bin/dockerd",
@@ -117,6 +199,47 @@ pub const DOCKERD: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_swap_header_is_one_page_with_the_signature_at_its_end() {
+        let h = swap_header(4096, 4 << 30).unwrap();
+        assert_eq!(h.len(), 4096);
+        assert_eq!(&h[4086..], b"SWAPSPACE2");
+        assert_eq!(u32::from_ne_bytes(h[1024..1028].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_ne_bytes(h[1028..1032].try_into().unwrap()),
+            ((4u64 << 30) / 4096 - 1) as u32
+        );
+        assert_eq!(swap_header(4096, 4096), None, "no room past the header");
+        assert_eq!(swap_header(1000, 1 << 20), None);
+    }
+
+    #[test]
+    fn guest_reports_are_bounded_lines() {
+        let r = GuestReport {
+            oom_kills: 2,
+            swap_bytes: 1 << 20,
+            available_bytes: 3 << 20,
+            exit_oom: Some(true),
+            killed: Some("python3 (pid 812)".into()),
+        };
+        assert_eq!(GuestReport::decode(&r.encode()), Some(r.clone()));
+        let mut long = vec![b' '; MAX_REPORT];
+        long.extend(r.encode());
+        assert_eq!(GuestReport::decode(&long), None, "past the bound");
+        assert_eq!(GuestReport::decode(b"{\"oom_kills\": -1}"), None);
+        assert_eq!(GuestReport::decode(b"garbage"), None);
+        assert_eq!(proc_value("nr_free 1\noom_kill 3\n", "oom_kill"), Some(3));
+        let kmsg = "6,1,2,-;Out of memory: Killed process 77 (node) total-vm:1kB\n\
+                    3,4,5,-;Out of memory: Killed process 812 (python3) total-vm:9kB, anon-rss:8kB\n\
+                    6,6,7,-;oom_reaper: reaped process 812 (python3)\n";
+        assert_eq!(last_killed(kmsg), Some("python3 (pid 812)".into()));
+        assert_eq!(last_killed("nothing here"), None);
+        assert_eq!(
+            proc_value("MemAvailable:  2048 kB\n", "MemAvailable"),
+            Some(2048)
+        );
+    }
 
     fn config() -> GuestConfig {
         GuestConfig {

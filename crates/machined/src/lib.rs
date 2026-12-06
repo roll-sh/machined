@@ -10,6 +10,7 @@ pub mod gateway;
 pub mod image;
 pub mod keys;
 pub mod link;
+pub mod memory;
 pub mod moves;
 pub mod network;
 pub mod quiet;

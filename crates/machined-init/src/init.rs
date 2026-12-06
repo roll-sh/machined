@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use machined_init::{
-    CONFIG_SERIAL, DOCKER_DATA, DOCKERD, GuestConfig, HOME_SERIAL, MAX_CONFIG, ROOT_SERIAL,
-    SCRATCH_SERIAL,
+    CONFIG_SERIAL, DOCKER_DATA, DOCKERD, GuestConfig, GuestReport, HOME_SERIAL, MAX_CONFIG,
+    REPORT_PORT, ROOT_SERIAL, SCRATCH_SERIAL, SWAP_SERIAL,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -27,6 +27,16 @@ const DISKS_TIMEOUT: Duration = Duration::from_secs(10);
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const NOFILE: libc::rlim_t = 65536;
+/// How often the guest tells the host about its memory.
+const REPORT_EVERY: Duration = Duration::from_secs(10);
+/// zram's share of the VM's memory (its compressed pages live in that memory), and the swap
+/// priorities: zram first, the disk after.
+const ZRAM_PERCENT: u64 = 50;
+const ZRAM_PRIORITY: i32 = 100;
+const DISK_PRIORITY: i32 = 10;
+/// Docker's daemon is the last thing the OOM killer should pick after init (which it never
+/// picks): the customer's biggest process goes first, and the VM stays up.
+const DOCKERD_OOM_SCORE_ADJ: &str = "-900";
 
 pub fn main() {
     if std::process::id() != 1 {
@@ -34,7 +44,23 @@ pub fn main() {
         std::process::exit(2);
     }
     match run() {
-        Ok(how) => say(&format!("the command exited ({how}); powering off")),
+        Ok((how, oom)) => {
+            if oom {
+                say(&format!(
+                    "the command ran out of memory: the OOM killer ended it ({how}); powering off"
+                ));
+            } else {
+                say(&format!("the command exited ({how}); powering off"));
+            }
+            let mut report = memory_report();
+            report.exit_oom = Some(oom);
+            for _ in 0..3 {
+                if send_report(&report).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
         Err(e) => say(&format!("{e}; powering off")),
     }
     shutdown();
@@ -44,7 +70,7 @@ fn say(message: &str) {
     eprintln!("machined-init: {message}");
 }
 
-fn run() -> Result<String> {
+fn run() -> Result<(String, bool)> {
     early_mounts()?;
     let disks = find_disks()?;
     let config = read_config(&disks.config)?;
@@ -62,14 +88,161 @@ fn run() -> Result<String> {
         say(&format!("bringing lo up: {e}"));
     }
     write_net_files(&config.hostname);
+    swap_on(disks.swap.as_deref());
     let docker = docker_gid();
     if let Some(dockerd) = DOCKERD.iter().find(|p| Path::new(p).exists()) {
         start_dockerd(dockerd, &config);
     }
+    let kills_before = oom_kills();
     let child = spawn_command(&config, docker)?;
     COMMAND.store(child, Ordering::SeqCst);
     watch_power_button();
-    Ok(describe(reap_until(child)))
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(REPORT_EVERY);
+            // The host may not listen (an older machined): the next report tries again.
+            let _ = send_report(&memory_report());
+        }
+    });
+    let status = reap_until(child);
+    // Killed (SIGKILL) while the OOM killer's count rose: it was the OOM killer.
+    let oom = status != -1
+        && libc::WIFSIGNALED(status)
+        && libc::WTERMSIG(status) == libc::SIGKILL
+        && oom_kills() > kills_before;
+    Ok((describe(status), oom))
+}
+
+fn oom_kills() -> u64 {
+    let vmstat = fs::read_to_string("/proc/vmstat").unwrap_or_default();
+    machined_init::proc_value(&vmstat, "oom_kill").unwrap_or(0)
+}
+
+fn memory_report() -> GuestReport {
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let kib = |name| machined_init::proc_value(&meminfo, name).unwrap_or(0) * 1024;
+    let kills = oom_kills();
+    GuestReport {
+        oom_kills: kills,
+        swap_bytes: kib("SwapTotal").saturating_sub(kib("SwapFree")),
+        available_bytes: kib("MemAvailable"),
+        exit_oom: None,
+        killed: (kills > 0)
+            .then(|| machined_init::last_killed(&kernel_log()))
+            .flatten(),
+    }
+}
+
+/// What's in the kernel's log now (`/dev/kmsg`, one record per read), up to 1 MiB.
+fn kernel_log() -> String {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(mut kmsg) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/kmsg")
+    else {
+        return String::new();
+    };
+    let mut log = String::new();
+    let mut record = [0u8; 8192];
+    while log.len() < 1 << 20 {
+        match kmsg.read(&mut record) {
+            Ok(0) => break,
+            Ok(n) => log.push_str(&String::from_utf8_lossy(&record[..n])),
+            // EPIPE: a record was overwritten while reading; the next read goes on.
+            Err(e) if e.raw_os_error() == Some(libc::EPIPE) => continue,
+            Err(_) => break,
+        }
+    }
+    log
+}
+
+/// One report to the host over vsock (CID 2), on a connection of its own.
+fn send_report(report: &GuestReport) -> io::Result<()> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: a socket syscall; the fd is owned by the File below from here on.
+    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is a fresh socket nothing else owns; the File closes it.
+    let mut socket = unsafe { fs::File::from_raw_fd(fd) };
+    // SAFETY: a zeroed sockaddr_vm is valid; connect reads exactly its size.
+    let rc = unsafe {
+        let mut addr: libc::sockaddr_vm = std::mem::zeroed();
+        addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        addr.svm_cid = libc::VMADDR_CID_HOST;
+        addr.svm_port = REPORT_PORT;
+        libc::connect(
+            fd,
+            (&addr as *const libc::sockaddr_vm).cast(),
+            std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    socket.write_all(&report.encode())
+}
+
+/// Swap, so a VM that fills its memory slows down instead of the OOM killer ending its
+/// processes: zram (compressed, inside the VM's own memory) first, then the swap disk the host
+/// gave it, when it has one. Neither is fatal: without them the VM runs as before.
+fn swap_on(disk: Option<&Path>) {
+    // The kernel never OOM-kills init; this says so to anything that reads the score.
+    let _ = fs::write("/proc/self/oom_score_adj", "-1000");
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let total = machined_init::proc_value(&meminfo, "MemTotal").unwrap_or(0) * 1024;
+    if Path::new("/sys/block/zram0").exists() && total > 0 {
+        let size = total / 100 * ZRAM_PERCENT;
+        match fs::write("/sys/block/zram0/disksize", size.to_string())
+            .map_err(|e| e.to_string())
+            .and_then(|()| make_swap(Path::new("/dev/zram0"), size, ZRAM_PRIORITY, false))
+        {
+            Ok(()) => say(&format!("zram swap: {} MiB", size >> 20)),
+            Err(e) => say(&format!("zram swap: {e}")),
+        }
+    }
+    if let Some(disk) = disk {
+        let name = disk.file_name().map(|n| n.to_string_lossy().into_owned());
+        let sectors = name
+            .and_then(|n| fs::read_to_string(format!("/sys/block/{n}/size")).ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        match make_swap(disk, sectors * 512, DISK_PRIORITY, true) {
+            Ok(()) => say(&format!("disk swap: {} MiB", (sectors * 512) >> 20)),
+            Err(e) => say(&format!("disk swap: {e}")),
+        }
+    }
+}
+
+fn make_swap(device: &Path, bytes: u64, priority: i32, discard: bool) -> Result<()> {
+    // SAFETY: a plain sysconf call.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let header = machined_init::swap_header(page, bytes)
+        .ok_or_else(|| format!("{} is too small for swap", device.display()))?;
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(device)
+            .map_err(|e| format!("opening {}: {e}", device.display()))?;
+        f.write_all(&header)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("writing {}: {e}", device.display()))?;
+    }
+    const SWAP_FLAG_PREFER: libc::c_int = 0x8000;
+    const SWAP_FLAG_DISCARD: libc::c_int = 0x10000;
+    let mut flags = SWAP_FLAG_PREFER | (priority & 0x7fff);
+    if discard {
+        flags |= SWAP_FLAG_DISCARD;
+    }
+    let path = cstring(path_str(device)?)?;
+    // SAFETY: a valid C string.
+    if unsafe { libc::swapon(path.as_ptr(), flags) } != 0 {
+        return Err(format!("swapon: {}", io::Error::last_os_error()));
+    }
+    Ok(())
 }
 
 fn cstring(s: &str) -> Result<CString> {
@@ -129,6 +302,7 @@ struct Disks {
     scratch: PathBuf,
     home: PathBuf,
     config: PathBuf,
+    swap: Option<PathBuf>,
 }
 
 /// The disks by their virtio serial, waiting a moment for them to appear.
@@ -154,6 +328,7 @@ fn find_disks() -> Result<Disks> {
                 scratch,
                 home,
                 config,
+                swap: take(SWAP_SERIAL),
             });
         }
         if Instant::now() > deadline {
@@ -378,9 +553,17 @@ fn start_dockerd(dockerd: &str, config: &GuestConfig) {
         .stdout(out)
         .stderr(err)
         .spawn();
-    if let Err(e) = spawned {
-        say(&format!("starting dockerd: {e}"));
-        return;
+    match spawned {
+        Err(e) => {
+            say(&format!("starting dockerd: {e}"));
+            return;
+        }
+        Ok(child) => {
+            let _ = fs::write(
+                format!("/proc/{}/oom_score_adj", child.id()),
+                DOCKERD_OOM_SCORE_ADJ,
+            );
+        }
     }
     let deadline = Instant::now() + DOCKER_TIMEOUT;
     while Instant::now() < deadline {
