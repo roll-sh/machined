@@ -509,6 +509,44 @@ impl Runtime for CloudHv {
         Ok(())
     }
 
+    /// Plugs memory in live (virtio-mem, `vm.resize`): the VMM's cgroup is raised first, and
+    /// put back when the VMM refuses. A VM can grow to what it booted with plus its hotplug
+    /// region ([`layout::HOTPLUG_FACTOR`]); a VM booted before hotplug has none.
+    async fn resize(&self, machine: Machine<'_>, memory_mb: u64) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        let api = self.api(id);
+        if self.state(id).await != Some(VmState::Running) {
+            return Err(RuntimeError::internal("no running VM to resize"));
+        }
+        let (boot, hotplug) = api.memory(API).await.map_err(RuntimeError::internal)?;
+        let want = memory_mb << 20;
+        if want > boot + hotplug {
+            return Err(RuntimeError::new(
+                machined_proto::ErrorCode::InvalidState,
+                format!(
+                    "this VM can grow to {} MiB while it runs; stop it, resize it and start it \
+                     for more",
+                    (boot + hotplug) >> 20
+                ),
+            ));
+        }
+        let dir = Path::new(CGROUP_ROOT).join(layout::cgroup(id).trim_start_matches('/'));
+        std::fs::write(
+            dir.join("memory.max"),
+            layout::memory_max_for(memory_mb).to_string(),
+        )
+        .map_err(internal("raising the VM's memory.max"))?;
+        let body = serde_json::json!({ "desired_ram": want });
+        if let Err(e) = api.put("vm.resize", Some(&body), API).await {
+            let _ = std::fs::write(
+                dir.join("memory.max"),
+                layout::memory_max(machine).to_string(),
+            );
+            return Err(RuntimeError::internal(format!("vm.resize: {e}")));
+        }
+        Ok(())
+    }
+
     /// Pause, snapshot to the checkpoints dir, end the VMM, then mark the snapshot complete.
     /// A failed snapshot resumes the VM.
     async fn checkpoint(&self, machine: Machine<'_>) -> Result<()> {

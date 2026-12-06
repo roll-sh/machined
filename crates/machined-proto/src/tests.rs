@@ -338,6 +338,16 @@ fn the_wire_matches_the_fixtures() {
         }),
     );
     check(
+        "command_resize",
+        ServerMessage::Command(Command {
+            id: "c_10".into(),
+            kind: CommandKind::Resize {
+                machine: "m_0123456789abcdefghijklmnop".into(),
+                memory_mb: 8192,
+            },
+        }),
+    );
+    check(
         "keys",
         ServerMessage::Keys {
             keys: vec![MachineKey {

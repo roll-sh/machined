@@ -186,6 +186,17 @@ impl<S: Runtime, V: Runtime> Runtime for Tiered<S, V> {
         }
     }
 
+    async fn resize(&self, machine: Machine<'_>, memory_mb: u64) -> Result<()> {
+        match (machine.spec.tier, &self.vm) {
+            (Tier::Vm, Some(vm)) => vm.resize(machine, memory_mb).await,
+            (Tier::Vm, None) => Err(RuntimeError::new(
+                machined_proto::ErrorCode::NoCapacity,
+                "this host doesn't run vm machines",
+            )),
+            (Tier::Shared, _) => self.shared.resize(machine, memory_mb).await,
+        }
+    }
+
     async fn out_of_memory(&self, machine: Machine<'_>) -> Option<String> {
         match (machine.spec.tier, &self.vm) {
             (Tier::Vm, Some(vm)) => vm.out_of_memory(machine).await,

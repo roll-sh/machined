@@ -32,6 +32,17 @@ struct Info {
     state: VmState,
 }
 
+/// `config.memory`'s `size` and `hotplug_size` from a `vm.info` body (no hotplug: 0).
+pub fn memory_of(body: &[u8]) -> Result<(u64, u64), String> {
+    let info: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("vm.info: {e}"))?;
+    let memory = &info["config"]["memory"];
+    let size = memory["size"]
+        .as_u64()
+        .ok_or("vm.info has no config.memory.size")?;
+    Ok((size, memory["hotplug_size"].as_u64().unwrap_or(0)))
+}
+
 impl Api {
     pub fn new(socket: &Path) -> Api {
         Api {
@@ -43,6 +54,13 @@ impl Api {
         let body = self.request("GET", "vm.info", None, timeout).await?;
         let info: Info = serde_json::from_slice(&body).map_err(|e| format!("vm.info: {e}"))?;
         Ok(info.state)
+    }
+
+    /// The VM's boot memory and how much more it can be given live (`vm.info`'s
+    /// `config.memory`: `size` and `hotplug_size`, bytes).
+    pub async fn memory(&self, timeout: Duration) -> Result<(u64, u64), String> {
+        let body = self.request("GET", "vm.info", None, timeout).await?;
+        memory_of(&body)
     }
 
     /// `GET /api/v1/<action>`.
@@ -188,6 +206,14 @@ mod tests {
                 .is_empty()
         );
         let e = api.put("vm.resume", None, t).await.unwrap_err();
+        assert_eq!(
+            memory_of(br#"{"config":{"memory":{"size":268435456,"hotplug_size":805306368,"hotplug_method":"VirtioMem"}},"state":"Running"}"#),
+            Ok((256 << 20, 768 << 20))
+        );
+        assert_eq!(
+            memory_of(br#"{"config":{"memory":{"size":1}}}"#),
+            Ok((1, 0))
+        );
         assert!(
             e.contains("HTTP 500") && e.contains("Error snapshotting VM"),
             "{e}"

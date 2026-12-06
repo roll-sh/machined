@@ -109,8 +109,17 @@ pub fn cgroup(id: &str) -> String {
 }
 
 pub fn memory_max(machine: Machine<'_>) -> u64 {
-    (machine.spec.size.memory_mb + VM_OVERHEAD_MIB) << 20
+    memory_max_for(machine.spec.size.memory_mb)
 }
+
+pub fn memory_max_for(memory_mb: u64) -> u64 {
+    (memory_mb + VM_OVERHEAD_MIB) << 20
+}
+
+/// How much memory a VM can be given live past what it boots with, as a multiple of that
+/// (virtio-mem): it can grow to four times its size without a restart. The guest onlines what's
+/// plugged with the auto-movable policy, which keeps movable memory within the kernel's 3:1.
+pub const HOTPLUG_FACTOR: u64 = 3;
 
 /// The guest kernel's command line: the console, no reboot loop on a panic (the VMM exits on
 /// a reset), and the network (`ip=`, which the kernel sets up itself; the resolvers land in
@@ -122,7 +131,10 @@ pub fn kernel_cmdline(net: &network::PortNet, dns: &[Ipv4Addr]) -> String {
     for resolver in dns.iter().take(2) {
         ip.push_str(&format!(":{resolver}"));
     }
-    format!("console=hvc0 quiet panic=-1 {ip}")
+    format!(
+        "console=hvc0 quiet panic=-1 memhp_default_state=online \
+         memory_hotplug.online_policy=auto-movable {ip}"
+    )
 }
 
 pub struct Boot<'a> {
@@ -175,7 +187,11 @@ pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
         "--cpus".into(),
         format!("boot={}", spec.size.vcpus),
         "--memory".into(),
-        format!("size={}M", spec.size.memory_mb),
+        format!(
+            "size={}M,hotplug_method=virtio-mem,hotplug_size={}M",
+            spec.size.memory_mb,
+            spec.size.memory_mb * HOTPLUG_FACTOR
+        ),
         "--disk".into(),
         disk(boot.rootfs_image, ROOT_SERIAL, true),
         disk(&layout.scratch_disk(id), SCRATCH_SERIAL, false),
@@ -336,7 +352,10 @@ mod tests {
             swap: true,
         });
         assert_eq!(value_after(&args, "--cpus"), "boot=2");
-        assert_eq!(value_after(&args, "--memory"), "size=4096M");
+        assert_eq!(
+            value_after(&args, "--memory"),
+            "size=4096M,hotplug_method=virtio-mem,hotplug_size=12288M"
+        );
         assert_eq!(
             value_after(&args, "--api-socket"),
             "path=/var/lib/machined/vm/m_vm/api.sock"
@@ -352,7 +371,8 @@ mod tests {
         );
         assert_eq!(
             value_after(&args, "--cmdline"),
-            "console=hvc0 quiet panic=-1 \
+            "console=hvc0 quiet panic=-1 memhp_default_state=online \
+             memory_hotplug.online_policy=auto-movable \
              ip=10.200.1.2::10.200.0.1:255.255.0.0::eth0:off:1.1.1.1:8.8.8.8"
         );
         let i = args.iter().position(|a| a == "--disk").unwrap();

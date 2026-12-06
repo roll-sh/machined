@@ -557,6 +557,13 @@ pub enum CommandKind {
     /// Cancel a move. A target discards what it received; a source whose machine is `moved`
     /// resumes it (from the cut-over checkpoint, or a cold boot). Anywhere else it's a no-op.
     Abort { machine: MachineId },
+    /// Change the machine's memory. A running machine only grows, and at once: a shared
+    /// machine's limit rises; a VM's memory is plugged in live (virtio-mem) up to four times
+    /// what it last cold-booted with (past that it's `invalid_state`: stop it, resize, start).
+    /// A stopped or failed machine takes any size at its next boot. A sleeping one is
+    /// `invalid_state` (wake it). Growing past what the host can fit is `no_capacity`. The
+    /// same size is a no-op success.
+    Resize { machine: MachineId, memory_mb: u64 },
 }
 
 /// Where a source sends a machine.
@@ -589,7 +596,8 @@ impl CommandKind {
             | CommandKind::Wake { machine }
             | CommandKind::Delete { machine }
             | CommandKind::SendTo { machine, .. }
-            | CommandKind::Abort { machine } => machine,
+            | CommandKind::Abort { machine }
+            | CommandKind::Resize { machine, .. } => machine,
             CommandKind::Prepare { spec, .. } => &spec.id,
         }
     }

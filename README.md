@@ -121,6 +121,19 @@ user: each one is a machine running `roll agent up`.
     `<vm>/vsock.sock_1024`). machined reads at most 512 bytes per connection, one at a time,
     for at most 2 s, and keeps only printable text (80 characters) of a process name. Reports
     only become warnings to the machine's owner: never placement, billing or pressure.
+- **A machine can be given more memory without a restart** (`resize`, `agent/commands.rs`):
+  - A running machine only grows. A shared machine's cgroup is raised at once (`memory.max`,
+    and its swap and `memory.high` with it). A VM boots with a virtio-mem device three times its
+    size (`hotplug_method=virtio-mem,hotplug_size=…`; the guest onlines what's plugged,
+    `memhp_default_state=online memory_hotplug.online_policy=auto-movable`), so it grows live up
+    to four times its boot size: its VMM's `memory.max` goes up first, then `vm.resize`
+    (`desired_ram`), and both go back if that fails. Past that it's `invalid_state` (stop it,
+    resize, start).
+  - A VM's growth is reserved, so the host must have it free over the pressure floor, or it's
+    `no_capacity`. A shared machine's isn't reserved, as at create.
+  - A stopped or failed machine takes any valid size (smaller too) at its next start; a
+    sleeping one is `invalid_state` (its checkpoint has its old memory). The same size is a
+    no-op. The record's `size` is the new one.
 - **CPU: no machine starves its neighbours.** Every machine's cgroup has `cpu.max` of its vCPUs
   (a VM's VMM a quarter CPU more, for its I/O threads), so one pegging its vCPUs gets exactly
   them. `cpu.weight` is 100 per vCPU for a shared machine and 200 for a VM's: under contention
@@ -148,7 +161,8 @@ user: each one is a machine running `roll agent up`.
     size=<memory_mb>M`, virtio disks the guest finds by serial (never by order: rootfs, home,
     scratch, config and its swap disk), a virtio-net on the machine's TAP, vsock (CID 3) for
     its memory reports, the console to a file in the state dir, and
-    `--guest-reset-action exit-vmm`. The VMM runs in its own session (it outlives a machined
+    `--guest-reset-action exit-vmm`. The memory line also has `hotplug_method=virtio-mem` and
+    `hotplug_size` of three times the memory, for `resize`. The VMM runs in its own session (it outlives a machined
     restart, which finds it again by its API socket) and in cgroup `/machined/<id>` with
     `memory.max` = memory + 160 MiB, entered before it allocates guest memory. Usage is that
     cgroup's `memory.current` (guest memory the VM touched plus the VMM's own) and `cpu.stat`.
@@ -381,7 +395,10 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   swaps to its limit, is stalled on memory (PSI `full avg10`: 15 % at 28 s, 36 % at 39 s, 53 %
   at 58 s), so usage says `thrashing` (machined runs with `--thrash-after-secs 10` here), and
   the host's OOM killer ends the sandbox at about 60 s: the record is `stopped`, cause `oom`,
-  error `out_of_memory`, in the same pass. It starts again.
+  error `out_of_memory`, in the same pass. It starts again. Then resize: a 128 MiB machine is
+  resized to 512 MiB while running (its `memory.max` reads 512 MiB) and then allocates 256 MiB:
+  it does in 28 s, with no swap and no OOM, and keeps running. (What the machine's own
+  `/proc/meminfo` shows after a resize wasn't checked.)
 - Memory: `--pressure-available-mb` (1024), `--thrash-after-secs` (60). The installer's
   `--swap-gb` (default half the memory, at most 64; 0 for none).
 - Moves: `--zfs-root <pool>/m`, `--private-addr <ip>` (the move listener's address, which also
@@ -479,6 +496,12 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   - A VM's swap zvol is in its dataset, so replication sends what it swapped too; a swap
     dataset of its own, never replicated, would save that traffic.
   - The VM e2e's out-of-memory case (`scripts/e2e-vm.sh`) hasn't run: no KVM here.
+  - A VM's live resize hasn't run: no KVM here. Not known yet: that the pinned guest kernel
+    onlines virtio-mem memory as the command line asks, and how a VM resized with virtio-mem
+    snapshots, restores and moves (a restore should keep the plugged size; a cold boot
+    elsewhere boots at the new size, which is the spec's).
+  - A VM's growth past four times its boot size needs a restart; a larger hotplug region costs
+    the VMM a little memory for page tables per VM.
 - Memory:
   - The installer's host swap hasn't run on a real host: its swap file and the unit's
     dm-crypt, `mkswap` and `swapon` steps ran in a privileged Ubuntu 24.04 container (systemd

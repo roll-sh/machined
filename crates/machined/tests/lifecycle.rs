@@ -292,3 +292,65 @@ async fn usage_says_when_a_machine_is_throttled_swapping_or_thrashing() {
         "only once it lasted"
     );
 }
+
+#[tokio::test]
+async fn a_running_machine_grows_its_memory_live_and_a_stopped_one_takes_any_size() {
+    let mut cp = ControlPlane::start().await;
+    let mut host = Host::new(&cp);
+    host.start();
+    let mut link = cp.next_link().await;
+    link.hello().await;
+    link.run("c_1", create("m_a")).await;
+    let mut vm = spec("m_vm");
+    vm.tier = Tier::Vm;
+    link.run("c_2", CommandKind::Create { spec: Box::new(vm) })
+        .await;
+    let resize = |m: &str, memory_mb| CommandKind::Resize {
+        machine: m.into(),
+        memory_mb,
+    };
+    let refused = |reply: &machined_proto::Reply| match &reply.outcome {
+        Outcome::Error { error } => error.clone(),
+        o => panic!("expected a refusal: {o:?}"),
+    };
+
+    // Running: it grows now, and the record says its new size.
+    let grown = link.run("c_3", resize("m_a", 2048)).await;
+    assert_eq!(ok_record(&grown).size.memory_mb, 2048);
+    assert_eq!(host.runtime.resized("m_a"), Some(2048));
+    // It only grows while it runs.
+    let shrink = link.run("c_4", resize("m_a", 256)).await;
+    assert_eq!(refused(&shrink).code, ErrorCode::InvalidState);
+    // A VM's memory is reserved: more than the host can fit is no_capacity, nothing plugged.
+    let huge = link.run("c_5", resize("m_vm", 64 << 10)).await;
+    assert_eq!(refused(&huge).code, ErrorCode::NoCapacity);
+    assert_eq!(host.runtime.resized("m_vm"), None);
+
+    // Stopped: any size, for its next boot; the runtime isn't asked.
+    link.run(
+        "c_6",
+        CommandKind::Stop {
+            machine: "m_a".into(),
+        },
+    )
+    .await;
+    let calls = host.runtime.calls(Op::Resize);
+    let smaller = link.run("c_7", resize("m_a", 256)).await;
+    assert_eq!(ok_record(&smaller).size.memory_mb, 256);
+    assert_eq!(host.runtime.calls(Op::Resize), calls);
+    let started = link
+        .run(
+            "c_8",
+            CommandKind::Start {
+                machine: "m_a".into(),
+                env: None,
+            },
+        )
+        .await;
+    assert_eq!(ok_record(&started).size.memory_mb, 256);
+    assert_eq!(
+        host.runtime.resized("m_a"),
+        None,
+        "a cold boot at its new size"
+    );
+}

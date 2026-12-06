@@ -26,6 +26,7 @@ pub enum Op {
     RestoreImage,
     MigrateSend,
     MigrateReceive,
+    Resize,
 }
 
 /// Each fake machine's memory, as its images hold it.
@@ -35,6 +36,8 @@ const MAX_MIGRATION: u64 = 64 << 20;
 
 #[derive(Clone, Debug, Default)]
 struct FakeMachine {
+    /// Its memory after a live resize.
+    memory_mb: Option<u64>,
     running: bool,
     checkpoint: bool,
     broken_checkpoint: bool,
@@ -126,6 +129,11 @@ impl Fake {
         }
     }
 
+    /// A running machine's memory after a live resize, if it had one.
+    pub fn resized(&self, id: &str) -> Option<u64> {
+        self.lock().machines.get(id).and_then(|m| m.memory_mb)
+    }
+
     pub fn set_memory(&self, id: &str, bytes: u64) {
         if let Some(m) = self.lock().machines.get_mut(id) {
             m.memory_bytes = bytes;
@@ -208,6 +216,7 @@ impl Fake {
         m.running = true;
         m.oom = false;
         m.signals = None;
+        m.memory_mb = None;
         if m.memory_bytes == 0 {
             m.memory_bytes = DEFAULT_MACHINE_MEMORY;
         }
@@ -316,6 +325,17 @@ impl Runtime for Fake {
         if let Some(m) = state.machines.get_mut(&machine.spec.id) {
             m.running = false;
         }
+        Ok(())
+    }
+
+    async fn resize(&self, machine: Machine<'_>, memory_mb: u64) -> Result<()> {
+        let mut state = self.enter(Op::Resize)?;
+        let m = state
+            .machines
+            .get_mut(&machine.spec.id)
+            .filter(|m| m.running)
+            .ok_or_else(|| RuntimeError::internal("no running machine to resize"))?;
+        m.memory_mb = Some(memory_mb);
         Ok(())
     }
 

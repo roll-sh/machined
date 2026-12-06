@@ -247,12 +247,22 @@ impl Gvisor {
     /// limit, swap when the host has some, and its CPU weight (`crate::memory`). runsc makes
     /// the cgroup at `create` (or `restore`), before the sandbox runs the machine's processes.
     fn tune(&self, machine: Machine<'_>) {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let tuning = crate::memory::shared(machine.spec.size, crate::memory::host_swap(&meminfo));
-        let dir = crate::memory::cgroup_dir(&Self::cgroup(&machine.spec.id));
-        if let Err(e) = crate::memory::apply(&dir, &tuning) {
+        if let Err(e) = Self::tune_to(&machine.spec.id, machine.spec.size) {
             warn!(machine = %machine.spec.id, error = %e, "tuning the machine's cgroup");
         }
+    }
+
+    /// The machine's cgroup for `size`: `memory.max` first (so `memory.high` is never above
+    /// it), then the rest of [`crate::memory::shared`].
+    fn tune_to(id: &str, size: machined_proto::Size) -> std::io::Result<()> {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let tuning = crate::memory::shared(size, crate::memory::host_swap(&meminfo));
+        let dir = crate::memory::cgroup_dir(&Self::cgroup(id));
+        std::fs::write(
+            dir.join("memory.max"),
+            crate::memory::memory_limit(size).to_string(),
+        )?;
+        crate::memory::apply(&dir, &tuning)
     }
 
     /// Kills and forgets the sandbox, if there is one.
@@ -478,6 +488,16 @@ impl Runtime for Gvisor {
     /// At its limit the host's OOM killer ends the whole sandbox (gVisor kills nothing inside
     /// first); the cgroup counts it until the sandbox is removed, and it's made afresh at
     /// every boot.
+    /// A sandbox's memory is its cgroup's limit, so growing it is raising that. (The sentry's
+    /// own idea of the total, `/proc/meminfo` inside, stays what it booted with until a cold
+    /// boot.)
+    async fn resize(&self, machine: Machine<'_>, memory_mb: u64) -> Result<()> {
+        let mut size = machine.spec.size;
+        size.memory_mb = memory_mb;
+        Self::tune_to(&machine.spec.id, size)
+            .map_err(|e| RuntimeError::internal(format!("raising the machine's memory limit: {e}")))
+    }
+
     async fn out_of_memory(&self, machine: Machine<'_>) -> Option<String> {
         let dir = crate::memory::cgroup_dir(&Self::cgroup(&machine.spec.id));
         let signals = crate::memory::signals(&dir)?;

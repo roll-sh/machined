@@ -26,6 +26,7 @@ pub(super) fn op_name(kind: &CommandKind) -> &'static str {
         CommandKind::Prepare { .. } => "prepare",
         CommandKind::SendTo { .. } => "send_to",
         CommandKind::Abort { .. } => "abort",
+        CommandKind::Resize { .. } => "resize",
     }
 }
 
@@ -90,6 +91,7 @@ impl<R: Runtime> Agent<R> {
             CommandKind::Wake { .. } => (self.wake(m).await, None),
             CommandKind::Delete { .. } => (self.delete(m).await, None),
             CommandKind::Abort { .. } => (self.abort(m).await, None),
+            CommandKind::Resize { memory_mb, .. } => (self.resize(m, memory_mb).await, None),
             CommandKind::SendTo {
                 target,
                 deadline_secs,
@@ -310,6 +312,59 @@ impl<R: Runtime> Agent<R> {
         let result = self.runtime.start(m.machine()).await;
         self.finish_op(m, result, MachineState::Running, Some(WakeKind::ColdBoot))
             .await
+    }
+
+    /// More memory for a running machine now (a VM's plugged in live), any size for a stopped
+    /// one at its next boot.
+    async fn resize(&self, mut m: Stored, memory_mb: u64) -> Done {
+        let was = m.spec.size.memory_mb;
+        if memory_mb == was {
+            return unchanged(m);
+        }
+        let mut size = m.spec.size;
+        size.memory_mb = memory_mb;
+        if let Err(e) = (MachineSpec {
+            size,
+            ..m.spec.clone()
+        })
+        .validate()
+        {
+            return refuse(ErrorCode::InvalidSpec, e);
+        }
+        match m.record.state {
+            MachineState::Stopped | MachineState::Failed => {}
+            MachineState::Running => {
+                if memory_mb < was {
+                    return refuse(
+                        ErrorCode::InvalidState,
+                        "a running machine's memory only grows; stop it to make it smaller",
+                    );
+                }
+                // A VM's memory is reserved: the growth must fit above the host's floor.
+                if m.spec.tier == Tier::Vm {
+                    let host = self.runtime.host().await;
+                    let more = (memory_mb - was) << 20;
+                    if host.memory_available_bytes < self.config.pressure_available_bytes + more {
+                        return refuse(
+                            ErrorCode::NoCapacity,
+                            format!(
+                                "the host can't fit {} MiB more ({} MiB available)",
+                                memory_mb - was,
+                                host.memory_available_bytes >> 20
+                            ),
+                        );
+                    }
+                }
+                if let Err(e) = self.runtime.resize(m.machine(), memory_mb).await {
+                    return (Change::Unchanged(Some(m.record)), Err(e.into()));
+                }
+            }
+            _ => return invalid(&m, "resize"),
+        }
+        info!(machine = %m.spec.id, from_mib = was, to_mib = memory_mb, "resized");
+        m.spec.size.memory_mb = memory_mb;
+        m.record.size.memory_mb = memory_mb;
+        (Change::Put(Box::new(m)), Ok(()))
     }
 
     async fn delete(&self, m: Stored) -> Done {

@@ -185,6 +185,22 @@ pub trait Runtime: Send + Sync + 'static {
         async { false }
     }
 
+    /// Gives a running machine `memory_mb` of memory now (only ever more). The spec still has
+    /// its old size.
+    fn resize(
+        &self,
+        machine: Machine<'_>,
+        memory_mb: u64,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (machine, memory_mb);
+        async {
+            Err(RuntimeError::new(
+                machined_proto::ErrorCode::InvalidState,
+                "this runtime can't resize a running machine",
+            ))
+        }
+    }
+
     /// Why a machine that stopped on its own did, when it was the OOM killer: a message for
     /// its owner. Asked before the machine's sandbox or VMM is cleaned up.
     fn out_of_memory(&self, machine: Machine<'_>) -> impl Future<Output = Option<String>> + Send {

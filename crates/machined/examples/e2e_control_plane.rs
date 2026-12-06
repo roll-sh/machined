@@ -266,7 +266,8 @@ impl Run {
         expect(!home.exists(), "delete: the home disk is erased")?;
 
         self.network(image).await?;
-        self.out_of_memory(image).await
+        self.out_of_memory(image).await?;
+        self.resize(image).await
     }
 
     /// A process that allocates twice its machine's memory: the machine is throttled at
@@ -424,6 +425,93 @@ impl Run {
             CommandKind::Delete {
                 machine: OOM.into(),
             },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A 128 MiB machine grown to 512 MiB while it runs, then allocating 256 MiB: it keeps
+    /// running (at 128 MiB it would have been ended, as `out_of_memory` shows).
+    async fn resize(&mut self, image: &str) -> Result<(), String> {
+        const ID: &str = "m_e2eresize0000000000000000";
+        let spec = MachineSpec {
+            id: ID.into(),
+            image: image.into(),
+            size: Size {
+                vcpus: 1,
+                memory_mb: 128,
+                disk_gb: 1,
+            },
+            tier: machined_proto::Tier::Shared,
+            env: Env::default(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "while [ ! -f \"$HOME/go\" ]; do sleep 1; done; \
+                 x=$(head -c 268435456 /dev/zero | tr '\\000' a); echo ${#x} > \"$HOME/allocated\"; \
+                 sleep 1000"
+                    .into(),
+            ],
+            home: "/home/roll".into(),
+            metadata: Default::default(),
+            network: NetworkPolicy::None,
+            address: None,
+            generation: 0,
+        };
+        let record = self
+            .command(
+                "c_resize_create",
+                CommandKind::Create {
+                    spec: Box::new(spec),
+                },
+            )
+            .await?
+            .ok_or("no record")?;
+        expect(record.state == MachineState::Running, "resize: running")?;
+        let record = self
+            .command(
+                "c_resize",
+                CommandKind::Resize {
+                    machine: ID.into(),
+                    memory_mb: 512,
+                },
+            )
+            .await?
+            .ok_or("no record")?;
+        expect(
+            record.size.memory_mb == 512,
+            "resize: the record says 512 MiB",
+        )?;
+        let cgroup = Path::new("/sys/fs/cgroup/machined").join(ID);
+        let max = std::fs::read_to_string(cgroup.join("memory.max")).unwrap_or_default();
+        println!("control plane: resize: memory.max {}", max.trim());
+        expect(
+            max.trim() == (512u64 << 20).to_string(),
+            "resize: memory.max is 512 MiB",
+        )?;
+        expect(exec(ID, &["touch", "/home/roll/go"]).await, "resize: go")?;
+        let started = std::time::Instant::now();
+        loop {
+            if exec(ID, &["test", "-s", "/home/roll/allocated"]).await {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(120) {
+                return Err("resize: the 256 MiB allocation never finished".into());
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        println!(
+            "control plane: resize: allocated 256 MiB after {}s",
+            started.elapsed().as_secs()
+        );
+        // Still running: no record saying otherwise came, and the sandbox answers.
+        expect(
+            exec(ID, &["true"]).await,
+            "resize: still running after 256 MiB",
+        )?;
+        self.command(
+            "c_resize_delete",
+            CommandKind::Delete { machine: ID.into() },
         )
         .await?;
         Ok(())
