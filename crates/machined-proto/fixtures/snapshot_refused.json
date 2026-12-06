@@ -1,0 +1,10 @@
+{
+  "type": "snapshot_ack",
+  "machine": "m_0123456789abcdefghijklmnop",
+  "seq": 44,
+  "kept": false,
+  "gone": [
+    "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e"
+  ],
+  "reason": "a pack it reads was deleted"
+}

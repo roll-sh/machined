@@ -1,0 +1,13 @@
+{
+  "type": "pack_urls",
+  "machine": "m_0123456789abcdefghijklmnop",
+  "urls": [
+    {
+      "pack": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+      "url": "https://r2.example/get?sig=w"
+    }
+  ],
+  "missing": [
+    "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+  ]
+}

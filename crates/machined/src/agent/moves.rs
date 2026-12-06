@@ -39,6 +39,26 @@ enum Failure {
     InDoubt(String),
 }
 
+/// What reaches a moved machine's fleet address here goes on to the target until the fleet's
+/// routes switch: a client's packets sent in between (its ACKs among them) aren't dropped, so
+/// its connections don't stall waiting for retransmits. A cut-over sets it before the target
+/// starts the machine (nothing runs here by then); every move sets it again once it's done.
+async fn forward_to_target(m: &Stored, target: &str) {
+    let Some(addr) = crate::network::fleet_addr(m.machine()) else {
+        return;
+    };
+    let via = match target.parse::<std::net::SocketAddr>() {
+        Ok(std::net::SocketAddr::V4(a)) => *a.ip(),
+        _ => {
+            warn!(machine = %m.spec.id, addr = %target, "a move's target isn't an IPv4 address; not forwarding to it");
+            return;
+        }
+    };
+    if let Err(e) = crate::network::forward(addr, via).await {
+        warn!(machine = %m.spec.id, error = %e, "forwarding a moved machine's address to its target");
+    }
+}
+
 fn ms(d: Duration) -> u64 {
     d.as_millis() as u64
 }
@@ -75,7 +95,7 @@ impl<R: Runtime> Agent<R> {
             return (
                 refuse(
                     ErrorCode::InvalidState,
-                    "this host's disks aren't ZFS datasets: it can't move machines",
+                    "this host's disks aren't lazy volumes: it can't move machines",
                 ),
                 report,
             );
@@ -125,6 +145,7 @@ impl<R: Runtime> Agent<R> {
         let failure = match outcome {
             Ok(()) => {
                 info!(machine = %m.spec.id, to = %target.host_id, "moved");
+                forward_to_target(&m, &target.addr).await;
                 m.record.state = MachineState::Moved;
                 m.record.error = None;
                 let _ = std::fs::remove_dir_all(dir.join("base"));
@@ -288,12 +309,15 @@ impl<R: Runtime> Agent<R> {
                 memory >> 20
             ));
         }
+        // Snapshot numbers go on past every one used: kept, or taken here and not (yet) kept.
+        let used = self.storage.disks(id).map_or(0, |d| d.seq());
         let seq = self
             .shared()
             .store
-            .chain(id)
+            .kept(id)
             .map_err(|e| e.to_string())?
-            .seq;
+            .seq
+            .max(used);
         wire::control(&mut wr, &Control::Chain { seq })
             .await
             .map_err(io_err)?;
@@ -320,7 +344,7 @@ impl<R: Runtime> Agent<R> {
         report.catch_up_ms = ms(catch_up.elapsed());
 
         match (m.record.state, m.spec.tier) {
-            // Nothing runs: the disk (a sleeping one's checkpoint dataset too) is whole already.
+            // Nothing runs: the volumes (a sleeping one's checkpoint volume too) are whole already.
             (MachineState::Sleeping | MachineState::Stopped, _) => {
                 report.base = MoveBase::Disk;
                 committed.store(true, Ordering::SeqCst);
@@ -333,7 +357,16 @@ impl<R: Runtime> Agent<R> {
             }
             (_, Tier::Shared) => {
                 self.cut_over(
-                    m, deadline, dir, report, committed, &theirs, disk_free, &mut rd, &mut wr,
+                    m,
+                    &target.addr,
+                    deadline,
+                    dir,
+                    report,
+                    committed,
+                    &theirs,
+                    disk_free,
+                    &mut rd,
+                    &mut wr,
                 )
                 .await
             }
@@ -422,6 +455,7 @@ impl<R: Runtime> Agent<R> {
     async fn cut_over<Rd, Wr>(
         &self,
         m: &Stored,
+        target: &str,
         deadline: Instant,
         dir: &Path,
         report: &mut MoveReport,
@@ -484,6 +518,7 @@ impl<R: Runtime> Agent<R> {
             .await
             .map_err(io_err)?;
         committed.store(true, Ordering::SeqCst);
+        forward_to_target(m, target).await;
         wire::control(wr, &Control::Start).await.map_err(io_err)?;
         expect_started(rd).await?;
         report.pause_ms = ms(pause.elapsed());

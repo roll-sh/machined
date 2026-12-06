@@ -22,10 +22,10 @@
     "updated_at": "2026-12-05T10:00:00Z"
   },
   "fetched": {
-    "objects": 2,
-    "bytes": 3221225472,
-    "parallel": 8,
-    "fetch_ms": 4200,
-    "total_ms": 4800
+    "objects": 3,
+    "bytes": 98304,
+    "stored_bytes": 6442450944,
+    "fetch_ms": 140,
+    "total_ms": 610
   }
 }

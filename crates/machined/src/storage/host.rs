@@ -1,0 +1,561 @@
+//! Where a host's runtimes find machines' lazy volumes (Linux): each volume an NBD device served
+//! by machined ([`machined_lazy::nbd`]), formatted ext4 by the host where the host reads it.
+//!
+//! - shared (gVisor): `home` at `<data>/machines/<id>/home`, `upper` (runsc's overlay) at
+//!   `<data>/machines/<id>/overlay`, `ckpt` at `<data>/checkpoints/<id>`;
+//! - vm (Cloud Hypervisor): `home.ext4`, `scratch.ext4` and `swap.img` in the machine's dir are
+//!   links to the devices (the host formats home; the guest formats scratch and swap at each
+//!   cold boot), `ckpt` mounted at `<data>/checkpoints/<id>`.
+//!
+//! Filesystems are mounted with `discard`: what a machine deletes becomes holes, which are
+//! stored nowhere. A machine's own directory (what it wrote since its snapshot, and the
+//! volumes' state) is `<data>/lazy/m/<id>`; with a ZFS root it's an encrypted dataset of its
+//! own (AES-256-GCM, its raw key fed on stdin, never on disk), so the host keeps nothing of a
+//! machine readable without the key. `devices.json` there names the devices it's served on, so
+//! a restarted machined serves the same devices again (the kernel holds their I/O meanwhile,
+//! up to `machined_lazy::nbd::linux::DEAD_CONN_SECS`).
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use std::path::PathBuf;
+
+use machined_proto::Tier;
+
+use crate::runtime::Machine;
+
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub data_dir: PathBuf,
+    /// The parent of machines' encrypted datasets (`fleet/m`), made by the installer with
+    /// `mountpoint=none`. Without one, machines' directories are plain.
+    pub zfs_root: Option<String>,
+}
+
+impl Layout {
+    pub fn dir(&self, id: &str) -> PathBuf {
+        self.data_dir.join("lazy").join("m").join(id)
+    }
+
+    pub fn dataset(&self, id: &str) -> Option<String> {
+        self.zfs_root.as_ref().map(|root| format!("{root}/{id}"))
+    }
+
+    /// The volumes mounted on the host, and where.
+    pub fn mounts(&self, machine: Machine<'_>) -> Vec<(&'static str, PathBuf)> {
+        let id = machine.spec.id.as_str();
+        let dir = self.data_dir.join("machines").join(id);
+        let mut mounts = Vec::new();
+        if machine.spec.tier == Tier::Shared {
+            mounts.push(("home", dir.join("home")));
+            mounts.push(("upper", dir.join("overlay")));
+        }
+        mounts.push(("ckpt", self.data_dir.join("checkpoints").join(id)));
+        mounts
+    }
+
+    /// A VM's links to its devices, by volume.
+    pub fn links(&self, machine: Machine<'_>) -> Vec<(&'static str, PathBuf)> {
+        if machine.spec.tier != Tier::Vm {
+            return Vec::new();
+        }
+        let dir = self.data_dir.join("machines").join(&machine.spec.id);
+        vec![
+            ("home", dir.join("home.ext4")),
+            ("upper", dir.join("scratch.ext4")),
+            ("swap", dir.join("swap.img")),
+        ]
+    }
+
+    /// The volumes the host formats on a new machine.
+    pub fn formatted(&self, machine: Machine<'_>) -> Vec<&'static str> {
+        match machine.spec.tier {
+            Tier::Shared => vec!["home", "upper", "ckpt"],
+            Tier::Vm => vec!["home", "ckpt"],
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::HostMount;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use machined_lazy::Disks;
+    use machined_lazy::nbd::{self, Attached};
+    use serde::{Deserialize, Serialize};
+    use tokio::io::AsyncWriteExt;
+    use tokio::process::Command;
+    use tracing::{info, warn};
+
+    use super::Layout;
+    use crate::bundle::{GID, UID};
+    use crate::keys::DiskKey;
+    use crate::runtime::{Machine, Result, RuntimeError};
+    use crate::storage::lazy::Mount;
+    use crate::storage::{BoxFuture, safe_name};
+
+    pub struct HostMount {
+        layout: Layout,
+        /// The runtime that serves the devices (and nothing else that could block).
+        io: tokio::runtime::Handle,
+        /// Each machine's devices while they're served.
+        attached: Mutex<HashMap<String, Vec<Attached>>>,
+    }
+
+    /// `devices.json`: the devices a machine's volumes are served on, this boot.
+    #[derive(Serialize, Deserialize)]
+    struct Devices {
+        boot: String,
+        devices: Vec<(String, u32)>,
+    }
+
+    fn internal(message: impl Into<String>) -> RuntimeError {
+        RuntimeError::internal(message)
+    }
+
+    fn check(id: &str) -> Result<()> {
+        if safe_name(id) {
+            Ok(())
+        } else {
+            Err(internal(format!("{id:?} isn't a usable machine id")))
+        }
+    }
+
+    /// Runs `cmd <args>`, feeding `stdin` (a key) when given. Errors carry its stderr, which
+    /// never holds the key.
+    async fn run(cmd: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<String> {
+        let mut c = Command::new(cmd);
+        c.args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .kill_on_drop(true);
+        let mut child = c
+            .spawn()
+            .map_err(|e| internal(format!("running {cmd}: {e}")))?;
+        if let (Some(bytes), Some(mut input)) = (stdin, child.stdin.take()) {
+            input
+                .write_all(bytes)
+                .await
+                .map_err(|e| internal(format!("{cmd}'s stdin: {e}")))?;
+        }
+        let out = child
+            .wait_with_output()
+            .await
+            .map_err(|e| internal(format!("running {cmd}: {e}")))?;
+        if !out.status.success() {
+            let op = args.first().copied().unwrap_or("");
+            return Err(internal(format!(
+                "{cmd} {op}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    async fn zfs_get(property: &str, dataset: &str) -> Result<String> {
+        Ok(run(
+            "zfs",
+            &["get", "-H", "-p", "-o", "value", property, dataset],
+            None,
+        )
+        .await?
+        .trim()
+        .to_string())
+    }
+
+    /// Whether `path` is a mount point now.
+    /// `syncfs` on each of the machine's mounted volumes (a shared machine's), and `fsync` on
+    /// each device a VM opens: everything written so far reaches the volumes.
+    fn sync_volumes(data: &Path, id: &str) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let dir = data.join("machines").join(id);
+        for path in [
+            dir.join("home"),
+            dir.join("overlay"),
+            data.join("checkpoints").join(id),
+        ] {
+            if !mounted(&path) {
+                continue;
+            }
+            let f = std::fs::File::open(&path)
+                .map_err(|e| internal(format!("opening {}: {e}", path.display())))?;
+            // SAFETY: syncfs takes a file descriptor we own for the call's duration.
+            if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
+                let e = std::io::Error::last_os_error();
+                return Err(internal(format!("syncing {}: {e}", path.display())));
+            }
+        }
+        for link in ["home.ext4", "scratch.ext4", "swap.img"] {
+            let path = dir.join(link);
+            if std::fs::symlink_metadata(&path).is_err() {
+                continue;
+            }
+            let f = std::fs::File::open(&path)
+                .map_err(|e| internal(format!("opening {}: {e}", path.display())))?;
+            f.sync_all()
+                .map_err(|e| internal(format!("syncing {}: {e}", path.display())))?;
+        }
+        Ok(())
+    }
+
+    fn mounted(path: &Path) -> bool {
+        let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return false;
+        };
+        let want = path.to_string_lossy();
+        info.lines()
+            .filter_map(|l| l.split(' ').nth(4))
+            .any(|m| m == want)
+    }
+
+    async fn mkfs(device: &Path, home: bool) -> Result<()> {
+        let mut extended = "lazy_itable_init=1,lazy_journal_init=1,nodiscard".to_string();
+        if home {
+            extended = format!("root_owner={UID}:{GID},{extended}");
+        }
+        let device = device.to_string_lossy();
+        run(
+            "mkfs.ext4",
+            &["-q", "-F", "-m", "0", "-E", &extended, &device],
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
+    impl HostMount {
+        /// Checks the ZFS root exists, when there's one.
+        pub async fn new(layout: Layout, io: tokio::runtime::Handle) -> anyhow::Result<HostMount> {
+            if let Some(root) = &layout.zfs_root {
+                run("zfs", &["list", "-H", root], None)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("the ZFS root {root}: {e}"))?;
+                info!(%root, "machines' own data is in encrypted ZFS datasets");
+            }
+            std::fs::create_dir_all(layout.data_dir.join("lazy").join("m"))?;
+            Ok(HostMount {
+                layout,
+                io,
+                attached: Mutex::default(),
+            })
+        }
+
+        fn devices_file(&self, id: &str) -> PathBuf {
+            self.layout.dir(id).join("devices.json")
+        }
+
+        /// The devices a previous machined served the volumes on, this boot.
+        fn previous(&self, id: &str) -> HashMap<String, u32> {
+            let Ok(bytes) = std::fs::read(self.devices_file(id)) else {
+                return HashMap::new();
+            };
+            match serde_json::from_slice::<Devices>(&bytes) {
+                Ok(d) if d.boot == machined_lazy::volume::boot_id() => {
+                    d.devices.into_iter().collect()
+                }
+                _ => HashMap::new(),
+            }
+        }
+
+        async fn unmount(&self, path: &Path) -> Result<()> {
+            if mounted(path) {
+                run("umount", &[&path.to_string_lossy()], None).await?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Mount for HostMount {
+        fn open_dir<'a>(&'a self, id: &'a str, key: &'a DiskKey) -> BoxFuture<'a, Result<PathBuf>> {
+            Box::pin(async move {
+                check(id)?;
+                let dir = self.layout.dir(id);
+                let Some(ds) = self.layout.dataset(id) else {
+                    std::fs::create_dir_all(&dir).map_err(|e| internal(e.to_string()))?;
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|e| internal(e.to_string()))?;
+                    return Ok(dir);
+                };
+                let path = dir.to_string_lossy().into_owned();
+                if zfs_get("type", &ds).await.is_err() {
+                    run(
+                        "zfs",
+                        &[
+                            "create",
+                            "-o",
+                            "encryption=aes-256-gcm",
+                            "-o",
+                            "keyformat=raw",
+                            "-o",
+                            "keylocation=prompt",
+                            "-o",
+                            "compression=zstd",
+                            "-o",
+                            "canmount=noauto",
+                            "-o",
+                            &format!("mountpoint={path}"),
+                            &ds,
+                        ],
+                        Some(key.bytes()),
+                    )
+                    .await?;
+                } else if zfs_get("keystatus", &ds).await? != "available" {
+                    run("zfs", &["load-key", "-L", "prompt", &ds], Some(key.bytes())).await?;
+                }
+                if zfs_get("mounted", &ds).await? != "yes" {
+                    std::fs::create_dir_all(&dir).map_err(|e| internal(e.to_string()))?;
+                    run("zfs", &["mount", &ds], None).await?;
+                }
+                Ok(dir)
+            })
+        }
+
+        fn has_dir<'a>(&'a self, id: &'a str) -> BoxFuture<'a, bool> {
+            Box::pin(async move {
+                match self.layout.dataset(id) {
+                    Some(ds) if safe_name(id) => zfs_get("type", &ds).await.is_ok(),
+                    _ => Disks::exists(&self.layout.dir(id)),
+                }
+            })
+        }
+
+        fn remove_dir<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                check(id)?;
+                let dir = self.layout.dir(id);
+                if let Some(ds) = self.layout.dataset(id)
+                    && zfs_get("type", &ds).await.is_ok()
+                {
+                    run("zfs", &["destroy", "-r", "-f", &ds], None).await?;
+                }
+                match std::fs::remove_dir_all(&dir) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        Err(internal(format!("erasing {}: {e}", dir.display())))
+                    }
+                    _ => Ok(()),
+                }
+            })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            machine: Machine<'a>,
+            disks: Arc<Disks>,
+            fresh: bool,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let id = machine.spec.id.as_str();
+                check(id)?;
+                if self
+                    .attached
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(id)
+                {
+                    return Ok(());
+                }
+                let previous = self.previous(id);
+                let mut served = Vec::new();
+                let mut devices = HashMap::new();
+                for v in &disks.volumes {
+                    let again = previous.get(&v.name).filter(|i| {
+                        Path::new(&format!("/sys/block/nbd{i}/pid")).exists()
+                            || Path::new(&format!("/sys/block/nbd{i}/size")).exists()
+                                && mounted_device(**i)
+                    });
+                    let a = match again {
+                        Some(&i) => nbd::reattach(i, v.clone(), &self.io),
+                        None => nbd::attach(v.clone(), &self.io),
+                    };
+                    let a = match a {
+                        Ok(a) => a,
+                        Err(e) => {
+                            for a in served {
+                                drop_device(a).await;
+                            }
+                            return Err(internal(format!("serving {}: {e}", v.name)));
+                        }
+                    };
+                    devices.insert(v.name.clone(), a.index);
+                    served.push(a);
+                }
+                let record = Devices {
+                    boot: machined_lazy::volume::boot_id(),
+                    devices: devices.iter().map(|(n, i)| (n.clone(), *i)).collect(),
+                };
+                let device = |name: &str| {
+                    devices
+                        .get(name)
+                        .map(|i| PathBuf::from(format!("/dev/nbd{i}")))
+                        .ok_or_else(|| internal(format!("no {name} volume")))
+                };
+                let result: Result<()> = async {
+                    std::fs::write(
+                        self.devices_file(id),
+                        serde_json::to_vec(&record).map_err(|e| internal(e.to_string()))?,
+                    )
+                    .map_err(|e| internal(e.to_string()))?;
+                    if fresh {
+                        for name in self.layout.formatted(machine) {
+                            mkfs(&device(name)?, name == "home").await?;
+                        }
+                    }
+                    for (name, path) in self.layout.mounts(machine) {
+                        if mounted(&path) {
+                            continue;
+                        }
+                        std::fs::create_dir_all(&path).map_err(|e| internal(e.to_string()))?;
+                        let dev = device(name)?;
+                        run(
+                            "mount",
+                            &[
+                                "-t",
+                                "ext4",
+                                "-o",
+                                "noatime,discard",
+                                &dev.to_string_lossy(),
+                                &path.to_string_lossy(),
+                            ],
+                            None,
+                        )
+                        .await?;
+                    }
+                    for (name, link) in self.layout.links(machine) {
+                        let dev = device(name)?;
+                        if let Some(dir) = link.parent() {
+                            std::fs::create_dir_all(dir).map_err(|e| internal(e.to_string()))?;
+                        }
+                        let _ = std::fs::remove_file(&link);
+                        std::os::unix::fs::symlink(&dev, &link)
+                            .map_err(|e| internal(format!("linking {}: {e}", link.display())))?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = result {
+                    for (_, path) in self.layout.mounts(machine) {
+                        let _ = self.unmount(&path).await;
+                    }
+                    for a in served {
+                        drop_device(a).await;
+                    }
+                    let _ = std::fs::remove_file(self.devices_file(id));
+                    return Err(e);
+                }
+                self.attached
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.to_string(), served);
+                Ok(())
+            })
+        }
+
+        fn sync<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                check(id)?;
+                let data = self.layout.data_dir.clone();
+                let id = id.to_string();
+                // Blocking syscalls the kernel answers by writing to our own NBD devices: on a
+                // blocking thread, never a runtime worker.
+                tokio::task::spawn_blocking(move || sync_volumes(&data, &id))
+                    .await
+                    .map_err(|e| internal(e.to_string()))?
+            })
+        }
+
+        fn detach<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                check(id)?;
+                let data = &self.layout.data_dir;
+                for path in [
+                    data.join("machines").join(id).join("home"),
+                    data.join("machines").join(id).join("overlay"),
+                    data.join("checkpoints").join(id),
+                ] {
+                    self.unmount(&path).await?;
+                }
+                for link in ["home.ext4", "scratch.ext4", "swap.img"] {
+                    let _ = std::fs::remove_file(data.join("machines").join(id).join(link));
+                }
+                let served = self
+                    .attached
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
+                match served {
+                    Some(served) => {
+                        for a in served {
+                            drop_device(a).await;
+                        }
+                    }
+                    // Devices a previous machined served and nobody reattached.
+                    None => {
+                        for (_, i) in self.previous(id) {
+                            let _ = nbd::linux::disconnect(i);
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(self.devices_file(id));
+                Ok(())
+            })
+        }
+
+        fn fill<'a>(&'a self, machine: Machine<'a>) -> BoxFuture<'a, Option<u64>> {
+            Box::pin(async move {
+                let (_, home) = self
+                    .layout
+                    .mounts(machine)
+                    .into_iter()
+                    .find(|(n, _)| *n == "home")?;
+                if !mounted(&home) {
+                    return None;
+                }
+                let s = nix::sys::statvfs::statvfs(&home).ok()?;
+                let used = (s.blocks() as u64).saturating_sub(s.blocks_free() as u64);
+                Some(used * s.fragment_size() as u64)
+            })
+        }
+
+        fn pool_bytes(&self) -> BoxFuture<'_, Option<u64>> {
+            Box::pin(async move {
+                let root = self.layout.zfs_root.as_ref()?;
+                let pool = root.split('/').next().unwrap_or(root);
+                let used: u64 = zfs_get("used", pool).await.ok()?.parse().ok()?;
+                let available: u64 = zfs_get("available", pool).await.ok()?.parse().ok()?;
+                Some(used.saturating_add(available))
+            })
+        }
+    }
+
+    /// Whether a device a previous machined served still backs a mount (its I/O held).
+    fn mounted_device(index: u32) -> bool {
+        let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return false;
+        };
+        let want = format!("/dev/nbd{index}");
+        info.lines().any(|l| {
+            l.split(" - ")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').nth(1))
+                == Some(want.as_str())
+        })
+    }
+
+    async fn drop_device(a: Attached) {
+        if let Err(e) = nbd::linux::disconnect(a.index) {
+            warn!(device = a.index, error = %e, "disconnecting a device");
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), a.serving).await;
+    }
+}

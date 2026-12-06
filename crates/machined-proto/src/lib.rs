@@ -23,7 +23,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Sent in [`Hello`]; the control plane refuses a link whose major version it doesn't speak.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Path machined enrolls at (`POST`), relative to the control plane's base URL.
 pub const ENROLL_PATH: &str = "/v1/hosts/enroll";
@@ -105,8 +105,9 @@ pub struct HostFacts {
     /// pins it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_cert_sha256: Option<String>,
-    /// Whether machines' disks are encrypted ZFS datasets here, so the host snapshots them,
-    /// uploads replicas and takes part in moves. Older hosts: `false`.
+    /// Whether machines' disks are lazy volumes here (`docs/lazy.md` in machined): written back
+    /// to object storage as encrypted chunks, woken from there on demand, and able to move.
+    /// Older hosts: `false`.
     #[serde(default)]
     pub replication: bool,
     /// What the server is for. Older hosts say nothing: `machines`.
@@ -226,12 +227,26 @@ pub enum HostMessage {
     /// Resource use, every [`USAGE_INTERVAL_SECS`] seconds. The scheduler places by this, not by
     /// machines' nominal sizes.
     Usage(Usage),
-    /// The host has a replica object to upload (a snapshot's increment, or a full send) and
-    /// asks where: the control plane answers [`ServerMessage::ReplicaUrl`]. Asking again for the
-    /// same machine, generation and `seq` gets a fresh URL for the same object.
-    ReplicaUpload(ReplicaObject),
-    /// The object is uploaded: the control plane adds it to the machine's chain. Repeatable.
-    ReplicaStored(ReplicaObject),
+    /// A write-back has a pack to upload and asks where: the control plane answers
+    /// [`ServerMessage::PackUrl`] (a `PUT` signing the pack's length and SHA-256) when the host
+    /// holds the machine at `generation`. Asking again for the same pack gets a fresh URL for
+    /// the same bytes; other bytes are refused.
+    PackUpload {
+        machine: MachineId,
+        generation: u64,
+        pack: PackObject,
+    },
+    /// The host needs to read packs of the machine's account (a wake, a move's target, a read
+    /// of a chunk not cached here): the control plane answers [`ServerMessage::PackUrls`] with
+    /// presigned `GET`s for those it holds in that account.
+    PackUrls {
+        machine: MachineId,
+        packs: Vec<String>,
+    },
+    /// A snapshot's packs are uploaded: the control plane records it as the machine's newest
+    /// and answers [`ServerMessage::SnapshotAck`]. Only once it's kept does the host count its
+    /// chunks clean. Repeatable.
+    SnapshotStored(Snapshot),
     /// The provider takes this host away soon (an AWS spot interruption: about two minutes).
     /// The control plane moves or restores its machines elsewhere; the host uploads a last
     /// increment of each meanwhile.
@@ -295,11 +310,30 @@ pub enum ServerMessage {
     Keys {
         keys: Vec<MachineKey>,
     },
-    /// Where to upload one replica object (answers [`HostMessage::ReplicaUpload`]). A presigned
-    /// `PUT`, valid for an hour.
-    ReplicaUrl {
-        object: ReplicaObject,
+    /// Where to upload one pack (answers [`HostMessage::PackUpload`]). A presigned `PUT`, valid
+    /// for an hour.
+    PackUrl {
+        machine: MachineId,
+        pack: String,
         url: Secret,
+    },
+    /// Presigned `GET`s, valid for an hour (answers [`HostMessage::PackUrls`]). A pack the
+    /// control plane doesn't hold for the machine's account is in `missing` instead.
+    PackUrls {
+        machine: MachineId,
+        urls: Vec<PackUrl>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        missing: Vec<String>,
+    },
+    /// The answer to [`HostMessage::SnapshotStored`].
+    SnapshotAck(SnapshotAck),
+    /// How full the host may let its chunk cache make its disk: past `high_percent` of what
+    /// machines' disks can use, it drops the least recently used chunks (every one is in object
+    /// storage) down to `low_percent`. Sent after every `hello`; until then the host keeps
+    /// 70 and 65.
+    CacheLimits {
+        high_percent: u8,
+        low_percent: u8,
     },
     /// Gateways only: fleet addresses' routes. The first after every `hello` is the whole
     /// table (`full`); then deltas, in the order the control plane decided them. Each is
@@ -384,12 +418,15 @@ pub struct WireguardPeer {
     pub allowed_ips: Vec<String>,
 }
 
-/// A machine's 32-byte disk key (base64), and the generation it's for.
+/// A machine's keys and the generation they're for: its own 32-byte disk key (base64), which
+/// encrypts what's on the host (its dataset), and its account's chunk key, which encrypts and
+/// names every chunk the account's machines put in object storage.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MachineKey {
     pub machine: MachineId,
     pub generation: u64,
     pub key: Secret,
+    pub chunks: ChunkKey,
 }
 
 impl fmt::Debug for MachineKey {
@@ -397,8 +434,19 @@ impl fmt::Debug for MachineKey {
         f.debug_struct("MachineKey")
             .field("machine", &self.machine)
             .field("generation", &self.generation)
+            .field("domain", &self.chunks.domain)
             .finish_non_exhaustive()
     }
+}
+
+/// An account's chunk key. Chunks are deduplicated within a `domain` (one account) and never
+/// across: another account's chunks are other bytes under other names.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChunkKey {
+    /// `[a-z0-9_]{1,64}`: where the account's packs are kept (`packs/<domain>/<pack>`).
+    pub domain: String,
+    /// 32 bytes, base64.
+    pub key: Secret,
 }
 
 /// A value nothing may print: a key, a token, a presigned URL. `Debug` shows `<redacted>`.
@@ -412,35 +460,78 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// One object of a machine's replica chain in object storage: a raw (still encrypted) ZFS send
-/// of the machine's datasets, full (`base_seq` is `None`) or the increment since `base_seq`.
+/// One pack in object storage (`packs/<domain>/<pack>`): sealed chunks, index pages and maybe
+/// a snapshot's root, written once and never changed.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ReplicaObject {
+pub struct PackObject {
+    /// 32 lowercase hex characters, random.
+    pub pack: String,
+    pub bytes: u64,
+    /// SHA-256 (lowercase hex) of its bytes. The presigned `PUT` signs it as
+    /// `x-amz-checksum-sha256`, so object storage refuses other bytes and keeps the checksum
+    /// for a later `HEAD` to check (what an eviction's verification reads).
+    pub sha256: String,
+}
+
+/// Where a blob is: `len` bytes at `offset` of a pack, named `id` (its keyed hash).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlobAt {
+    pub pack: String,
+    pub offset: u64,
+    pub len: u32,
+    /// 64 lowercase hex characters.
+    pub id: String,
+}
+
+/// A snapshot of a machine's volumes (its home, its writable OS layer, its memory checkpoints)
+/// in object storage: a root that names every chunk, in packs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Snapshot {
     pub machine: MachineId,
     pub generation: u64,
     /// Rises with every snapshot of this machine, across generations.
     pub seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_seq: Option<u64>,
-    pub bytes: u64,
-    /// SHA-256 (lowercase hex) of the object's bytes. Set on `replica_stored`; on an upload
-    /// request it's the expected value, when known. The presigned `PUT` signs it as
-    /// `x-amz-checksum-sha256`, so object storage refuses bytes that aren't these and keeps the
-    /// checksum for a later `HEAD` to check (what an eviction's verification reads).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
+    pub root: BlobAt,
+    /// Every pack the snapshot reads (its root's, its index pages' and its chunks', some of
+    /// them other machines' of the account): none of them may be deleted while it's kept.
+    pub packs: Vec<String>,
+    /// The packs this snapshot uploaded, each through a [`HostMessage::PackUpload`].
+    pub new_packs: Vec<PackObject>,
+    /// Bytes of chunks the snapshot holds (its volumes' data, uncompressed).
+    pub stored_bytes: u64,
     /// Set when the machine was asleep or stopped as the snapshot was taken: its record's `seq`
-    /// then. While its record still has that `seq`, the chain up to this object holds the
-    /// machine whole (its disks, and a sleeping one's memory checkpoint): what an
-    /// [`CommandKind::Evict`] needs.
+    /// then. While its record still has that `seq`, the snapshot holds the machine whole (its
+    /// disks, and a sleeping one's memory checkpoint): what an [`CommandKind::Evict`] needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resting_seq: Option<u64>,
 }
 
-/// An object to fetch when receiving a machine: a presigned `GET`, valid for an hour.
+/// A snapshot to wake from: its number and its root.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ReplicaPart {
-    pub object: ReplicaObject,
+pub struct SnapshotRef {
+    pub seq: u64,
+    pub root: BlobAt,
+}
+
+/// Whether the control plane kept a snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotAck {
+    pub machine: MachineId,
+    pub seq: u64,
+    pub kept: bool,
+    /// Packs the snapshot reads that object storage no longer holds (deleted as garbage while
+    /// it was taken): the host forgets them and writes those chunks again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<String>,
+    /// Why it wasn't kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A presigned `GET` for one pack.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackUrl {
+    pub pack: String,
     pub url: Secret,
 }
 
@@ -538,25 +629,30 @@ pub enum CommandKind {
     /// Stop the machine and erase its disk and checkpoint. Deleting an unknown id succeeds.
     /// A move's source gets this once the target holds the machine.
     Delete { machine: MachineId },
-    /// Make the machine here without starting it (`incoming`): the image pulled, its datasets
-    /// received from `replica` (oldest first; empty for a machine with none yet), its network
-    /// ready. For a move's target, `incoming_move` says who'll send the rest; a restore after a
-    /// lost host is a `prepare` and then a `start` (a cold boot). The same id at the same
-    /// generation is a no-op; at a newer generation it replaces what's held.
+    /// Make the machine here without starting it (`incoming`): the image pulled, its volumes
+    /// adopted from snapshot `from` (new, empty ones when it has none yet), its network ready.
+    /// For a move's target, `incoming_move` says who'll send the rest (the source's newest
+    /// snapshot and what changed since); a restore after a lost host is a `prepare` and then a
+    /// `start` (a cold boot). The same id at the same generation is a no-op; at a newer
+    /// generation it replaces what's held.
     ///
+    /// Adopting fetches only the snapshot's root and index pages: chunks come from object
+    /// storage as they're read, the machine's working set (what its last wake read first) and
+    /// its memory checkpoint in the background, and everything else too with `prefetch: all`.
     /// A cold machine coming back from object storage (a wake, or a prefetch that doesn't start
-    /// it) arrives as it rested (`arrive`): `sleeping`, its memory checkpoint received with its
-    /// disks so a `wake` restores it, or `stopped` (any checkpoint dropped). Objects are fetched
-    /// with parallel ranged `GET`s and streamed into the receive, each checked against its
-    /// SHA-256; the reply's `fetched` says how it went.
+    /// it) arrives as it rested (`arrive`): `sleeping`, its memory checkpoint in its volumes so
+    /// a `wake` restores it, or `stopped` (any checkpoint dropped). The reply's `fetched` says
+    /// how it went.
     Prepare {
         spec: Box<MachineSpec>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        replica: Vec<ReplicaPart>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<SnapshotRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         incoming_move: Option<IncomingMove>,
         #[serde(default, skip_serializing_if = "Arrival::is_incoming")]
         arrive: Arrival,
+        #[serde(default, skip_serializing_if = "Prefetch::is_working_set")]
+        prefetch: Prefetch,
     },
     /// Move a running, sleeping or stopped machine to `target` (the source's side; the target
     /// got a `prepare` first): send disk increments while it runs, a memory base (shared tier),
@@ -574,15 +670,15 @@ pub enum CommandKind {
     /// resumes it (from the cut-over checkpoint, or a cold boot). Anywhere else it's a no-op.
     Abort { machine: MachineId },
     /// Drop the host's copy of a sleeping or stopped machine (docs/cache.md in the machines
-    /// repo): its datasets, memory checkpoint and files go, and it lives on only in object
-    /// storage ("cold"). Only when its newest replica is `seq` and holds it as it is now (that
-    /// object's `resting_seq` is its record's `seq`); the control plane sends it only after it
-    /// verified the whole chain up to `seq` in object storage. The host marks the machine as
-    /// being evicted (durably) before it erases anything, and refuses anything but `evict`,
-    /// `delete` and a newer `prepare` for it from then, so a crash at any step leaves it
-    /// wakeable from that chain. Answers `ok` without a record; an unknown id succeeds. A
-    /// machine in any other state, or whose replica isn't current, is `invalid_state` and
-    /// nothing is touched.
+    /// repo): its volumes and files go, and it lives on only in object storage ("cold"); its
+    /// chunks stay in the host's cache until the cache needs the room. Only when its newest
+    /// snapshot is `seq` and holds it as it is now (that snapshot's `resting_seq` is its
+    /// record's `seq`); the control plane sends it only after it verified every pack of that
+    /// snapshot in object storage. The host marks the machine as being evicted (durably)
+    /// before it erases anything, and refuses anything but `evict`, `delete` and a newer
+    /// `prepare` for it from then, so a crash at any step leaves it wakeable from that
+    /// snapshot. Answers `ok` without a record; an unknown id succeeds. A machine in any other
+    /// state, or whose snapshot isn't current, is `invalid_state` and nothing is touched.
     Evict { machine: MachineId, seq: u64 },
     /// Change the machine's memory. A running machine only grows, and at once: a shared
     /// machine's limit rises; a VM's memory is plugged in live (virtio-mem) up to four times
@@ -621,16 +717,36 @@ impl Arrival {
     }
 }
 
-/// How a `prepare` fetched its replica chain from object storage.
+/// What a `prepare` fetches in the background once its volumes are adopted.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Prefetch {
+    /// The working set its last wake read first, and its memory checkpoint.
+    #[default]
+    WorkingSet,
+    /// Those first, then every chunk of the snapshot (a host warmed ahead of a wake).
+    All,
+}
+
+impl Prefetch {
+    pub fn is_working_set(&self) -> bool {
+        *self == Prefetch::WorkingSet
+    }
+}
+
+/// How a `prepare` adopted a snapshot from object storage. The reply comes once the machine
+/// can start: the rest of its chunks come as they're read, or in the background.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FetchReport {
+    /// `GET`s the adoption made (the root and the index pages).
     pub objects: u32,
     pub bytes: u64,
-    /// Ranged `GET`s in flight at most.
-    pub parallel: u32,
-    /// From the first `GET` to the last object received into the datasets.
+    /// Bytes of chunks the snapshot holds; what a whole fetch would have taken.
+    #[serde(default)]
+    pub stored_bytes: u64,
+    /// From the first `GET` to the volumes ready.
     pub fetch_ms: u64,
-    /// The whole `prepare`: the image, the fetch, the network.
+    /// The whole `prepare`: the image, the adoption, the network.
     pub total_ms: u64,
 }
 
@@ -1000,7 +1116,22 @@ pub struct HostUsage {
     /// machine's disk sample (about once a minute); `None` in between and from older hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_total_bytes: Option<u64>,
+    /// The chunk cache (chunks of machines' snapshots, sealed, every one in object storage):
+    /// what it holds, and how much of it was fetched and served since the host started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheUsage>,
     pub draining: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheUsage {
+    pub bytes: u64,
+    pub chunks: u64,
+    /// Bytes fetched from object storage since the host started.
+    pub fetched_bytes: u64,
+    /// Chunks read that were here already, and that had to be fetched.
+    pub hits: u64,
+    pub misses: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1013,9 +1144,12 @@ pub struct MachineUsage {
     /// 30 s: a move now goes unnoticed.
     #[serde(default)]
     pub quiet: bool,
-    /// The newest snapshot of it in object storage (`replica_stored`), when there is one.
+    /// The newest snapshot of it the control plane kept (`snapshot_stored`), when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replica_seq: Option<u64>,
+    pub snapshot_seq: Option<u64>,
+    /// Bytes written since that snapshot, not yet in object storage.
+    #[serde(default)]
+    pub dirty_bytes: u64,
     /// How the machine is doing inside its own memory, when the runtime can tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryHealth>,

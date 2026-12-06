@@ -85,6 +85,9 @@ impl Runsc {
             .arg("--platform=systrap")
             .arg("--network=sandbox")
             .arg("--net-raw=false")
+            // Without it a restored sandbox's established connections are aborted at its next
+            // save: a machine moved twice, or woken and moved, would reset its clients'.
+            .arg("--allow-connected-on-save")
             .arg("--host-uds=none");
         if let Some(boot) = boot {
             // Writes outside home go to an overlay whose upper layer is a file in the

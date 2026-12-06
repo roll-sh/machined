@@ -1,20 +1,21 @@
-//! A machine arriving here: `prepare` (the image, the replica chain from object storage, the
-//! network), then a move's source connects and sends the rest (disk increments, the memory
-//! image or the VM's migration), and the machine runs here under its new generation.
+//! A machine arriving here: `prepare` (the image, its newest snapshot adopted from object
+//! storage, the network), then a move's source connects and sends the rest (its volumes'
+//! increments, the memory image or the VM's migration), and the machine runs here under its new
+//! generation.
 
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use machined_proto::{
-    Arrival, Cause, ErrorCode, FetchReport, IncomingMove, MachineSpec, MachineState, ReplicaPart,
-    Secret,
+    Arrival, Cause, ErrorCode, FetchReport, IncomingMove, MachineSpec, MachineState, Prefetch,
+    Secret, SnapshotRef,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::Agent;
 use super::commands::{Done, new_machine, refuse, stale, unchanged};
@@ -22,11 +23,8 @@ use crate::moves::relay::{self, DiskSink};
 use crate::moves::wire::{self, Control, Frame};
 use crate::moves::{self, Sessions, Stream};
 use crate::runtime::{Runtime, RuntimeError};
-use crate::storage::{BoxFuture, replica_snapshot, zfs};
-use crate::store::{Chain, Stored};
-
-/// Where replica objects wait between object storage and `zfs receive` (or the other way).
-pub(super) const SPOOL: &str = "replica-spool";
+use crate::storage::{BoxFuture, safe_name};
+use crate::store::{Kept, Stored};
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -46,9 +44,10 @@ impl<R: Runtime> Agent<R> {
         &self,
         command: &str,
         spec: MachineSpec,
-        replica: Vec<ReplicaPart>,
+        from: Option<SnapshotRef>,
         incoming: Option<IncomingMove>,
         arrive: Arrival,
+        prefetch: Prefetch,
     ) -> anyhow::Result<(Done, Option<FetchReport>)> {
         let started = Instant::now();
         let held = self.shared().store.machine(&spec.id)?;
@@ -78,29 +77,20 @@ impl<R: Runtime> Agent<R> {
                 return Ok((unchanged(m.clone()), None));
             }
         }
-        if (!replica.is_empty() || incoming.is_some()) && !self.storage.replication() {
+        if (from.is_some() || incoming.is_some()) && !self.storage.replication() {
             return Ok((
                 refuse(
                     ErrorCode::InvalidState,
-                    "this host's disks aren't ZFS datasets: it can't receive machines",
+                    "this host's disks aren't lazy volumes: it can't receive machines",
                 ),
                 None,
             ));
         }
-        if replica.iter().any(|p| p.object.machine != spec.id) {
+        if !arrive.is_incoming() && (from.is_none() || incoming.is_some()) {
             return Ok((
                 refuse(
                     ErrorCode::InvalidSpec,
-                    "a replica object of another machine",
-                ),
-                None,
-            ));
-        }
-        if !arrive.is_incoming() && (replica.is_empty() || incoming.is_some()) {
-            return Ok((
-                refuse(
-                    ErrorCode::InvalidSpec,
-                    "a cold machine comes back only from its replica chain, never in a move",
+                    "a cold machine comes back only from its snapshot, never in a move",
                 ),
                 None,
             ));
@@ -117,7 +107,7 @@ impl<R: Runtime> Agent<R> {
                     None,
                 ));
             }
-            let seq = self.shared().store.chain(&m.spec.id)?.seq;
+            let seq = self.shared().store.kept(&m.spec.id)?.seq;
             let mut shared = self.shared();
             let tx = shared.store.transaction()?;
             tx.remove(&m.spec.id)?;
@@ -133,7 +123,13 @@ impl<R: Runtime> Agent<R> {
         }
         let mut fetched = FetchReport::default();
         let mut result = self
-            .receive_machine(&m, &replica, incoming.is_some(), &mut fetched)
+            .receive_machine(
+                &m,
+                from.as_ref(),
+                incoming.is_some(),
+                prefetch,
+                &mut fetched,
+            )
             .await;
         if result.is_ok() && !arrive.is_incoming() {
             result = self.rest(&m, arrive).await;
@@ -157,8 +153,8 @@ impl<R: Runtime> Agent<R> {
         if !ok || arrive.is_incoming() {
             return Ok((done, fetched));
         }
-        // Back from object storage: the chain it came from holds it as it is now, so it can be
-        // evicted again without an upload, and the next upload is an increment on it.
+        // Back from object storage: the snapshot it came from holds it as it is now, so it can
+        // be evicted again without a write-back.
         let (super::Change::Put(mut m), result) = done else {
             return Ok((done, fetched));
         };
@@ -168,24 +164,20 @@ impl<R: Runtime> Agent<R> {
                 command: command.to_string(),
             },
         )?;
-        let top = replica.iter().map(|p| p.object.seq).max().unwrap_or(0);
-        let held = self.shared().store.chain(&m.spec.id)?;
-        let chain = Chain {
-            generation: m.spec.generation,
+        let top = from.as_ref().map_or(0, |f| f.seq);
+        let held = self.shared().store.kept(&m.spec.id)?;
+        let kept = Kept {
             seq: held.seq.max(top),
-            last: Some((top, replica_snapshot(top))),
-            full_at: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0),
-            record_seq: m.record.seq,
+            newest: Some(top),
+            generation: m.spec.generation,
+            resting_seq: Some(m.record.seq),
         };
-        self.shared().store.set_chain(&m.spec.id, &chain)?;
-        info!(machine = %m.spec.id, state = ?m.record.state, replica = top, "back from object storage");
+        self.shared().store.set_kept(&m.spec.id, &kept)?;
+        info!(machine = %m.spec.id, state = ?m.record.state, snapshot = top, "back from object storage");
         Ok(((super::Change::Unchanged(Some(m.record)), result), fetched))
     }
 
-    /// A machine received from object storage, left as it rested: its datasets mounted, and a
+    /// A machine received from object storage, left as it rested: its volumes served, and a
     /// stopped one's memory checkpoint (it came with the disks) dropped, so it boots cold.
     async fn rest(&self, m: &Stored, arrive: Arrival) -> Result<(), RuntimeError> {
         self.open_disks(m)
@@ -205,13 +197,16 @@ impl<R: Runtime> Agent<R> {
             .insert(id.to_string(), incoming.token_sha256.to_ascii_lowercase());
     }
 
-    /// The machine's disks from its replica chain (or new, empty ones for a restore of a
-    /// machine that has none), and what the runtime needs to start it.
+    /// The machine's volumes from its snapshot (or new, empty ones for a restore of a machine
+    /// that has none), and what the runtime needs to start it. Adopting fetches only the
+    /// snapshot's root and index pages; its working set and memory checkpoint (`prefetch: all`:
+    /// everything) follow in the background, while demand reads go first.
     async fn receive_machine(
         &self,
         m: &Stored,
-        replica: &[ReplicaPart],
+        from: Option<&SnapshotRef>,
         moving: bool,
+        prefetch: Prefetch,
         fetched: &mut FetchReport,
     ) -> Result<(), RuntimeError> {
         let id = m.spec.id.as_str();
@@ -219,75 +214,38 @@ impl<R: Runtime> Agent<R> {
         if !self.storage.replication() {
             return Ok(());
         }
-        let started = Instant::now();
-        for part in replica {
-            let parallel = self.receive_part(m, part).await?;
-            fetched.objects += 1;
-            fetched.bytes += part.object.bytes;
-            fetched.parallel = fetched.parallel.max(parallel);
-        }
-        fetched.fetch_ms = started.elapsed().as_millis() as u64;
-        let top = replica.iter().map(|p| p.object.seq).max().unwrap_or(0);
-        self.shared()
-            .store
-            .seq_at_least(id, top)
-            .map_err(|e| RuntimeError::internal(e.to_string()))?;
-        if replica.is_empty() && !moving {
-            // Nothing was ever uploaded: a restore starts from an empty disk.
-            let key = self
-                .key_for(&m.spec)
-                .map_err(|e| RuntimeError::new(e.code, e.message))?
-                .ok_or_else(|| RuntimeError::internal("no key"))?;
-            self.storage.create(m.machine(), &key).await?;
+        let key = self
+            .key_for(&m.spec)
+            .map_err(|e| RuntimeError::new(e.code, e.message))?
+            .ok_or_else(|| RuntimeError::internal("no key"))?;
+        match from {
+            Some(at) => {
+                let adopted = self.storage.adopt(m.machine(), &key, at).await?;
+                fetched.objects = u32::try_from(adopted.gets).unwrap_or(u32::MAX);
+                fetched.bytes = adopted.bytes;
+                fetched.stored_bytes = adopted.stored_bytes;
+                fetched.fetch_ms = adopted.ms;
+                self.shared()
+                    .store
+                    .seq_at_least(id, at.seq)
+                    .map_err(|e| RuntimeError::internal(e.to_string()))?;
+                if let Some(disks) = self.storage.disks(id) {
+                    let volumes: &'static [&'static str] = match prefetch {
+                        Prefetch::WorkingSet => &["ckpt"],
+                        Prefetch::All => &["ckpt", "home", "upper", "swap"],
+                    };
+                    let id = id.to_string();
+                    tokio::spawn(async move {
+                        let done = disks.prefetch(volumes).await;
+                        debug!(machine = %id, ?done, "prefetched");
+                    });
+                }
+            }
+            // Nothing was ever written back: a restore starts from empty volumes.
+            None if !moving => self.storage.create(m.machine(), &key).await?,
+            None => {}
         }
         Ok(())
-    }
-
-    /// One replica object, streamed from object storage straight into the receive (parallel
-    /// ranged `GET`s, [`crate::fetch`]) and hashed on the way. A hash that isn't the one stored
-    /// fails it after the receive: the prepare then erases everything it received. Answers the
-    /// ranged `GET`s it had in flight at most.
-    async fn receive_part(&self, m: &Stored, part: &ReplicaPart) -> Result<u32, RuntimeError> {
-        let object = &part.object;
-        let expected = object
-            .sha256
-            .as_deref()
-            .ok_or_else(|| RuntimeError::internal("a replica object without its SHA-256"))?;
-        let free = self.runtime.host().await.disk_free_bytes;
-        if object.bytes > free {
-            return Err(RuntimeError::new(
-                ErrorCode::NoCapacity,
-                format!(
-                    "a replica object of {} MiB doesn't fit ({} MiB free)",
-                    object.bytes >> 20,
-                    free >> 20
-                ),
-            ));
-        }
-        let (mut tx, rx) = tokio::io::duplex(8 << 20);
-        let receive = self.storage.receive(m.machine(), Box::pin(rx));
-        let how = self.config.fetch;
-        let pump = async move {
-            let fetched =
-                crate::fetch::fetch(&self.http, &part.url, object.bytes, how, &mut tx).await;
-            // The receive sees the end of the stream either way.
-            let _ = tx.shutdown().await;
-            fetched
-        };
-        let fetched = match tokio::join!(receive, pump) {
-            (Ok(()), Ok(fetched)) => fetched,
-            // The receive stopping early is its own error, not the write it broke.
-            (Err(e), Err(f)) if f.starts_with("writing the stream") => return Err(e),
-            (_, Err(f)) => return Err(RuntimeError::internal(f)),
-            (Err(e), Ok(_)) => return Err(e),
-        };
-        if !same_digest(&fetched.sha256, &expected.to_ascii_lowercase()) {
-            return Err(RuntimeError::internal(format!(
-                "replica object {} isn't what was stored (SHA-256 differs)",
-                object.seq
-            )));
-        }
-        Ok(fetched.parallel)
     }
 
     /// One move's connection, until the machine runs here or the move fails.
@@ -441,17 +399,21 @@ impl<R: Runtime> Agent<R> {
     }
 
     /// One disk increment from the connection (data frames to `End`), received into the
-    /// machine's datasets; bounded by the room here.
+    /// machine's volumes; bounded by the room here.
     async fn receive_disk<Rd>(&self, m: &Stored, rd: &mut Rd, snapshot: &str) -> Result<(), String>
     where
         Rd: AsyncRead + Unpin + ?Sized,
     {
-        if !zfs::safe_name(snapshot) {
+        if !safe_name(snapshot) {
             return Err(format!("{snapshot:?} isn't a snapshot name"));
         }
+        let key = self
+            .key_for(&m.spec)
+            .map_err(|e| e.message)?
+            .ok_or("no disk key")?;
         let room = self.runtime.host().await.disk_free_bytes;
         let (mut tx, rx) = tokio::io::duplex(1 << 20);
-        let receive = self.storage.receive(m.machine(), Box::pin(rx));
+        let receive = self.storage.receive(m.machine(), &key, Box::pin(rx));
         let pump = async move {
             let mut got = 0u64;
             loop {
@@ -494,7 +456,7 @@ async fn send<Wr: AsyncWrite + Unpin>(
         .map_err(|e| e.to_string())
 }
 
-/// The VM's last disk increment, mid-migration: received, then the datasets opened, before
+/// The VM's last disk increment, mid-migration: received, then the volumes served, before
 /// the VM's devices are made.
 struct Sink<'a, R> {
     agent: &'a Agent<R>,

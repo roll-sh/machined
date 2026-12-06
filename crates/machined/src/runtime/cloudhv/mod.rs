@@ -10,7 +10,7 @@
 //! - `<data>/machines/<id>/home.ext4`: the home disk, a sparse ext4 of `disk_gb` (the file's
 //!   size is the quota; its allocated blocks are `disk_used_bytes`);
 //! - `<data>/machines/<id>/swap.img`: the guest's swap disk, a sparse file the size of its
-//!   memory made fresh at every cold boot (with ZFS, a link to its encrypted `swap` zvol);
+//!   memory made fresh at every cold boot (with lazy volumes, a link to its `swap` volume);
 //! - `<data>/checkpoints/<id>`: a sleeping VM's snapshot (`complete` marks a usable one);
 //! - `<state>/vm/<id>/config.img`: the config disk (command, home, uid, env: state dir, 0600),
 //!   plus the API socket, the pid, the guest's console, and the vsock device's socket

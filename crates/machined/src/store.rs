@@ -41,23 +41,19 @@ pub struct Store {
     conn: Connection,
 }
 
-/// A machine's replica chain on this host: what went up to object storage, so the next upload
-/// is an increment on it.
+/// A machine's snapshots as this host knows them: the numbers used, and the newest the control
+/// plane kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Chain {
-    /// The generation the chain's objects are for; a new generation starts a new chain.
-    pub generation: u64,
+pub struct Kept {
     /// The highest `seq` this machine has used anywhere (snapshots rise across hosts and
     /// generations): the next is above it.
     pub seq: u64,
-    /// The newest object stored at `generation`: its seq and snapshot (the next increment's
-    /// base).
-    pub last: Option<(u64, String)>,
-    /// When the chain's full send was taken (Unix seconds).
-    pub full_at: i64,
-    /// The machine's record `seq` when its newest object was taken: a sleeping machine whose
-    /// record moved on since has a checkpoint to send.
-    pub record_seq: u64,
+    /// The newest snapshot the control plane kept, and the generation it was taken at.
+    pub newest: Option<u64>,
+    pub generation: u64,
+    /// When it was taken while the machine rested: its record's `seq` then (it holds the
+    /// machine whole while the record still has that `seq`).
+    pub resting_seq: Option<u64>,
 }
 
 impl Store {
@@ -83,9 +79,9 @@ impl Store {
                  spec TEXT NOT NULL,
                  record TEXT NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS chains (
+             CREATE TABLE IF NOT EXISTS snapshots (
                  machine TEXT PRIMARY KEY,
-                 chain TEXT NOT NULL
+                 kept TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS moved (
                  machine TEXT PRIMARY KEY,
@@ -178,11 +174,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn chain(&self, machine: &str) -> anyhow::Result<Chain> {
+    pub fn kept(&self, machine: &str) -> anyhow::Result<Kept> {
         let json: Option<String> = self
             .conn
             .query_row(
-                "SELECT chain FROM chains WHERE machine = ?1",
+                "SELECT kept FROM snapshots WHERE machine = ?1",
                 [machine],
                 |r| r.get(0),
             )
@@ -193,21 +189,21 @@ impl Store {
             .unwrap_or_default())
     }
 
-    pub fn set_chain(&self, machine: &str, chain: &Chain) -> anyhow::Result<()> {
+    pub fn set_kept(&self, machine: &str, kept: &Kept) -> anyhow::Result<()> {
         self.conn.execute(
-            "INSERT INTO chains (machine, chain) VALUES (?1, ?2)
-             ON CONFLICT (machine) DO UPDATE SET chain = excluded.chain",
-            params![machine, serde_json::to_string(chain)?],
+            "INSERT INTO snapshots (machine, kept) VALUES (?1, ?2)
+             ON CONFLICT (machine) DO UPDATE SET kept = excluded.kept",
+            params![machine, serde_json::to_string(kept)?],
         )?;
         Ok(())
     }
 
     /// Raises the machine's `seq` to at least `seq` (what another host used before it).
     pub fn seq_at_least(&self, machine: &str, seq: u64) -> anyhow::Result<()> {
-        let mut chain = self.chain(machine)?;
-        if chain.seq < seq {
-            chain.seq = seq;
-            self.set_chain(machine, &chain)?;
+        let mut kept = self.kept(machine)?;
+        if kept.seq < seq {
+            kept.seq = seq;
+            self.set_kept(machine, &kept)?;
         }
         Ok(())
     }
@@ -306,7 +302,7 @@ impl Txn<'_> {
         self.tx
             .execute("DELETE FROM machines WHERE id = ?1", [id])?;
         self.tx
-            .execute("DELETE FROM chains WHERE machine = ?1", [id])?;
+            .execute("DELETE FROM snapshots WHERE machine = ?1", [id])?;
         self.tx
             .execute("DELETE FROM moved WHERE machine = ?1", [id])?;
         self.tx

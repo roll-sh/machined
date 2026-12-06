@@ -29,6 +29,7 @@ fn host_in(dir: tempfile::TempDir, bucket: &Arc<Memory>, boot: &str) -> Host {
         fetcher: Arc::new(Fetcher::new(bucket.clone(), cache)),
         plain: Arc::new(Plain::new(4 * MIB)),
         chunk: CHUNK,
+        packs_soft: machined_lazy::disks::PACKS_SOFT,
         boot: Arc::from(boot),
     });
     Host { dir, store }
@@ -69,7 +70,7 @@ impl Host {
     /// A full write-back: prepare, upload, settle.
     async fn write_back(&self, d: &Disks) -> machined_lazy::RootAt {
         let p = d
-            .prepare(&self.spool())
+            .prepare(&self.spool(), false)
             .await
             .unwrap()
             .expect("something to write back");
@@ -167,7 +168,7 @@ async fn blobs_are_shared_within_an_account_and_never_across_accounts() {
         .write(4 * MIB, &data)
         .await
         .unwrap();
-    let p = b.prepare(&h.spool()).await.unwrap().unwrap();
+    let p = b.prepare(&h.spool(), false).await.unwrap().unwrap();
     assert_eq!(p.deduped, p.chunks, "every chunk was already stored");
     assert!(p.new_bytes < 64 << 10, "{}", p.new_bytes);
     // m_b's snapshot names m_a's pack: garbage collection must keep it for m_b too.
@@ -180,7 +181,7 @@ async fn blobs_are_shared_within_an_account_and_never_across_accounts() {
     let before = bucket.put_bytes.load(Ordering::Relaxed);
     let c = h.create("m_c", "d_two", &two).await;
     c.volume("home").unwrap().write(0, &data).await.unwrap();
-    let p = c.prepare(&h.spool()).await.unwrap().unwrap();
+    let p = c.prepare(&h.spool(), false).await.unwrap().unwrap();
     assert_eq!(p.deduped, 0);
     assert!(!p.root.packs.contains(a_packs));
     c.upload(&p).await.unwrap();
@@ -208,7 +209,7 @@ async fn a_snapshot_is_one_instant_while_writes_go_on() {
     let before = pattern(3, 4 * MIB as usize);
     home.write(0, &before).await.unwrap();
     // Freeze and seal, then write over everything before settling.
-    let p = d.prepare(&h.spool()).await.unwrap().unwrap();
+    let p = d.prepare(&h.spool(), false).await.unwrap().unwrap();
     let after = pattern(4, 4 * MIB as usize);
     home.write(0, &after).await.unwrap();
     d.upload(&p).await.unwrap();
@@ -263,7 +264,7 @@ async fn writes_racing_a_freeze_land_on_one_side_of_it() {
     };
     let mut roots = Vec::new();
     while !writer.is_finished() || roots.is_empty() {
-        let Some(p) = d.prepare(&h.spool()).await.unwrap() else {
+        let Some(p) = d.prepare(&h.spool(), false).await.unwrap() else {
             continue;
         };
         d.upload(&p).await.unwrap();
@@ -321,7 +322,7 @@ async fn a_crash_at_any_write_back_step_loses_nothing_acknowledged() {
         let second = pattern(6, MIB as usize);
         d.volume("home").unwrap().write(MIB, &second).await.unwrap();
         d.flush().await.unwrap();
-        let p = d.prepare(&h.spool()).await.unwrap().unwrap();
+        let p = d.prepare(&h.spool(), false).await.unwrap().unwrap();
         if crash_after != "prepare" {
             d.upload(&p).await.unwrap();
         }
@@ -421,7 +422,7 @@ async fn a_failed_upload_keeps_everything_dirty_and_out_of_the_cache() {
         .await
         .unwrap();
     bucket.fail_puts.store(true, Ordering::SeqCst);
-    let p = d.prepare(&h.spool()).await.unwrap().unwrap();
+    let p = d.prepare(&h.spool(), false).await.unwrap().unwrap();
     assert!(d.upload(&p).await.is_err());
     d.abandon(p, &[]);
     assert!(d.dirty());
@@ -447,7 +448,7 @@ async fn a_root_names_every_pack_it_needs_so_collecting_the_rest_breaks_nothing(
         let bytes = pattern(100 + round, MIB as usize);
         home.write(at, &bytes).await.unwrap();
         expected[at as usize..(at + MIB) as usize].copy_from_slice(&bytes);
-        let p = d.prepare(&h.spool()).await.unwrap().unwrap();
+        let p = d.prepare(&h.spool(), false).await.unwrap().unwrap();
         d.upload(&p).await.unwrap();
         roots.push((p.root_at, p.root.packs.clone()));
         d.settle(p).await.unwrap();
@@ -474,6 +475,96 @@ async fn a_root_names_every_pack_it_needs_so_collecting_the_rest_breaks_nothing(
     .await
     .unwrap();
     assert_eq!(read(&e, "home", 0, expected.len()).await, expected);
+}
+
+#[tokio::test]
+async fn a_machine_writing_a_little_at_a_time_keeps_its_packs_few() {
+    const SOFT: usize = 16;
+    let bucket = Arc::new(Memory::new());
+    let k = key(1);
+    let mut h = host(&bucket, "boot");
+    let mut store = Store {
+        fetcher: h.store.fetcher.clone(),
+        plain: h.store.plain.clone(),
+        chunk: h.store.chunk,
+        packs_soft: SOFT,
+        boot: h.store.boot.clone(),
+    };
+    std::mem::swap(Arc::get_mut(&mut h.store).unwrap(), &mut store);
+    let rounds = SOFT as u64 * 3;
+    let d = Disks::create(
+        h.store.clone(),
+        "m_1",
+        1,
+        "d_one",
+        k.clone(),
+        &[VolumeSpec {
+            name: "home".into(),
+            size: rounds * u64::from(CHUNK),
+        }],
+        &h.machine_dir("m_1"),
+    )
+    .await
+    .unwrap();
+    let home = d.volume("home").unwrap().clone();
+    // Each write-back writes one chunk no other does: without repacking, every pack stays
+    // live and the root names one more each time.
+    let mut newest = None;
+    let mut most = 0;
+    let mut repacked = 0;
+    for round in 0..rounds {
+        home.write(round * u64::from(CHUNK), &pattern(round, 4096))
+            .await
+            .unwrap();
+        let p = d.prepare(&h.spool(), false).await.unwrap().unwrap();
+        d.upload(&p).await.unwrap();
+        most = most.max(p.root.packs.len());
+        repacked += p.repacked;
+        newest = Some((p.root_at, p.root.packs.clone()));
+        d.settle(p).await.unwrap();
+    }
+    assert!(most <= SOFT + 1, "a root reached {most} packs");
+    assert!(repacked > 0, "nothing was repacked");
+    let (at, keep) = newest.unwrap();
+    assert!(keep.len() <= SOFT, "{} packs", keep.len());
+    // Collect every pack the newest root doesn't name, then wake elsewhere: every chunk reads
+    // back.
+    for pack in bucket.packs() {
+        if !keep.contains(&pack) {
+            bucket.delete(pack);
+        }
+    }
+    let other = host(&bucket, "b");
+    let e = Disks::adopt(
+        other.store.clone(),
+        "m_1",
+        2,
+        "d_one",
+        k.clone(),
+        &other.machine_dir("m_1"),
+        at,
+    )
+    .await
+    .unwrap();
+    for round in 0..rounds {
+        assert_eq!(
+            read(&e, "home", round * u64::from(CHUNK), 4096).await,
+            pattern(round, 4096),
+            "chunk {round}"
+        );
+    }
+    // And the host that wrote it keeps going from the copies: its next snapshot names only
+    // packs that are still there.
+    home.write(0, b"again").await.unwrap();
+    let p = d.prepare(&h.spool(), false).await.unwrap().unwrap();
+    let stored = bucket.packs();
+    assert!(
+        p.root
+            .packs
+            .iter()
+            .all(|pk| stored.contains(pk) || p.packs.iter().any(|f| f.id == *pk)),
+        "a snapshot after the repack names a collected pack"
+    );
 }
 
 #[tokio::test]
@@ -562,7 +653,7 @@ async fn a_wake_records_its_working_set_and_the_next_wake_prefetches_it_first() 
     }
     e.finish_hot();
     let p = e
-        .prepare(&b.spool())
+        .prepare(&b.spool(), false)
         .await
         .unwrap()
         .expect("the working set is news");

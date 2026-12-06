@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Moves end to end: two machineds on one Linux host, each with its own ZFS pool (on a loop
-# file), network namespace and private address (10.99.0.2 and 10.99.0.3 on one bridge, the
+# Moves end to end: two machineds on one Linux host, each with its own lazy volumes (NBD
+# devices, written back to this control plane's object store), network namespace and private
+# address (10.99.0.2 and 10.99.0.3 on one bridge, the
 # fleet's private network), driven by the moves control plane
 # (crates/machined/examples/e2e_moves.rs). It measures every row of docs/moves.md's targets
 # table with real machines: a quiet machine (its cut-overs must fall in a gap), a busy shared
@@ -8,10 +9,14 @@
 # loop plus a TCP stream open across every move, with no connection reset and no process
 # restarted. It fails on any missed target or reset, and prints the table either way.
 #
-# It runs in a privileged container, like e2e.sh, and needs the ZFS kernel module where Docker
-# runs (it uses the host's /dev/zfs; the container brings the userland). Without /dev/zfs it says
-# so and exits 77 (skipped, not passed); without /dev/kvm it skips the VM row only. Docker
-# Desktop on macOS has neither.
+# It runs in a privileged container, like e2e.sh, and needs the nbd kernel module where Docker
+# runs (Docker Desktop has it). With the ZFS module too (the host's /dev/zfs; the container
+# brings the userland) each host keeps machines' own data in encrypted datasets of a pool on a
+# loop file, as the installer lays it out; without it, in the data dir (--allow-unencrypted).
+# Without NBD it says so and exits 77 (skipped, not passed); without /dev/kvm it skips the VM
+# row only. The container shares the host's PIDs (--pid host) so machined can open NBD's
+# netlink sockets in the initial network namespace (--nbd-netns); it only ever kills what's in
+# its own cgroups.
 #
 # E2E_MOVES (10) busy moves per row, E2E_QUIET_MOVES (3) quiet ones.
 #
@@ -23,12 +28,13 @@ IMAGE=docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e
 
 if [[ "${1:-}" != inside ]]; then
   cd "$(dirname "$0")/.."
-  if ! docker run --rm --privileged "$IMAGE" test -c /dev/zfs; then
-    echo "e2e-moves: SKIPPED: Docker's machine has no /dev/zfs (the ZFS kernel module isn't loaded),"
-    echo "           so no machine's disk can be a dataset here. Run this on a Linux host with ZFS"
-    echo "           (and KVM for the VM row): Docker Desktop on macOS has neither."
+  if ! docker run --rm --privileged "$IMAGE" test -b /dev/nbd0; then
+    echo "e2e-moves: SKIPPED: Docker's machine has no /dev/nbd0 (the nbd kernel module isn't"
+    echo "           loaded: modprobe nbd nbds_max=64), so no machine's volume can be served here."
     exit 77
   fi
+  with_zfs=no
+  if docker run --rm --privileged "$IMAGE" test -c /dev/zfs; then with_zfs=yes; fi
   with_vm=no
   if docker run --rm --privileged "$IMAGE" test -c /dev/kvm; then with_vm=yes; fi
   # The pins live in the installer and in e2e.sh; read them, don't copy them.
@@ -42,7 +48,7 @@ if [[ "${1:-}" != inside ]]; then
 FROM rust:1.99-trixie
 RUN sed -i 's/^Components: main$/Components: main contrib/' /etc/apt/sources.list.d/debian.sources \
  && apt-get update -qq && apt-get install -y -qq --no-install-recommends \
-      iproute2 nftables e2fsprogs zstd ca-certificates curl procps util-linux zfsutils-linux >/dev/null \
+      iproute2 nftables e2fsprogs zstd ca-certificates curl procps util-linux zfsutils-linux tcpdump conntrack >/dev/null \
  && rm -rf /var/lib/apt/lists/*
 RUN cd /tmp && curl -sSfLO https://storage.googleapis.com/gvisor/releases/release/$RUNSC_VERSION/$garch/gvisor.tar.zstd \
  && echo "${!runsc_sha}  gvisor.tar.zstd" | sha512sum -c - \
@@ -57,20 +63,22 @@ RUN curl -sSfL -o /usr/local/bin/cloud-hypervisor \
  && echo "${!kernel_sha}  /usr/local/lib/machined/vmlinux" | sha512sum -c -
 RUN rustup target add $garch-unknown-linux-musl
 DOCKERFILE
-  exec docker run --rm --privileged \
+  exec docker run --rm --privileged --pid host \
     -v "$PWD":/src \
     -v machined-e2e-moves-target:/src/target \
     -v machined-e2e-cargo:/usr/local/cargo/registry \
     -v machined-e2e-moves-data:/srv \
     -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
-    -e IMAGE="$IMAGE" -e GARCH="$garch" -e WITH_VM="$with_vm" \
+    -e IMAGE="$IMAGE" -e GARCH="$garch" -e WITH_VM="$with_vm" -e WITH_ZFS="$with_zfs" \
     -e E2E_MOVES -e E2E_QUIET_MOVES \
     -w /src machined-e2e-moves bash scripts/e2e-moves.sh inside
 fi
 
 # Inside the container.
-echo "== zfs"
-zfs version
+if [[ $WITH_ZFS == yes ]]; then
+  echo "== zfs"
+  zfs version
+fi
 
 echo "== build"
 cargo build --bin machined --example e2e_moves
@@ -97,11 +105,27 @@ loops=()
 cleanup() {
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   sleep 1
-  pkill -KILL -x machined 2>/dev/null || true
-  pkill -KILL runsc 2>/dev/null || true
-  pkill -KILL cloud-hypervisor 2>/dev/null || true
+  # PIDs are the host's (--pid host): kill by our cgroups only, each machined's and its
+  # machines', never by name.
+  for h in "${HOSTS[@]}"; do
+    for cg in "e2e-$h-daemon" "e2e-$h"; do
+      [[ -f "/sys/fs/cgroup/$cg/cgroup.kill" ]] && echo 1 > "/sys/fs/cgroup/$cg/cgroup.kill" 2>/dev/null || true
+    done
+  done
   sleep 1
-  # The pools live in the Docker host's kernel: never leave them imported.
+  # NBD devices and pools live in the Docker host's kernel: never leave them behind.
+  for h in "${HOSTS[@]}"; do
+    for m in $(awk -v d="/srv/e2e/$h/" 'index($2, d) == 1 { print $2 }' /proc/mounts | sort -r); do
+      umount -l "$m" 2>/dev/null || true
+    done
+  done
+  # Only the devices our machineds served (their devices.json): another's may be waiting for
+  # its machined to come back.
+  ours=$(cat /srv/e2e/*/lazy/m/*/devices.json 2>/dev/null | grep -oE ',[0-9]+\]' | tr -dc '0-9\n' || true)
+  if [[ -n $ours ]]; then
+    # shellcheck disable=SC2086
+    target/debug/examples/e2e_moves disconnect $ours || true
+  fi
   for h in "${HOSTS[@]}"; do zpool destroy -f "e2e-moves-$h" 2>/dev/null || true; done
   for loop in "${loops[@]}"; do losetup -d "$loop" 2>/dev/null || true; done
   for h in "${HOSTS[@]}"; do ip netns del "e2e-$h" 2>/dev/null || true; done
@@ -109,8 +133,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "== pools"
+echo "== data"
+zfs_args=()
 for h in "${HOSTS[@]}"; do
+  rm -rf "/srv/e2e/$h" "/var/lib/e2e/$h"
+  mkdir -p "/srv/e2e/$h" "/var/lib/e2e/$h"
+  if [[ $WITH_ZFS != yes ]]; then continue; fi
   pool="e2e-moves-$h"
   zpool destroy -f "$pool" 2>/dev/null || true
   rm -f "/srv/$pool.img"
@@ -121,10 +149,11 @@ for h in "${HOSTS[@]}"; do
   # As the installer lays it out: machines' encryption roots under <pool>/m, the data dir
   # (images, spools) on <pool>/srv.
   zfs create -o mountpoint=none "$pool/m"
-  rm -rf "/srv/e2e/$h" "/var/lib/e2e/$h"
   zfs create -o mountpoint="/srv/e2e/$h" "$pool/srv"
-  mkdir -p "/var/lib/e2e/$h"
 done
+if [[ $WITH_ZFS != yes ]]; then
+  echo "e2e-moves: no /dev/zfs: machines' own data stays in the data dir (--allow-unencrypted)"
+fi
 
 echo "== network"
 # The bridge is the fleet's private network; this namespace is the gateway (NAT out, and the
@@ -156,29 +185,63 @@ for h in "${HOSTS[@]}"; do
 done
 
 echo "== e2e (moves)"
+# The busy row's stream and the quiet row's idle connection, on the fleet's network
+# (diagnostics on a failure).
+tcpdump -i e2e-br -nn -e -U -w /tmp/echo.pcap 'tcp port 9000 or tcp port 9002' 2>/dev/null &
+dump_pid=$!
+# Run by the control plane at a reset, before the machine is deleted.
+export E2E_DIAG='
+  for h in a b; do
+    echo "== diag: host $h"
+    ip netns exec "e2e-$h" ip route get "$DIAG_ADDR"
+    ip netns exec "e2e-$h" ip -br addr | grep -F "$DIAG_ADDR"
+    ip netns exec "e2e-$h" ss -tanpe "( sport = :$DIAG_PORT or dport = :$DIAG_PORT )"
+    ip netns exec "e2e-$h" bridge fdb show br mbr0 | grep -v permanent
+    ip netns exec "e2e-$h" ip neigh show dev mbr0
+    ip netns exec "e2e-$h" ip -br link show master mbr0
+    ip netns exec "e2e-$h" conntrack -L -p tcp --dport "$DIAG_PORT" 2>/dev/null
+  done
+  echo "== diag: the client"
+  ip route get "$DIAG_ADDR"; ss -tanpe "( dport = :$DIAG_PORT )"
+  echo "== diag: the flow on the fleet network (last 60 packets)"
+  tcpdump -nn -e -r /tmp/echo.pcap "host $DIAG_ADDR and tcp port $DIAG_PORT" 2>/dev/null | tail -n 60
+  echo "== diag: sandboxes"
+  ps -eo pid,etimes,args | grep -E "runsc.*(boot|sandbox|gofer)" | grep -v grep | cut -c1-200
+'
+
 target/debug/examples/e2e_moves 10.99.0.1:8080 "$IMAGE" "$WITH_VM" &
 cp_pid=$!
 pids+=("$cp_pid")
 sleep 1
 for h in "${HOSTS[@]}"; do
   echo me_e2e > "/tmp/enroll-$h"
+  if [[ $WITH_ZFS == yes ]]; then
+    storage=(--zfs-root "e2e-moves-$h/m")
+  else
+    storage=(--allow-unencrypted)
+  fi
+  mkdir -p "/sys/fs/cgroup/e2e-$h-daemon"
+  # machined takes plain HTTP from a loopback control plane only.
+  ip netns exec "e2e-$h" target/debug/examples/e2e_moves forward 127.0.0.1:8080 10.99.0.1:8080 &
+  pids+=("$!")
   # Each machined in its own network and mount namespace: its own nftables, bridge and
   # machines' netns names (one machine id is on both hosts during a move). `ip netns exec`
   # mounts a fresh /sys, so cgroup2 goes back on it; each takes its own cgroup parent.
   ip netns exec "e2e-$h" unshare --mount --propagation private -- bash -c '
       mount -t cgroup2 none /sys/fs/cgroup
+      echo $$ > "/sys/fs/cgroup/$0-daemon/cgroup.procs"
       mkdir -p /run/netns && mount -t tmpfs tmpfs /run/netns
-      exec "$@"' _ \
-    env RUST_LOG=info,machined=debug target/debug/machined run \
-      --control-plane http://10.99.0.1:8080 \
+      exec "$@"' "e2e-$h" \
+    env RUST_LOG=info,machined=debug,machined_lazy=debug target/debug/machined run \
+      --control-plane http://127.0.0.1:8080 \
       --state-dir "/var/lib/e2e/$h" \
       --data-dir "/srv/e2e/$h" \
       --enroll-token-file "/tmp/enroll-$h" \
       --runtime gvisor \
-      --zfs-root "e2e-moves-$h/m" \
+      --lazy-volumes --nbd-netns /proc/1/ns/net "${storage[@]}" \
       --private-addr "${ADDR[$h]}" \
       --fleet-network 10.99.0.0/24 \
-      --replicate-every-secs 5 \
+      --writeback-secs 5 \
       --move-dir "/dev/shm/e2e-moves-$h" \
       --cgroup-parent "e2e-$h" \
       "${vm_args[@]}" >"/tmp/machined-$h.log" 2>&1 &
@@ -191,6 +254,20 @@ wait -n "${pids[@]}" || status=$?
 if kill -0 "$cp_pid" 2>/dev/null; then
   echo "FAIL: a machined exited"
   status=1
+fi
+
+kill "$dump_pid" 2>/dev/null; wait "$dump_pid" 2>/dev/null
+if [[ $status -ne 0 ]]; then
+  echo "== the idle connection on the fleet's network"
+  tcpdump -nn -e -v -r /tmp/echo.pcap 'tcp port 9002' 2>/dev/null | tail -n 80
+  echo "== the stream on the fleet's network (its last packets, and its flags)"
+  tcpdump -nn -e -r /tmp/echo.pcap 'tcp port 9000' 2>/dev/null | tail -n 40
+  tcpdump -nn -e -r /tmp/echo.pcap 'tcp port 9000 and (tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0)' 2>/dev/null | tail -n 20
+  for h in "${HOSTS[@]}"; do
+    echo "== host $h's conntrack (ports 9000 and 9002)"
+    ip netns exec "e2e-$h" conntrack -L -p tcp --dport 9000 2>/dev/null
+    ip netns exec "e2e-$h" conntrack -L -p tcp --dport 9002 2>/dev/null
+  done
 fi
 
 for h in "${HOSTS[@]}"; do
@@ -209,6 +286,11 @@ for id in m_e2emoves9 m_e2emoves10 m_e2emoves11; do
     status=1
   fi
 done
+# The account's chunk key ([9; 32]).
+if grep -qF "$(head -c 32 /dev/zero | tr '\0' '\t' | base64)" /tmp/machined-*.log; then
+  echo "FAIL: a chunk key was logged"
+  status=1
+fi
 if grep -qE '10\.99\.0\.1:8080/o/|mv_[0-9a-f]{64}' /tmp/machined-*.log; then
   echo "FAIL: a presigned URL or a move token was logged"
   status=1

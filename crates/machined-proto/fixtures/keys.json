@@ -4,7 +4,11 @@
     {
       "machine": "m_0123456789abcdefghijklmnop",
       "generation": 3,
-      "key": "c2VjcmV0LWtleS1ieXRlcy0zMi1ieXRlcy1sb25nISE="
+      "key": "c2VjcmV0LWtleS1ieXRlcy0zMi1ieXRlcy1sb25nISE=",
+      "chunks": {
+        "domain": "acct_0123456789",
+        "key": "YWNjb3VudC1jaHVuay1rZXktYnl0ZXMtMzItbG9uZyE="
+      }
     }
   ]
 }

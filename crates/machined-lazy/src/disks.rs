@@ -16,7 +16,7 @@
 //! A host lost at any step loses nothing the last settled snapshot holds; what it had dirty is
 //! what's lost (seconds of writes).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ use crate::cache::{Cache, Plain};
 use crate::crypto::{BlobId, DomainKey};
 use crate::fetch::{Fetcher, Prefetched};
 use crate::format::{
-    BlobRef, Footer, HotChunk, PACK_MAGIC, PAGE_ENTRIES, PackId, Page, Root, VolumeRoot,
+    BlobRef, Footer, HotChunk, MAX_PACKS, PACK_MAGIC, PAGE_ENTRIES, PackId, Page, Root, VolumeRoot,
 };
 use crate::volume::{Ctx, Files, Frozen, Recorder, Volume};
 use crate::{Error, Result};
@@ -47,6 +47,15 @@ const SEAL_AT_ONCE: usize = 8;
 const META_MAX: usize = 64 << 20;
 /// How long a wake's working set is recorded.
 pub const HOT_WINDOW: Duration = Duration::from_secs(60);
+/// Past this many packs a root reaches, a write-back repacks: the live blobs of the packs
+/// holding the least of them are copied into its own pack, so a machine that wrote a little at
+/// a time for days doesn't need thousands of packs (each a `GET` on a cold read, and a row
+/// garbage collection counts). Down to three quarters of it, at most [`REPACK_MAX`] bytes a
+/// round.
+pub const PACKS_SOFT: usize = 1024;
+pub const REPACK_MAX: u64 = 64 << 20;
+/// Blobs fetched at once for a repack.
+const REPACK_AT_ONCE: usize = 8;
 
 /// What every machine on a host shares.
 pub struct Store {
@@ -54,6 +63,8 @@ pub struct Store {
     pub plain: Arc<Plain>,
     /// The chunk size of new volumes.
     pub chunk: u32,
+    /// Past this many packs a write-back repacks ([`PACKS_SOFT`]; tests set fewer).
+    pub packs_soft: usize,
     /// This boot's id (`volume::boot_id()`).
     pub boot: Arc<str>,
 }
@@ -166,6 +177,10 @@ pub struct Prepared {
     /// Chunks the snapshot changed, and how many of them were already stored (deduplicated).
     pub chunks: u64,
     pub deduped: u64,
+    /// Bytes of chunks the snapshot holds (not holes).
+    pub stored_bytes: u64,
+    /// Blobs copied out of sparse packs into this one ([`PACKS_SOFT`]).
+    pub repacked: u64,
     /// Blobs new in this snapshot, by where they are: they go in the host's cache once stored.
     fresh: Vec<BlobRef>,
     settles: Vec<Settle>,
@@ -429,6 +444,24 @@ impl Disks {
             .generation
     }
 
+    /// Snapshot numbers go on past `seq` (the machine's newest anywhere, as a move's source or
+    /// the control plane knows it).
+    pub fn seq_at_least(&self, seq: u64) -> Result<()> {
+        {
+            let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            if local.seq >= seq {
+                return Ok(());
+            }
+            local.seq = seq;
+        }
+        self.save()
+    }
+
+    /// The last snapshot number used.
+    pub fn seq(&self) -> u64 {
+        self.local.lock().unwrap_or_else(|e| e.into_inner()).seq
+    }
+
     /// Takes a new generation (a move or restore here): the next snapshot carries it.
     pub fn set_generation(&self, generation: u64) -> Result<()> {
         self.view
@@ -505,22 +538,23 @@ impl Disks {
     }
 
     /// Step 1 of a write-back (see the module docs). `None`: nothing changed since the settled
-    /// snapshot, at this generation.
-    pub async fn prepare(&self, spool: &Path) -> Result<Option<Prepared>> {
+    /// snapshot, at this generation, and it isn't `force`d (a machine coming to rest needs a
+    /// snapshot that says so, even with nothing new in it).
+    pub async fn prepare(&self, spool: &Path, force: bool) -> Result<Option<Prepared>> {
         let guard = self.writeback.lock().await;
-        let result = self.prepare_locked(spool).await;
+        let result = self.prepare_locked(spool, force).await;
         drop(guard);
         result
     }
 
-    async fn prepare_locked(&self, spool: &Path) -> Result<Option<Prepared>> {
+    async fn prepare_locked(&self, spool: &Path, force: bool) -> Result<Option<Prepared>> {
         let ctx = &self.ctx;
         // One instant for every volume.
         let members: Vec<Vec<u32>> = {
             let _alone = ctx.barrier.write().await;
             self.volumes.iter().map(|v| v.freeze()).collect()
         };
-        let result = self.seal(spool, &members).await;
+        let result = self.seal(spool, &members, force).await;
         let ks: Vec<u64> = self.volumes.iter().map(|v| v.thaw().unwrap_or(0)).collect();
         let mut prepared = match result {
             Ok(Some(p)) => p,
@@ -533,7 +567,12 @@ impl Disks {
         Ok(Some(prepared))
     }
 
-    async fn seal(&self, spool: &Path, members: &[Vec<u32>]) -> Result<Option<Prepared>> {
+    async fn seal(
+        &self,
+        spool: &Path,
+        members: &[Vec<u32>],
+        force: bool,
+    ) -> Result<Option<Prepared>> {
         let ctx = &self.ctx;
         let hot_new = ctx.recorder.take();
         let (generation, old_pages, old_hot, at, root_generation) = {
@@ -548,7 +587,8 @@ impl Disks {
         };
         // A new generation (a move, a restore) is a new snapshot even with nothing written, so
         // the control plane holds one taken at it.
-        if members.iter().all(Vec::is_empty)
+        if !force
+            && members.iter().all(Vec::is_empty)
             && hot_new.is_none()
             && at.is_some()
             && generation == root_generation
@@ -636,29 +676,16 @@ impl Disks {
                     .map(|(c, _)| *c as usize / PAGE_ENTRIES)
                     .collect();
                 for p in touched {
-                    let entries: Vec<Option<BlobRef>> = (0..PAGE_ENTRIES)
-                        .map(|i| base.get(p * PAGE_ENTRIES + i).copied().flatten())
-                        .collect();
-                    let page = Page { entries };
-                    pages[p] = if page.is_empty() {
-                        None
-                    } else {
-                        let plain = page.encode();
-                        let id = ctx.key.id(&plain);
-                        match pages[p]
-                            .filter(|b| b.id == id)
-                            .or_else(|| in_this.get(&id).copied())
-                        {
-                            Some(b) => Some(b),
-                            None => {
-                                let sealed = ctx.key.seal_as(id, &plain);
-                                let b = writer.append(id, &sealed, false)?;
-                                in_this.insert(id, b);
-                                fresh.push(b);
-                                Some(b)
-                            }
-                        }
-                    };
+                    pages[p] = put_page(
+                        &ctx.key,
+                        &base,
+                        p,
+                        pages[p],
+                        &HashSet::new(),
+                        &mut writer,
+                        &mut in_this,
+                        &mut fresh,
+                    )?;
                 }
                 settles.push((vi, 0, became));
                 new_pages.push((pages, base));
@@ -673,11 +700,32 @@ impl Disks {
             }
             return Err(e);
         }
+        let repacked = match self
+            .repack(
+                &mut new_pages,
+                &mut settles,
+                &mut writer,
+                &mut in_this,
+                &mut fresh,
+            )
+            .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                writer.discard();
+                for id in &pins {
+                    self.store.cache().unpin(&ctx.domain, id);
+                }
+                return Err(e);
+            }
+        };
         let mut packs = BTreeSet::new();
         let mut volumes = Vec::new();
         let mut pages_only = Vec::new();
+        let mut stored_bytes = 0u64;
         for (vi, (pages, base)) in new_pages.into_iter().enumerate() {
             let v = &self.volumes[vi];
+            stored_bytes += base.iter().flatten().count() as u64 * u64::from(v.chunk);
             packs.extend(base.iter().flatten().map(|b| b.pack));
             packs.extend(pages.iter().flatten().map(|b| b.pack));
             volumes.push(VolumeRoot {
@@ -689,6 +737,18 @@ impl Disks {
             pages_only.push(pages);
         }
         packs.insert(writer.current_id());
+        if packs.len() > MAX_PACKS {
+            // Never a root nothing could read back: its chunks stay dirty, and the next round
+            // repacks further.
+            writer.discard();
+            for id in &pins {
+                self.store.cache().unpin(&ctx.domain, id);
+            }
+            return Err(Error::Invalid(format!(
+                "a snapshot would reach {} packs (at most {MAX_PACKS})",
+                packs.len()
+            )));
+        }
         let root = Root {
             machine: ctx.machine.clone(),
             generation,
@@ -720,6 +780,8 @@ impl Disks {
             new_bytes,
             chunks,
             deduped,
+            stored_bytes,
+            repacked,
             fresh,
             settles,
             pins,
@@ -727,15 +789,136 @@ impl Disks {
         }))
     }
 
+    /// Past [`PACKS_SOFT`] packs, copies the live blobs of the packs holding the least of them
+    /// into this write-back's pack (sealed bytes as they are: a blob's ciphertext is a function
+    /// of its plaintext), then points the chunks, their pages and their settles at the copies.
+    /// A blob that can't be fetched stays where it is. Returns the blobs copied.
+    async fn repack(
+        &self,
+        volumes: &mut [(PageRefs, PageRefs)],
+        settles: &mut [Settle],
+        writer: &mut PackWriter,
+        in_this: &mut HashMap<BlobId, BlobRef>,
+        fresh: &mut Vec<BlobRef>,
+    ) -> Result<u64> {
+        let ours = writer.ids();
+        let mut live: HashMap<PackId, u64> = HashMap::new();
+        for (pages, base) in volumes.iter() {
+            for b in base.iter().chain(pages.iter()).flatten() {
+                if !ours.contains(&b.pack) {
+                    *live.entry(b.pack).or_default() += u64::from(b.len);
+                }
+            }
+        }
+        let soft = self.store.packs_soft.max(4);
+        if live.len() + ours.len() <= soft {
+            return Ok(0);
+        }
+        let mut sparse: Vec<(u64, PackId)> = live.into_iter().map(|(p, b)| (b, p)).collect();
+        sparse.sort_unstable();
+        let excess = sparse.len() + ours.len() - soft * 3 / 4;
+        let mut leaving = HashSet::new();
+        let mut bytes = 0u64;
+        for (b, p) in sparse {
+            if leaving.len() >= excess || (bytes + b > REPACK_MAX && !leaving.is_empty()) {
+                break;
+            }
+            bytes += b;
+            leaving.insert(p);
+        }
+        // Each blob once, however many chunks name it.
+        let mut wanted: Vec<BlobRef> = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, base) in volumes.iter() {
+            for b in base.iter().flatten() {
+                if leaving.contains(&b.pack) && !in_this.contains_key(&b.id) && seen.insert(b.id) {
+                    wanted.push(*b);
+                }
+            }
+        }
+        let (domain, machine) = (self.ctx.domain.clone(), self.ctx.machine.clone());
+        let fetcher = self.store.fetcher.clone();
+        let fetched = futures_util::stream::iter(wanted)
+            .map(|b| {
+                let (fetcher, domain, machine) = (fetcher.clone(), domain.clone(), machine.clone());
+                async move { (b, fetcher.demand(&domain, &machine, &b).await) }
+            })
+            .buffered(REPACK_AT_ONCE);
+        futures_util::pin_mut!(fetched);
+        let mut copied = 0u64;
+        let mut stuck = HashSet::new();
+        while let Some((b, sealed)) = fetched.next().await {
+            match sealed {
+                Ok(sealed) if sealed.len() == b.len as usize => {
+                    let nb = writer.append(b.id, &sealed, true)?;
+                    in_this.insert(b.id, nb);
+                    fresh.push(nb);
+                    copied += 1;
+                }
+                Ok(_) => {
+                    stuck.insert(b.pack);
+                }
+                Err(e) => {
+                    tracing::warn!(machine = %self.ctx.machine, pack = %b.pack.hex(), error = %e, "repacking: a blob stays where it is");
+                    stuck.insert(b.pack);
+                }
+            }
+        }
+        for (vi, (pages, base)) in volumes.iter_mut().enumerate() {
+            let mut touched = BTreeSet::new();
+            for (c, slot) in base.iter_mut().enumerate() {
+                let Some(b) = *slot else { continue };
+                if !leaving.contains(&b.pack) {
+                    continue;
+                }
+                if let Some(nb) = in_this.get(&b.id).copied() {
+                    *slot = Some(nb);
+                    if let Some(s) = settles.iter_mut().find(|s| s.0 == vi) {
+                        s.2.push((c as u32, Some(nb)));
+                    }
+                    touched.insert(c / PAGE_ENTRIES);
+                }
+            }
+            for (p, page) in pages.iter().enumerate() {
+                if page.is_some_and(|b| leaving.contains(&b.pack)) {
+                    touched.insert(p);
+                }
+            }
+            // A page leaves its pack unless one of its chunks couldn't.
+            let moving: HashSet<PackId> = leaving.difference(&stuck).copied().collect();
+            for p in touched {
+                pages[p] = put_page(
+                    &self.ctx.key,
+                    base,
+                    p,
+                    pages[p],
+                    &moving,
+                    writer,
+                    in_this,
+                    fresh,
+                )?;
+            }
+        }
+        if copied > 0 {
+            tracing::debug!(machine = %self.ctx.machine, packs = leaving.len(), blobs = copied, bytes, "repacked");
+        }
+        Ok(copied)
+    }
+
     /// Step 2: every pack into object storage.
     pub async fn upload(&self, p: &Prepared) -> Result<()> {
         let objects = self.store.fetcher.objects().clone();
         let machine = self.ctx.machine.clone();
+        let generation = p.generation;
         let puts = futures_util::stream::iter(p.packs.iter().cloned())
             .map(|f| {
                 let objects = objects.clone();
                 let machine = machine.clone();
-                async move { objects.put(&machine, f.id, &f.path, f.len, f.sha256).await }
+                async move {
+                    objects
+                        .put(&machine, generation, f.id, &f.path, f.len, f.sha256)
+                        .await
+                }
             })
             .buffer_unordered(PUT_AT_ONCE);
         futures_util::pin_mut!(puts);
@@ -754,18 +937,8 @@ impl Disks {
             local.generation = local.generation.max(p.generation);
         }
         self.save()?;
-        for (vi, k, blobs) in &p.settles {
-            self.volumes[*vi].settle(*k, blobs).await?;
-        }
-        {
-            let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
-            view.at = Some(p.root_at);
-            view.root_generation = p.generation;
-            view.seq = p.seq;
-            view.pages = p.pages.clone();
-            view.hot = p.root.hot.clone();
-        }
-        // New blobs are in object storage now: the cache may keep them.
+        // New blobs are in object storage now: the cache keeps them, before their chunks
+        // turn clean and their bytes here are dropped.
         let cache = self.store.cache();
         let mut opened: HashMap<PackId, File> = HashMap::new();
         for b in &p.fresh {
@@ -785,6 +958,17 @@ impl Disks {
             if std::os::unix::fs::FileExt::read_exact_at(file, &mut sealed, b.offset).is_ok() {
                 let _ = cache.put(&self.ctx.domain, b, &sealed);
             }
+        }
+        for (vi, k, blobs) in &p.settles {
+            self.volumes[*vi].settle(*k, blobs).await?;
+        }
+        {
+            let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
+            view.at = Some(p.root_at);
+            view.root_generation = p.generation;
+            view.seq = p.seq;
+            view.pages = p.pages.clone();
+            view.hot = p.root.hot.clone();
         }
         for id in &p.pins {
             cache.unpin(&self.ctx.domain, id);
@@ -820,16 +1004,24 @@ impl Disks {
         self.volumes.iter().map(|v| v.base_mark()).collect()
     }
 
-    /// Everything written since `marks`, volume by volume, with its current bytes.
-    pub async fn changed_since(&self, marks: &[u64]) -> Result<Vec<(u8, u32, Frozen)>> {
+    /// Every chunk written since `marks`, volume by volume: read each with
+    /// [`Disks::chunk_now`] (one at a time, so an increment is never whole in memory).
+    pub fn changed_since(&self, marks: &[u64]) -> Vec<(u8, u32)> {
         let mut out = Vec::new();
         for (i, v) in self.volumes.iter().enumerate() {
             let k = marks.get(i).copied().unwrap_or(0);
-            for (c, f) in v.changed_since(k).await? {
-                out.push((i as u8, c, f));
-            }
+            out.extend(v.changed_since(k).into_iter().map(|c| (i as u8, c)));
         }
-        Ok(out)
+        out
+    }
+
+    /// Chunk `chunk` of volume `volume` as it is now.
+    pub async fn chunk_now(&self, volume: u8, chunk: u32) -> Result<Frozen> {
+        self.volumes
+            .get(volume as usize)
+            .ok_or_else(|| Error::Invalid(format!("no volume {volume}")))?
+            .chunk_now(chunk)
+            .await
     }
 
     /// Takes a chunk a move's source sent.
@@ -860,6 +1052,9 @@ impl Disks {
 
 /// Loads a snapshot: its root, then every index page (in parallel, coalesced), then each
 /// volume's base by chunk.
+/// A volume's index pages (or its chunk table): where each entry's blob is, if it has one.
+type PageRefs = Vec<Option<BlobRef>>;
+
 async fn load(ctx: &Arc<Ctx>, at: &RootAt) -> Result<(Root, Vec<Vec<Option<BlobRef>>>)> {
     let sealed = ctx
         .fetcher
@@ -913,6 +1108,41 @@ fn view_of(root: &Root, at: Option<RootAt>) -> View {
 }
 
 /// Writes blobs into pack files, starting a new one past [`PACK_MAX`].
+/// Page `p` of a volume whose chunks are `base`, sealed into `writer` unless `old` already is
+/// it (and isn't in a pack that's `leaving`). `None` for a page of holes.
+#[allow(clippy::too_many_arguments)]
+fn put_page(
+    key: &DomainKey,
+    base: &[Option<BlobRef>],
+    p: usize,
+    old: Option<BlobRef>,
+    leaving: &HashSet<PackId>,
+    writer: &mut PackWriter,
+    in_this: &mut HashMap<BlobId, BlobRef>,
+    fresh: &mut Vec<BlobRef>,
+) -> Result<Option<BlobRef>> {
+    let entries: Vec<Option<BlobRef>> = (0..PAGE_ENTRIES)
+        .map(|i| base.get(p * PAGE_ENTRIES + i).copied().flatten())
+        .collect();
+    let page = Page { entries };
+    if page.is_empty() {
+        return Ok(None);
+    }
+    let plain = page.encode();
+    let id = key.id(&plain);
+    if let Some(b) = old
+        .filter(|b| b.id == id && !leaving.contains(&b.pack))
+        .or_else(|| in_this.get(&id).copied())
+    {
+        return Ok(Some(b));
+    }
+    let sealed = key.seal_as(id, &plain);
+    let b = writer.append(id, &sealed, false)?;
+    in_this.insert(id, b);
+    fresh.push(b);
+    Ok(Some(b))
+}
+
 struct PackWriter {
     dir: PathBuf,
     current: Option<Open>,
@@ -953,6 +1183,15 @@ impl PackWriter {
             hash,
         });
         Ok(())
+    }
+
+    /// Every pack this write-back writes.
+    fn ids(&self) -> HashSet<PackId> {
+        self.done
+            .iter()
+            .map(|f| f.id)
+            .chain(self.current.as_ref().map(|o| o.id))
+            .collect()
     }
 
     fn current_id(&self) -> PackId {

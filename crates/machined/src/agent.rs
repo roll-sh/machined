@@ -5,8 +5,8 @@ mod commands;
 mod moves;
 mod pressure;
 pub use pressure::GROWTH_WINDOW;
-mod replicate;
 mod target;
+mod writeback;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,9 +17,9 @@ use anyhow::Context;
 use machined_proto::{
     Cause, Command, CommandKind, ErrorCode, FetchReport, Hello, HostError, HostFacts, HostMessage,
     HostUsage, MachineKey, MachineRecord, MachineState, MachineUsage, MemoryHealth, MoveReport,
-    Outcome, PROTOCOL_VERSION, ReplicaObject, Reply, Secret, Usage,
+    Outcome, PROTOCOL_VERSION, PackUrl, Reply, Secret, SnapshotAck, Usage,
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::config::Config;
@@ -36,7 +36,7 @@ const QUIET_SAMPLE: Duration = Duration::from_secs(5);
 
 /// What the agent runs with besides the runtime.
 pub struct Parts {
-    /// Where machines' disks live: encrypted ZFS datasets, or the runtimes' own files.
+    /// Where machines' disks live: lazy volumes in the chunk store, or the runtimes' own files.
     pub storage: Arc<dyn Storage>,
     /// Where flows are seen (conntrack), for `quiet` and a move's gaps.
     pub probe: Arc<dyn Probe>,
@@ -45,16 +45,19 @@ pub struct Parts {
     /// The WireGuard interface to the gateways (AWS hosts): its peers come from the control
     /// plane.
     pub wireguard: Option<Arc<dyn crate::wireguard::Wireguard>>,
+    /// Object storage as the control plane signs it, for the chunk store.
+    pub hub: Option<Arc<crate::packs::Hub>>,
 }
 
 impl Parts {
-    /// No datasets and no moves: the host as it was before replication.
+    /// No lazy volumes and no moves: disks stay on the host.
     pub fn plain() -> Parts {
         Parts {
             storage: Arc::new(Plain),
             probe: default_probe(),
             moves: MoveFacts::default(),
             wireguard: None,
+            hub: None,
         }
     }
 }
@@ -68,8 +71,6 @@ pub fn default_probe() -> Arc<dyn Probe> {
 pub fn default_probe() -> Arc<dyn Probe> {
     Arc::new(quiet::FakeFlows::default())
 }
-
-type UploadKey = (String, u64, u64);
 
 pub struct Agent<R> {
     config: Config,
@@ -93,18 +94,24 @@ pub struct Agent<R> {
     memory_history: Mutex<pressure::History>,
     /// When usage last carried disk use (`disk_every`).
     disk_sampled: Mutex<Option<Instant>>,
+    /// The chunk cache's watermarks as the control plane set them (percentages of the pool),
+    /// and the pool's size as last read: the cache gets what everything else leaves under them.
+    cache_percent: Mutex<(u8, u8)>,
+    pool_total: Mutex<Option<u64>>,
     /// Disk keys, in memory only.
     keys: Keys,
     /// CPU and flow samples per machine, for `quiet`.
     watch: Mutex<quiet::Watch>,
-    /// Replica uploads waiting for their URL.
-    uploads: Mutex<HashMap<UploadKey, oneshot::Sender<Secret>>>,
+    /// The chunk store's requests to the control plane.
+    hub: Option<Arc<crate::packs::Hub>>,
+    /// One write-back at a time per machine; an eviction waits for the one in flight.
+    writing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Moves this host expects: machine → SHA-256 of the source's one-use token.
     incoming: Mutex<HashMap<String, String>>,
     /// Moves in flight on either side, so `abort` reaches them past the machine's lock.
     cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
-    /// Wakes the replication loop early (a machine went to sleep, the host is leaving).
-    replicate_now: tokio::sync::Notify,
+    /// Wakes the write-back loop early (a machine came to rest, the host is leaving).
+    writeback_now: tokio::sync::Notify,
     leaving: AtomicBool,
     http: reqwest::Client,
 }
@@ -179,12 +186,15 @@ impl<R: Runtime> Agent<R> {
             stalled_since: Mutex::default(),
             memory_history: Mutex::default(),
             disk_sampled: Mutex::default(),
+            cache_percent: Mutex::new((70, 65)),
+            pool_total: Mutex::default(),
             keys: Keys::default(),
             watch: Mutex::default(),
-            uploads: Mutex::default(),
+            hub: parts.hub,
+            writing: Mutex::default(),
             incoming: Mutex::default(),
             cancels: Mutex::default(),
-            replicate_now: tokio::sync::Notify::new(),
+            writeback_now: tokio::sync::Notify::new(),
             leaving: AtomicBool::new(false),
             http,
         })
@@ -195,6 +205,36 @@ impl<R: Runtime> Agent<R> {
         for key in keys {
             if let Err(e) = self.keys.put(&key) {
                 warn!(machine = %key.machine, error = %e, "a disk key machined can't use");
+            }
+        }
+    }
+
+    /// Serves the volumes of every machine that has them here but isn't served (after
+    /// machined restarted: the kernel held their I/O since), once its key came. Keys are in
+    /// memory only, so nothing here can open before they do.
+    pub async fn reopen(&self) {
+        if !self.storage.replication() {
+            return;
+        }
+        let machines = self.shared().store.machines().unwrap_or_default();
+        for m in machines {
+            let id = m.spec.id.as_str();
+            if matches!(m.record.state, MachineState::Moved)
+                || self.storage.disks(id).is_some()
+                || self.keys.get(id, m.spec.generation).is_none()
+                || self.shared().store.evicting(id).ok().flatten().is_some()
+                || !self.storage.exists(id).await
+            {
+                continue;
+            }
+            let lock = self.machine_lock(id);
+            let _guard = lock.lock().await;
+            if self.storage.disks(id).is_some() {
+                continue;
+            }
+            match self.open_disks(&m).await {
+                Ok(()) => info!(machine = id, "volumes served again"),
+                Err(e) => warn!(machine = id, error = %e.message, "serving the volumes again"),
             }
         }
     }
@@ -222,23 +262,62 @@ impl<R: Runtime> Agent<R> {
         }
     }
 
-    /// The URL for a replica upload a machine asked for.
-    pub fn replica_url(&self, object: ReplicaObject, url: Secret) {
-        let key = (object.machine, object.generation, object.seq);
-        let waiter = self
-            .uploads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
-        match waiter {
-            Some(tx) => {
-                let _ = tx.send(url);
-            }
-            None => warn!(machine = %key.0, seq = key.2, "a replica URL nothing waits for"),
+    /// [`ServerMessage::PackUrl`](machined_proto::ServerMessage::PackUrl).
+    pub fn pack_url(&self, machine: String, pack: String, url: Secret) {
+        if let Some(hub) = &self.hub {
+            hub.pack_url(machine, pack, url);
         }
     }
 
-    /// Sends a message up the link, if there is one.
+    /// [`ServerMessage::PackUrls`](machined_proto::ServerMessage::PackUrls).
+    pub fn pack_urls(&self, machine: String, urls: Vec<PackUrl>, missing: Vec<String>) {
+        if let Some(hub) = &self.hub {
+            hub.pack_urls(machine, urls, missing);
+        }
+    }
+
+    /// [`ServerMessage::SnapshotAck`](machined_proto::ServerMessage::SnapshotAck).
+    pub fn snapshot_ack(&self, ack: SnapshotAck) {
+        if let Some(hub) = &self.hub {
+            hub.snapshot_ack(ack);
+        }
+    }
+
+    /// The chunk cache's watermarks, as percentages of the host's pool (what machines' disks
+    /// can use). The cache gets what the rest of the pool leaves under them, re-read with every
+    /// usage report, so cached chunks give way to machines' own data.
+    pub async fn cache_limits(&self, high_percent: u8, low_percent: u8) {
+        let high = high_percent.min(95);
+        *self.cache_percent.lock().unwrap_or_else(|e| e.into_inner()) =
+            (high, low_percent.min(high));
+        let host = self.runtime.host().await;
+        let total = match self.storage.pool_bytes().await {
+            Some(t) => t,
+            None => host.disk_total_bytes,
+        };
+        *self.pool_total.lock().unwrap_or_else(|e| e.into_inner()) = Some(total);
+        let (high, low) = self.fit_cache(total, host.disk_free_bytes);
+        info!(
+            high_percent,
+            low_percent,
+            high_mib = high >> 20,
+            low_mib = low >> 20,
+            "chunk cache limits"
+        );
+    }
+
+    /// Sets the cache's watermarks from the pool's size and what's free on it now; answers them.
+    fn fit_cache(&self, total: u64, free: u64) -> (u64, u64) {
+        let Some(cache) = self.storage.cache() else {
+            return (0, 0);
+        };
+        let (high_percent, low_percent) =
+            *self.cache_percent.lock().unwrap_or_else(|e| e.into_inner());
+        let (high, low) = cache_watermarks(total, free, cache.bytes, high_percent, low_percent);
+        self.storage.cache_limits(high, low);
+        (high, low)
+    }
+
     fn send(&self, message: HostMessage) {
         self.shared().send(message);
     }
@@ -316,11 +395,17 @@ impl<R: Runtime> Agent<R> {
             machines,
         }))
         .context("queueing hello")?;
+        if let Some(hub) = &self.hub {
+            hub.connect(tx.clone());
+        }
         shared.outbox = Some(tx);
         Ok(())
     }
 
     pub fn disconnect(&self) {
+        if let Some(hub) = &self.hub {
+            hub.disconnect();
+        }
         self.shared().outbox = None;
     }
 
@@ -367,6 +452,12 @@ impl<R: Runtime> Agent<R> {
             }
         }
         Ok(())
+    }
+
+    fn writeback_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, l| Arc::strong_count(l) > 1);
+        locks.entry(id.to_string()).or_default().clone()
     }
 
     fn machine_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -425,7 +516,7 @@ impl<R: Runtime> Agent<R> {
         if let Some(f) = &fetched {
             info!(
                 command = %command.id, %machine, objects = f.objects, bytes = f.bytes,
-                parallel = f.parallel, fetch_ms = f.fetch_ms, total_ms = f.total_ms,
+                stored_bytes = f.stored_bytes, fetch_ms = f.fetch_ms, total_ms = f.total_ms,
                 "fetched from object storage"
             );
         }
@@ -600,23 +691,26 @@ impl<R: Runtime> Agent<R> {
                     .await
                     .unwrap_or(host.disk_total_bytes),
             );
+            *self.pool_total.lock().unwrap_or_else(|e| e.into_inner()) = disk_total;
         }
-        let replica_seqs: HashMap<String, u64> = {
+        let pool = *self.pool_total.lock().unwrap_or_else(|e| e.into_inner());
+        self.fit_cache(pool.unwrap_or(host.disk_total_bytes), host.disk_free_bytes);
+        let mut kept_seqs: HashMap<String, u64> = HashMap::new();
+        let mut dirty: HashMap<String, u64> = HashMap::new();
+        {
             let shared = self.shared();
-            shared
-                .store
-                .machines()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|m| {
-                    let chain = shared.store.chain(&m.spec.id).ok()?;
-                    let (seq, _) = chain
-                        .last
-                        .filter(|_| chain.generation == m.spec.generation)?;
-                    Some((m.spec.id, seq))
-                })
-                .collect()
-        };
+            for m in shared.store.machines().unwrap_or_default() {
+                if let Ok(kept) = shared.store.kept(&m.spec.id)
+                    && let Some(seq) = kept.newest
+                    && kept.generation == m.spec.generation
+                {
+                    kept_seqs.insert(m.spec.id.clone(), seq);
+                }
+                if let Some(d) = self.storage.disks(&m.spec.id) {
+                    dirty.insert(m.spec.id.clone(), d.dirty_bytes());
+                }
+            }
+        }
         let watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen = self.cpu_seen.lock().unwrap_or_else(|e| e.into_inner());
         let mut high_seen = self.high_seen.lock().unwrap_or_else(|e| e.into_inner());
@@ -654,7 +748,8 @@ impl<R: Runtime> Agent<R> {
                     cpu_ms: s.cpu_total_ms.checked_sub(before).unwrap_or(s.cpu_total_ms),
                     memory_bytes: s.memory_bytes,
                     quiet: watch.quiet(&s.id),
-                    replica_seq: replica_seqs.get(&s.id).copied(),
+                    snapshot_seq: kept_seqs.get(&s.id).copied(),
+                    dirty_bytes: dirty.get(&s.id).copied().unwrap_or(0),
                     memory,
                     disk_used_bytes: disk_used.get(&s.id).copied(),
                     id: s.id,
@@ -682,6 +777,7 @@ impl<R: Runtime> Agent<R> {
                 cpu_load: host.load_one / f64::from(host.cpus.max(1)),
                 disk_free_bytes: host.disk_free_bytes,
                 disk_total_bytes: disk_total,
+                cache: self.storage.cache(),
                 draining: self.draining(),
             },
             machines,
@@ -766,4 +862,40 @@ fn settle(record: &mut MachineRecord, seen: Option<&Observed>, why: &str) -> boo
     record.state = state;
     record.error = error;
     true
+}
+
+/// The chunk cache's watermarks in bytes: `high_percent` and `low_percent` of the pool, less
+/// what the rest of it (machines' own data, anything else) uses now. Cached chunks are all in
+/// object storage, so they're what gives way when the pool fills.
+fn cache_watermarks(
+    total: u64,
+    free: u64,
+    cache: u64,
+    high_percent: u8,
+    low_percent: u8,
+) -> (u64, u64) {
+    let other = total.saturating_sub(free).saturating_sub(cache);
+    let share = |percent: u8| (total / 100 * u64::from(percent)).saturating_sub(other);
+    let high = share(high_percent);
+    (high, share(low_percent).min(high))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_watermarks;
+
+    const GB: u64 = 1 << 30;
+
+    #[test]
+    fn the_cache_gives_way_to_what_else_fills_the_pool() {
+        // 1000 GB, 100 GB of it machines' data, 200 GB cached: the cache may hold up to 70 %
+        // of the pool less the 100 GB, and trims to 65 % less it.
+        let total = 1000 * GB;
+        let (high, low) = cache_watermarks(total, total - 300 * GB, 200 * GB, 70, 65);
+        assert_eq!(high, total / 100 * 70 - 100 * GB);
+        assert_eq!(low, total / 100 * 65 - 100 * GB);
+        // Machines' data past the watermarks leaves the cache nothing.
+        let (high, low) = cache_watermarks(total, total - 750 * GB, 0, 70, 65);
+        assert_eq!((high, low), (0, 0));
+    }
 }

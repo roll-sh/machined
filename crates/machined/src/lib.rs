@@ -5,7 +5,6 @@ pub mod bundle;
 pub mod config;
 pub mod disk;
 pub mod enroll;
-pub mod fetch;
 pub mod files;
 pub mod gateway;
 pub mod image;
@@ -14,6 +13,7 @@ pub mod link;
 pub mod memory;
 pub mod moves;
 pub mod network;
+pub mod packs;
 pub mod quiet;
 pub mod runtime;
 pub mod storage;
@@ -41,8 +41,8 @@ pub async fn run<R: Runtime>(config: Config, runtime: Arc<R>) -> anyhow::Result<
     run_with(config, runtime, Parts::plain()).await
 }
 
-/// [`run`], with the host's storage (ZFS datasets or not) and flow probe given. A host whose
-/// disks are datasets and that has a private address also replicates and takes part in moves.
+/// [`run`], with the host's storage (the chunk store or not) and flow probe given. A host whose
+/// disks are lazy volumes writes them back, and with a private address takes part in moves.
 pub async fn run_with<R: Runtime>(
     config: Config,
     runtime: Arc<R>,
@@ -75,7 +75,7 @@ pub async fn run_with<R: Runtime>(
             ))
         }
         Some(_) => {
-            tracing::warn!("a private address, but disks aren't ZFS datasets: no moves here");
+            tracing::warn!("a private address, but disks aren't lazy volumes: no moves here");
             None
         }
         None => None,
@@ -112,10 +112,10 @@ pub async fn run_with<R: Runtime>(
     ));
     tasks.spawn(agent.clone().usage_loop());
     tasks.spawn(agent.clone().quiet_loop());
-    if let Some(every) = config.replicate_every
+    if let Some(every) = config.writeback_every
         && replication
     {
-        tasks.spawn(agent.clone().replicate_loop(every));
+        tasks.spawn(agent.clone().writeback_loop(every));
     }
     if let Some((listener, acceptor)) = mover {
         tasks.spawn(moves::listen(

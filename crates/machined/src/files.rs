@@ -30,6 +30,14 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Empties `dir` (a missing one is empty), then removes it if it can: a dir that's a mount
 /// point (a ZFS dataset's) stays, empty.
+/// [`clear_dir`] off the async workers (the dir may be on a lazy volume).
+pub async fn clear_dir_async(dir: &Path) -> std::io::Result<()> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || clear_dir(&dir))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 pub fn clear_dir(dir: &Path) -> std::io::Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,

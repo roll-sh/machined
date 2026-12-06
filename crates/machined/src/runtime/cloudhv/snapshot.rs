@@ -33,7 +33,7 @@ pub fn seal(dir: &Path) -> io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// Removes the snapshot. On ZFS the dir is the checkpoint dataset's mountpoint: it's emptied,
+/// Removes the snapshot. With lazy volumes the dir is the checkpoint volume's mountpoint: it's emptied,
 /// not removed.
 pub fn drop(dir: &Path) -> io::Result<()> {
     crate::files::clear_dir(dir)

@@ -1,0 +1,6 @@
+{
+  "type": "snapshot_ack",
+  "machine": "m_0123456789abcdefghijklmnop",
+  "seq": 43,
+  "kept": true
+}

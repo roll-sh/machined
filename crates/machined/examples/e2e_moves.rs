@@ -1,6 +1,6 @@
 //! The control plane `scripts/e2e-moves.sh` runs two machineds against (hosts `a` at
 //! 10.99.0.2 and `b` at 10.99.0.3, each in its own network namespace on one Linux host, each
-//! with its own ZFS pool). It measures every row of the targets table in docs/moves.md with
+//! with its own lazy volumes over NBD). It measures every row of the targets table in docs/moves.md with
 //! real machines, and exits 0 only when every row met its target:
 //!
 //! | Move                  | Pause p50 | Pause p99 | Connections reset | Processes restarted |
@@ -16,8 +16,8 @@
 //! 203.0.113.1, an outside address behind the fleet's gateway (this namespace), to the
 //! machines' fleet addresses, routed here as `/32`s to the host that has them. The route
 //! switches when the target's `moved_in` record arrives, as the gateways' will. Before each move
-//! the target is prepared from the replica chain the holder uploaded (here, over HTTP), so
-//! replication runs end to end too.
+//! the target adopts the newest snapshot the holder wrote back (its packs here, over HTTP), so
+//! write-back and adoption run end to end too.
 //!
 //! A reset (the stream or the idle connection closing or failing), a gap in the counter, a
 //! stalled stream, a second boot (each machine appends to `$HOME/boots` on boot, read over TCP
@@ -66,6 +66,16 @@ const QUIET: &str = "echo boot >> \"$HOME/boots\"; \
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("disconnect") {
+        disconnect(&args[2..]);
+        return;
+    }
+    if let [_, mode, from, to] = &args[..]
+        && mode == "forward"
+    {
+        forward(from, to).await;
+        return;
+    }
     let [_, listen, image, with_vm] = &args[..] else {
         panic!("usage: e2e_moves <listen addr> <image> <with vm: yes|no>");
     };
@@ -208,9 +218,11 @@ impl Row {
         }
         match self.target {
             Target::InGap => self.in_gap == self.pauses.len(),
+            // The client's longest gap is the pause it saw: it's held to the p99 too.
             Target::Pause { p50, p99 } => {
                 Row::percentile(&self.pauses, 50).is_some_and(|v| v <= p50)
                     && Row::percentile(&self.pauses, 99).is_some_and(|v| v <= p99)
+                    && self.client_gaps.iter().all(|g| *g <= p99)
             }
         }
     }
@@ -315,10 +327,24 @@ async fn measure(
 
         if let Some(stream) = &stream {
             match stream.after_move().await {
-                Ok(gap) => row.client_gaps.push(gap.as_millis() as u64),
+                Ok(gap) => {
+                    let gap = gap.as_millis() as u64;
+                    row.client_gaps.push(gap);
+                    println!(
+                        "e2e-moves: move {}: the client's longest gap {gap} ms",
+                        n + 1
+                    );
+                    if let Target::Pause { p99, .. } = row.target
+                        && gap > p99
+                    {
+                        diagnose(addr, STREAM_PORT).await;
+                        break;
+                    }
+                }
                 Err(e) => {
                     row.resets += 1;
                     println!("e2e-moves: move {}: the stream: {e}", n + 1);
+                    diagnose(addr, STREAM_PORT).await;
                     break;
                 }
             }
@@ -328,11 +354,19 @@ async fn measure(
         {
             row.resets += 1;
             println!("e2e-moves: move {}: the idle connection: {e}", n + 1);
+            diagnose(addr, ECHO_PORT).await;
             break;
         }
+        // Its home holds one line per boot: more is a restart, none is lost writes.
         let booted = boots(addr).await?;
         if booted != 1 {
             row.restarts += booted.saturating_sub(1);
+            if booted == 0 {
+                row.error = Some(format!(
+                    "move {}: its home lost what it wrote at boot",
+                    n + 1
+                ));
+            }
             println!(
                 "e2e-moves: move {}: the machine booted {booted} times",
                 n + 1
@@ -342,6 +376,19 @@ async fn measure(
     }
     fleet.delete(&machine).await?;
     Ok(row)
+}
+
+/// `$E2E_DIAG`, when set: what the script wants to see at a reset or a stall, before anything is
+/// cleaned up, with the machine's address and port in `DIAG_ADDR` and `DIAG_PORT`.
+async fn diagnose(addr: Ipv4Addr, port: u16) {
+    if let Ok(cmd) = std::env::var("E2E_DIAG") {
+        let _ = tokio::process::Command::new("bash")
+            .args(["-c", &cmd])
+            .env("DIAG_ADDR", addr.to_string())
+            .env("DIAG_PORT", port.to_string())
+            .status()
+            .await;
+    }
 }
 
 /// How many times the machine booted (its `$HOME/boots`, over TCP 9001).
@@ -555,8 +602,8 @@ struct Fleet {
 
 #[derive(Default)]
 struct Shared {
-    /// Every replica object stored, by machine: (host, when, object).
-    stored: Mutex<Vec<(usize, Instant, ReplicaObject)>>,
+    /// Every snapshot kept: (host, when, snapshot).
+    stored: Mutex<Vec<(usize, Instant, Snapshot)>>,
     /// Fleet addresses by machine, to switch routes on `moved_in`.
     addresses: Mutex<HashMap<String, Ipv4Addr>>,
     /// The newest generation each machine moved in at.
@@ -591,14 +638,18 @@ fn token_of(index: usize) -> String {
     format!("mh_e2e_{}", HOSTS[index].0)
 }
 
-/// A machine's disk key: the same bytes at every generation (a raw ZFS stream stays encrypted
-/// with it), sent before each command that needs it.
+/// A machine's disk key (the same bytes at every generation) and the one account's chunk key,
+/// sent before each command that needs them.
 fn key(machine: &str, generation: u64) -> MachineKey {
     let bytes: Vec<u8> = machine.bytes().cycle().take(32).collect();
     MachineKey {
         machine: machine.into(),
         generation,
         key: Secret(base64::engine::general_purpose::STANDARD.encode(bytes)),
+        chunks: ChunkKey {
+            domain: "e2e".into(),
+            key: Secret(base64::engine::general_purpose::STANDARD.encode([9u8; 32])),
+        },
     }
 }
 
@@ -653,7 +704,10 @@ impl Fleet {
     }
 
     fn send_keys(&self, host: usize, key: MachineKey) {
-        self.shared.secrets.lock().unwrap().push(key.key.0.clone());
+        let mut secrets = self.shared.secrets.lock().unwrap();
+        secrets.push(key.key.0.clone());
+        secrets.push(key.chunks.key.0.clone());
+        drop(secrets);
         self.hosts[host].send(&ServerMessage::Keys { keys: vec![key] });
     }
 
@@ -705,55 +759,36 @@ impl Fleet {
             .map(drop)
     }
 
-    /// The holder's newest replica chain (oldest first), once it uploaded one after it got the
-    /// machine.
-    async fn chain(&self, machine: &Placed) -> Result<Vec<ReplicaPart>, String> {
+    /// The newest snapshot the holder kept since it got the machine.
+    async fn newest(&self, machine: &Placed) -> Result<SnapshotRef, String> {
         let until = Instant::now() + Duration::from_secs(300);
         loop {
             let notified = self.shared.changed.notified();
-            if let Some(chain) = self.resolve_chain(machine) {
-                return Ok(chain);
+            let newest = self
+                .shared
+                .stored
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(host, at, s)| {
+                    *host == machine.holder && *at >= machine.since && s.machine == machine.id
+                })
+                .max_by_key(|(_, _, s)| s.seq)
+                .map(|(_, _, s)| SnapshotRef {
+                    seq: s.seq,
+                    root: s.root.clone(),
+                });
+            if let Some(newest) = newest {
+                return Ok(newest);
             }
             if Instant::now() > until {
                 return Err(format!(
-                    "no replica of {} from {} in 300 s",
+                    "no snapshot of {} from {} in 300 s",
                     machine.id, HOSTS[machine.holder].0
                 ));
             }
             let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
         }
-    }
-
-    fn resolve_chain(&self, machine: &Placed) -> Option<Vec<ReplicaPart>> {
-        let stored = self.shared.stored.lock().unwrap();
-        let mine = |o: &ReplicaObject| o.machine == machine.id && o.sha256.is_some();
-        let newest = stored
-            .iter()
-            .filter(|(host, at, o)| *host == machine.holder && *at >= machine.since && mine(o))
-            .max_by_key(|(_, _, o)| o.seq)?;
-        let by_seq: HashMap<u64, &ReplicaObject> = stored
-            .iter()
-            .filter(|(_, _, o)| mine(o))
-            .map(|(_, _, o)| (o.seq, o))
-            .collect();
-        let mut chain = vec![newest.2.clone()];
-        while let Some(base) = chain.last().and_then(|o| o.base_seq) {
-            chain.push((*by_seq.get(&base)?).clone());
-        }
-        chain.reverse();
-        let base_url = &self.shared.base_url;
-        let parts: Vec<ReplicaPart> = chain
-            .into_iter()
-            .map(|object| {
-                let url = format!("{base_url}/o/{}", object_key(&object));
-                self.shared.secrets.lock().unwrap().push(url.clone());
-                ReplicaPart {
-                    object,
-                    url: Secret(url),
-                }
-            })
-            .collect();
-        Some(parts)
     }
 
     async fn wait_quiet(&self, machine: &Placed, within: Duration) {
@@ -782,14 +817,14 @@ impl Fleet {
         }
     }
 
-    /// Prepares the other host from the holder's chain and moves the machine there.
+    /// Prepares the other host from the holder's newest snapshot and moves the machine there.
     async fn move_once(
         &self,
         machine: &mut Placed,
         deadline_secs: u32,
     ) -> Result<MoveReport, String> {
         let (from, to) = (machine.holder, 1 - machine.holder);
-        let replica = self.chain(machine).await?;
+        let from_snapshot = self.newest(machine).await?;
         let generation = machine.generation + 1;
         let token = format!(
             "mv_{}",
@@ -802,12 +837,13 @@ impl Fleet {
         let record = self.hosts[to]
             .command(CommandKind::Prepare {
                 spec: Box::new(machine.spec(generation)),
-                replica,
+                from: Some(from_snapshot),
                 incoming_move: Some(IncomingMove {
                     from_host: self.hosts[from].host_id.clone(),
                     token_sha256: hex::encode(Sha256::digest(token.as_bytes())),
                 }),
                 arrive: Default::default(),
+                prefetch: Default::default(),
             })
             .await?;
         if record.map(|r| r.state) != Some(MachineState::Incoming) {
@@ -862,9 +898,42 @@ impl Fleet {
     }
 }
 
-fn object_key(object: &ReplicaObject) -> String {
-    format!("{}-{}-{}", object.machine, object.generation, object.seq)
+/// `e2e_moves forward <listen> <to>`: a host's loopback control plane (machined takes plain
+/// HTTP on loopback only), forwarded to this one on the bridge.
+async fn forward(from: &str, to: &str) {
+    let listener = tokio::net::TcpListener::bind(from)
+        .await
+        .expect("binding the forward");
+    loop {
+        let Ok((mut inbound, _)) = listener.accept().await else {
+            continue;
+        };
+        let to = to.to_string();
+        tokio::spawn(async move {
+            if let Ok(mut outbound) = tokio::net::TcpStream::connect(&to).await {
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            }
+        });
+    }
 }
+
+/// `e2e_moves disconnect <index>…`: takes away the NBD devices the run's machineds served
+/// (the script's cleanup, after it killed them), from the initial network namespace.
+#[cfg(target_os = "linux")]
+fn disconnect(indices: &[String]) {
+    use machined_lazy::nbd::linux;
+    linux::use_netns(std::path::Path::new("/proc/1/ns/net")).expect("the initial namespace");
+    for index in indices {
+        let Ok(index) = index.parse() else { continue };
+        match linux::disconnect(index) {
+            Ok(()) => println!("e2e-moves: disconnected /dev/nbd{index}"),
+            Err(e) => println!("e2e-moves: /dev/nbd{index}: {e}"),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn disconnect(_: &[String]) {}
 
 /// Routes a fleet address to a host, as the gateways do.
 async fn route(addr: Ipv4Addr, via: Ipv4Addr) -> Result<(), String> {
@@ -911,7 +980,7 @@ impl HostLink {
         );
         assert!(
             facts.replication,
-            "host {} doesn't replicate (ZFS)",
+            "host {} has no lazy volumes",
             HOSTS[index].0
         );
         assert_eq!(
@@ -987,46 +1056,84 @@ impl HostLink {
                     shared.changed.notify_waiters();
                 }
             }
-            HostMessage::ReplicaUpload(object) => {
-                let url = format!("{}/o/{}", shared.base_url, object_key(&object));
+            HostMessage::PackUpload {
+                machine,
+                generation,
+                pack,
+            } => {
+                println!(
+                    "e2e-moves: host {host}: pack of {machine} gen {generation}, {} B",
+                    pack.bytes
+                );
+                let url = format!("{}/o/{}", shared.base_url, pack.pack);
                 shared.secrets.lock().unwrap().push(url.clone());
-                self.send(&ServerMessage::ReplicaUrl {
-                    object,
+                self.send(&ServerMessage::PackUrl {
+                    machine,
+                    pack: pack.pack,
                     url: Secret(url),
                 });
             }
-            HostMessage::ReplicaStored(object) => {
+            HostMessage::PackUrls { machine, packs } => {
+                let objects = shared.objects.lock().unwrap();
+                let (held, missing): (Vec<String>, Vec<String>) =
+                    packs.into_iter().partition(|p| objects.contains_key(p));
+                drop(objects);
+                let urls = held
+                    .into_iter()
+                    .map(|pack| {
+                        let url = format!("{}/o/{pack}", shared.base_url);
+                        shared.secrets.lock().unwrap().push(url.clone());
+                        PackUrl {
+                            pack,
+                            url: Secret(url),
+                        }
+                    })
+                    .collect();
+                self.send(&ServerMessage::PackUrls {
+                    machine,
+                    urls,
+                    missing,
+                });
+            }
+            HostMessage::SnapshotStored(snapshot) => {
+                let objects = shared.objects.lock().unwrap();
+                let uploaded = snapshot.new_packs.iter().all(|p| {
+                    objects.get(&p.pack).is_some_and(|body| {
+                        body.len() as u64 == p.bytes
+                            && hex::encode(Sha256::digest(body)) == p.sha256
+                    })
+                });
+                let gone: Vec<String> = snapshot
+                    .packs
+                    .iter()
+                    .filter(|p| !objects.contains_key(*p))
+                    .cloned()
+                    .collect();
+                drop(objects);
+                let kept = uploaded && gone.is_empty();
                 println!(
-                    "e2e-moves: host {host}: replica {} seq {} ({}, {} B)",
-                    object.machine,
-                    object.seq,
-                    object
-                        .base_seq
-                        .map_or("full".to_string(), |b| format!("since {b}")),
-                    object.bytes
+                    "e2e-moves: host {host}: snapshot {} seq {} ({} new packs, {} B stored){}",
+                    snapshot.machine,
+                    snapshot.seq,
+                    snapshot.new_packs.len(),
+                    snapshot.stored_bytes,
+                    if kept { "" } else { ": not kept" }
                 );
-                let stored_ok = shared
-                    .objects
-                    .lock()
-                    .unwrap()
-                    .get(&object_key(&object))
-                    .is_some_and(|body| {
-                        body.len() as u64 == object.bytes
-                            && object.sha256.as_deref()
-                                == Some(hex::encode(Sha256::digest(body)).as_str())
-                    });
-                if !stored_ok {
-                    println!(
-                        "e2e-moves: host {host}: a replica's size or sha256 doesn't match what was stored"
-                    );
-                    return;
+                self.send(&ServerMessage::SnapshotAck(SnapshotAck {
+                    machine: snapshot.machine.clone(),
+                    seq: snapshot.seq,
+                    kept,
+                    gone,
+                    reason: (!kept).then(|| "a pack isn't what was uploaded".into()),
+                }));
+                if kept {
+                    shared
+                        .stored
+                        .lock()
+                        .unwrap()
+                        .push((self.index, Instant::now(), snapshot));
+                    shared.changed.notify_waiters();
                 }
-                shared
-                    .stored
-                    .lock()
-                    .unwrap()
-                    .push((self.index, Instant::now(), object));
-                shared.changed.notify_waiters();
             }
             HostMessage::Usage(usage) => {
                 let mut quiet = shared.quiet.lock().unwrap();
@@ -1118,9 +1225,17 @@ async fn put_object(
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
-    // Object storage needs the length up front: never a chunked upload.
+    // Object storage needs the length up front (never a chunked upload) and, as R2 does,
+    // refuses bytes that don't match the signed checksum.
     if headers.get("content-length").is_none() {
         return StatusCode::LENGTH_REQUIRED;
+    }
+    let checksum = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&body));
+    if headers
+        .get("x-amz-checksum-sha256")
+        .is_some_and(|v| v.as_bytes() != checksum.as_bytes())
+    {
+        return StatusCode::BAD_REQUEST;
     }
     app.shared
         .objects
@@ -1130,9 +1245,34 @@ async fn put_object(
     StatusCode::OK
 }
 
-async fn get_object(State(app): State<App>, Path(key): Path<String>) -> impl IntoResponse {
-    match app.shared.objects.lock().unwrap().get(&key) {
-        Some(body) => (StatusCode::OK, body.clone()).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+/// A pack, or the byte range asked for (`bytes=a-b`, or the last `n` with `bytes=-n`).
+async fn get_object(
+    State(app): State<App>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let objects = app.shared.objects.lock().unwrap();
+    let Some(body) = objects.get(&key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(range) = headers
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes="))
+    else {
+        return (StatusCode::OK, body.clone()).into_response();
+    };
+    let len = body.len();
+    let (start, end) = match range.split_once('-') {
+        Some(("", n)) => match n.parse::<usize>() {
+            Ok(n) => (len.saturating_sub(n), len),
+            Err(_) => return StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+        },
+        Some((a, b)) => match (a.parse::<usize>(), b.parse::<usize>()) {
+            (Ok(a), Ok(b)) if a <= b && a < len => (a, (b + 1).min(len)),
+            _ => return StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+        },
+        None => return StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+    };
+    (StatusCode::PARTIAL_CONTENT, body[start..end].to_vec()).into_response()
 }

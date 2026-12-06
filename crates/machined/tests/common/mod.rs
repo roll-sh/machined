@@ -16,10 +16,11 @@ use axum::{Json, Router};
 use machined::Config;
 use machined::quiet::FakeFlows;
 use machined::runtime::fake::Fake;
-use machined::storage::fake::Fake as FakeZfs;
+use machined::storage::fake::Fake as FakeDisks;
 use machined_proto::{
     Cause, Command, CommandKind, EnrollRequest, EnrollResponse, Env, Hello, HostMessage,
-    MachineRecord, MachineSpec, NetworkPolicy, Outcome, Reply, ServerMessage, Size,
+    MachineRecord, MachineSpec, NetworkPolicy, Outcome, PackUrl, Reply, Secret, ServerMessage,
+    Size, Snapshot, SnapshotAck, SnapshotRef,
 };
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -34,6 +35,8 @@ pub struct ControlPlane {
     links: mpsc::UnboundedReceiver<Link>,
     /// The facts of the last enrollment.
     pub enrolled: Arc<std::sync::Mutex<Option<machined_proto::HostFacts>>>,
+    /// Object storage and the snapshots hosts stored in it.
+    pub bucket: Arc<Bucket>,
 }
 
 #[derive(Clone)]
@@ -41,6 +44,124 @@ struct Shared {
     links: mpsc::UnboundedSender<Link>,
     enrolled: Arc<Mutex<bool>>,
     facts: Arc<std::sync::Mutex<Option<machined_proto::HostFacts>>>,
+    bucket: Arc<Bucket>,
+}
+
+/// The control plane's part in the chunk store, answered on every link as it comes: a URL for
+/// each pack a host uploads or reads, and an ack for each snapshot (kept when every pack it
+/// reads is stored, unless `refuse_next` says otherwise).
+pub struct Bucket {
+    pub objects: Objects,
+    /// Every snapshot kept, in order.
+    pub snapshots: std::sync::Mutex<Vec<Snapshot>>,
+    /// The next snapshot isn't kept, for this reason.
+    pub refuse_next: std::sync::Mutex<Option<String>>,
+}
+
+impl Bucket {
+    fn url(&self, pack: &str) -> Secret {
+        Secret(format!("{}/o/{pack}", self.objects.url))
+    }
+
+    /// What a link's message asks of object storage, answered; `None` for anything else.
+    fn answer(&self, message: &HostMessage) -> Option<ServerMessage> {
+        match message {
+            HostMessage::PackUpload { machine, pack, .. } => Some(ServerMessage::PackUrl {
+                machine: machine.clone(),
+                pack: pack.pack.clone(),
+                url: self.url(&pack.pack),
+            }),
+            HostMessage::PackUrls { machine, packs } => {
+                let stored = self.objects.stored.lock().unwrap();
+                let (held, missing): (Vec<&String>, Vec<&String>) =
+                    packs.iter().partition(|p| stored.contains_key(*p));
+                Some(ServerMessage::PackUrls {
+                    machine: machine.clone(),
+                    urls: held
+                        .into_iter()
+                        .map(|p| PackUrl {
+                            pack: p.clone(),
+                            url: self.url(p),
+                        })
+                        .collect(),
+                    missing: missing.into_iter().cloned().collect(),
+                })
+            }
+            HostMessage::SnapshotStored(snapshot) => {
+                let missing: Vec<String> = {
+                    let stored = self.objects.stored.lock().unwrap();
+                    snapshot
+                        .packs
+                        .iter()
+                        .filter(|p| !stored.contains_key(*p))
+                        .cloned()
+                        .collect()
+                };
+                let refused = self.refuse_next.lock().unwrap().take();
+                let reason = refused.or_else(|| {
+                    (!missing.is_empty()).then(|| format!("packs missing: {missing:?}"))
+                });
+                if reason.is_none() {
+                    self.snapshots.lock().unwrap().push(snapshot.clone());
+                }
+                Some(ServerMessage::SnapshotAck(SnapshotAck {
+                    machine: snapshot.machine.clone(),
+                    seq: snapshot.seq,
+                    kept: reason.is_none(),
+                    gone: missing,
+                    reason,
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// The machine's newest kept snapshot.
+    pub fn newest(&self, machine: &str) -> Option<Snapshot> {
+        self.snapshots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.machine == machine)
+            .max_by_key(|s| s.seq)
+            .cloned()
+    }
+
+    /// Waits for a kept snapshot of the machine that `ok` likes.
+    pub async fn until(&self, machine: &str, ok: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            if let Some(s) = self
+                .snapshots
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|s| s.machine == machine && ok(s))
+            {
+                return s.clone();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no such snapshot of {machine}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits for a snapshot holding the machine at rest as its record `seq` is now.
+    pub async fn resting(&self, machine: &str, record_seq: u64) -> Snapshot {
+        self.until(machine, |s| s.resting_seq == Some(record_seq))
+            .await
+    }
+}
+
+/// Where to wake from.
+pub fn from(snapshot: &Snapshot) -> SnapshotRef {
+    SnapshotRef {
+        seq: snapshot.seq,
+        root: snapshot.root.clone(),
+    }
 }
 
 /// One link as the control plane sees it.
@@ -59,10 +180,16 @@ impl ControlPlane {
     pub async fn start() -> ControlPlane {
         let (tx, links) = mpsc::unbounded_channel();
         let enrolled: Arc<std::sync::Mutex<Option<machined_proto::HostFacts>>> = Arc::default();
+        let bucket = Arc::new(Bucket {
+            objects: Objects::start().await,
+            snapshots: Default::default(),
+            refuse_next: Default::default(),
+        });
         let shared = Shared {
             links: tx,
             enrolled: Arc::default(),
             facts: enrolled.clone(),
+            bucket: bucket.clone(),
         };
         let app = Router::new()
             .route(machined_proto::ENROLL_PATH, post(enroll))
@@ -75,6 +202,7 @@ impl ControlPlane {
             url,
             links,
             enrolled,
+            bucket,
         }
     }
 
@@ -128,6 +256,12 @@ async fn bridge(mut socket: WebSocket, shared: Shared) {
             frame = socket.recv() => match frame {
                 Some(Ok(Message::Text(text))) => {
                     let message: HostMessage = serde_json::from_str(&text).unwrap();
+                    if let Some(answer) = shared.bucket.answer(&message) {
+                        let text = serde_json::to_string(&answer).unwrap();
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            return;
+                        }
+                    }
                     let _ = up_tx.send(message);
                 }
                 Some(Ok(_)) => {}
@@ -138,11 +272,14 @@ async fn bridge(mut socket: WebSocket, shared: Shared) {
 }
 
 impl Link {
-    /// The next message that isn't usage.
+    /// The next message that isn't usage, nor object storage's (the bucket answers those).
     pub async fn recv(&mut self) -> HostMessage {
         loop {
             match self.recv_any().await {
-                HostMessage::Usage(_) => continue,
+                HostMessage::Usage(_)
+                | HostMessage::PackUpload { .. }
+                | HostMessage::PackUrls { .. }
+                | HostMessage::SnapshotStored(_) => continue,
                 m => return m,
             }
         }
@@ -252,8 +389,10 @@ pub struct Host {
     pub dir: tempfile::TempDir,
     pub runtime: Arc<Fake>,
     pub config: Config,
-    /// Set: disks are (fake) ZFS datasets, so the host replicates and moves machines.
-    pub zfs: Option<Arc<FakeZfs>>,
+    /// Set: disks are lazy volumes (served nowhere), so the host writes back and moves
+    /// machines.
+    pub disks: Option<Arc<FakeDisks>>,
+    pub hub: Option<Arc<machined::packs::Hub>>,
     pub flows: Arc<FakeFlows>,
     /// Set: the host reaches the fleet over (fake) WireGuard.
     pub wireguard: Option<Arc<machined::wireguard::Fake>>,
@@ -286,17 +425,29 @@ impl Host {
             dir,
             runtime: Arc::new(Fake::new()),
             config,
-            zfs: None,
+            disks: None,
+            hub: None,
             flows: Arc::default(),
             wireguard: None,
             task: None,
         }
     }
 
-    /// A host whose disks are datasets, with a move listener on 127.0.0.1.
+    /// A host whose disks are lazy volumes, with a move listener on 127.0.0.1.
     pub fn replicating(cp: &ControlPlane) -> Host {
         let mut host = Host::new(cp);
-        host.zfs = Some(Arc::new(FakeZfs::new()));
+        machined::install_crypto();
+        let hub = Arc::new(machined::packs::Hub::default());
+        let objects = Arc::new(machined_lazy::objects::Http::new(
+            reqwest::Client::new(),
+            hub.clone(),
+            None,
+        ));
+        host.disks = Some(Arc::new(FakeDisks::for_tests(
+            &host.dir.path().join("lazy"),
+            objects,
+        )));
+        host.hub = Some(hub);
         host.config.private_addr = Some(std::net::Ipv4Addr::LOCALHOST);
         host.config.move_port = 0;
         host.config.fleet_networks = vec!["127.0.0.0/8".parse().unwrap()];
@@ -304,8 +455,8 @@ impl Host {
         host
     }
 
-    pub fn zfs(&self) -> &FakeZfs {
-        self.zfs.as_deref().expect("a replicating host")
+    pub fn disks(&self) -> &FakeDisks {
+        self.disks.as_deref().expect("a host with lazy volumes")
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -313,16 +464,21 @@ impl Host {
     }
 
     pub fn start(&mut self) {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_env("TEST_LOG"))
+            .with_test_writer()
+            .try_init();
         let config = self.config.clone();
         let runtime = self.runtime.clone();
-        if let Some(zfs) = &self.zfs {
-            runtime.keep_checkpoints_on(zfs.clone());
+        if let Some(disks) = &self.disks {
+            runtime.keep_checkpoints_on(disks.clone());
         }
         let parts = machined::Parts {
-            storage: match &self.zfs {
-                Some(zfs) => zfs.clone(),
+            storage: match &self.disks {
+                Some(disks) => disks.clone(),
                 None => Arc::new(machined::storage::Plain),
             },
+            hub: self.hub.clone(),
             probe: self.flows.clone(),
             moves: Default::default(),
             wireguard: self
@@ -368,12 +524,19 @@ pub fn key(machine: &str, generation: u64) -> machined_proto::MachineKey {
         machine: machine.into(),
         generation,
         key: machined_proto::Secret(base64::engine::general_purpose::STANDARD.encode(bytes)),
+        // Every test machine is one account's: moves read each other's chunks.
+        chunks: machined_proto::ChunkKey {
+            domain: "acct_1".into(),
+            key: machined_proto::Secret(
+                base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+            ),
+        },
     }
 }
 
-/// Object storage for replicas: PUT and GET under `/o/<key>`, bodies kept in memory. A PUT
-/// must carry its SHA-256 (`x-amz-checksum-sha256`, base64) and is refused when the body isn't
-/// that, as S3 and R2 refuse it; GETs take a `Range` unless `ranges` is turned off.
+/// Object storage for packs: PUT and GET under `/o/<key>`, bodies kept in memory. A PUT must
+/// carry its SHA-256 (`x-amz-checksum-sha256`, base64) and is refused when the body isn't
+/// that, as S3 and R2 refuse it; GETs take a `Range` (`a-b`, or `-n` for the last n bytes).
 #[derive(Clone, Default)]
 pub struct Objects {
     pub url: String,
@@ -432,8 +595,12 @@ impl Objects {
                             .and_then(|r| r.to_str().ok())
                             .and_then(|r| r.strip_prefix("bytes="))
                             .and_then(|r| r.split_once('-'))
-                            .and_then(|(a, b)| {
-                                Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                            .and_then(|(a, b)| match a {
+                                "" => {
+                                    let n = b.parse::<usize>().ok()?.min(body.len());
+                                    Some((body.len() - n, body.len().checked_sub(1)?))
+                                }
+                                _ => Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)),
                             });
                         match range {
                             Some((a, b))
@@ -459,12 +626,5 @@ impl Objects {
             ranges,
             ranged_gets,
         }
-    }
-
-    pub fn url_for(&self, object: &machined_proto::ReplicaObject) -> String {
-        format!(
-            "{}/o/{}-{}-{}",
-            self.url, object.machine, object.generation, object.seq
-        )
     }
 }

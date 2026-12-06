@@ -242,6 +242,13 @@ fn the_wire_matches_the_fixtures() {
                 cpu_load: 0.25,
                 disk_free_bytes: 800 << 30,
                 disk_total_bytes: Some(1800 << 30),
+                cache: Some(CacheUsage {
+                    bytes: 600 << 30,
+                    chunks: 614_400,
+                    fetched_bytes: 90 << 30,
+                    hits: 1_200_000,
+                    misses: 92_160,
+                }),
                 draining: false,
             },
             machines: vec![MachineUsage {
@@ -249,7 +256,8 @@ fn the_wire_matches_the_fixtures() {
                 memory_bytes: 900 << 20,
                 cpu_ms: 1200,
                 quiet: true,
-                replica_seq: Some(42),
+                snapshot_seq: Some(42),
+                dirty_bytes: 3 << 20,
                 memory: Some(MemoryHealth {
                     oom_kills: 1,
                     swap_bytes: 64 << 20,
@@ -283,13 +291,24 @@ fn the_wire_matches_the_fixtures() {
             },
         }),
     );
-    let object = |seq, base_seq| ReplicaObject {
+    let root = BlobAt {
+        pack: "0f".repeat(16),
+        offset: 268_435_400,
+        len: 1840,
+        id: "a1".repeat(32),
+    };
+    let snapshot = Snapshot {
         machine: "m_0123456789abcdefghijklmnop".into(),
         generation: 3,
-        seq,
-        base_seq,
-        bytes: 1 << 20,
-        sha256: Some("cd".repeat(32)),
+        seq: 43,
+        root: root.clone(),
+        packs: vec!["0e".repeat(16), "0f".repeat(16)],
+        new_packs: vec![PackObject {
+            pack: "0f".repeat(16),
+            bytes: 268_437_292,
+            sha256: "cd".repeat(32),
+        }],
+        stored_bytes: 6 << 30,
         resting_seq: None,
     };
     check(
@@ -301,21 +320,13 @@ fn the_wire_matches_the_fixtures() {
                     generation: 4,
                     ..spec()
                 }),
-                replica: vec![
-                    ReplicaPart {
-                        object: object(40, None),
-                        url: Secret("https://r2.example/full?sig=x".into()),
-                    },
-                    ReplicaPart {
-                        object: object(42, Some(40)),
-                        url: Secret("https://r2.example/inc?sig=y".into()),
-                    },
-                ],
+                from: None,
                 incoming_move: Some(IncomingMove {
                     from_host: "h_1".into(),
                     token_sha256: "ef".repeat(32),
                 }),
                 arrive: Arrival::Incoming,
+                prefetch: Prefetch::WorkingSet,
             },
         }),
     );
@@ -328,12 +339,13 @@ fn the_wire_matches_the_fixtures() {
                     generation: 3,
                     ..spec()
                 }),
-                replica: vec![ReplicaPart {
-                    object: object(40, None),
-                    url: Secret("https://r2.example/full?sig=x".into()),
-                }],
+                from: Some(SnapshotRef {
+                    seq: 43,
+                    root: root.clone(),
+                }),
                 incoming_move: None,
                 arrive: Arrival::Sleeping,
+                prefetch: Prefetch::All,
             },
         }),
     );
@@ -359,11 +371,11 @@ fn the_wire_matches_the_fixtures() {
             },
             moved: None,
             fetched: Some(FetchReport {
-                objects: 2,
-                bytes: 3 << 30,
-                parallel: 8,
-                fetch_ms: 4200,
-                total_ms: 4800,
+                objects: 3,
+                bytes: 96 << 10,
+                stored_bytes: 6 << 30,
+                fetch_ms: 140,
+                total_ms: 610,
             }),
         }),
     );
@@ -409,30 +421,85 @@ fn the_wire_matches_the_fixtures() {
                 machine: "m_0123456789abcdefghijklmnop".into(),
                 generation: 3,
                 key: Secret("c2VjcmV0LWtleS1ieXRlcy0zMi1ieXRlcy1sb25nISE=".into()),
+                chunks: ChunkKey {
+                    domain: "acct_0123456789".into(),
+                    key: Secret("YWNjb3VudC1jaHVuay1rZXktYnl0ZXMtMzItbG9uZyE=".into()),
+                },
             }],
         },
     );
     check(
-        "replica_upload",
-        HostMessage::ReplicaUpload(object(43, Some(42))),
+        "pack_upload",
+        HostMessage::PackUpload {
+            machine: "m_0123456789abcdefghijklmnop".into(),
+            generation: 3,
+            pack: snapshot.new_packs[0].clone(),
+        },
     );
     check(
-        "replica_url",
-        ServerMessage::ReplicaUrl {
-            object: object(43, Some(42)),
+        "pack_url",
+        ServerMessage::PackUrl {
+            machine: "m_0123456789abcdefghijklmnop".into(),
+            pack: "0f".repeat(16),
             url: Secret("https://r2.example/put?sig=z".into()),
         },
     );
     check(
-        "replica_stored",
-        HostMessage::ReplicaStored(object(43, Some(42))),
+        "pack_urls_request",
+        HostMessage::PackUrls {
+            machine: "m_0123456789abcdefghijklmnop".into(),
+            packs: vec!["0e".repeat(16)],
+        },
     );
     check(
-        "replica_stored_resting",
-        HostMessage::ReplicaStored(ReplicaObject {
+        "pack_urls",
+        ServerMessage::PackUrls {
+            machine: "m_0123456789abcdefghijklmnop".into(),
+            urls: vec![PackUrl {
+                pack: "0e".repeat(16),
+                url: Secret("https://r2.example/get?sig=w".into()),
+            }],
+            missing: vec!["0f".repeat(16)],
+        },
+    );
+    check(
+        "snapshot_stored",
+        HostMessage::SnapshotStored(snapshot.clone()),
+    );
+    check(
+        "snapshot_stored_resting",
+        HostMessage::SnapshotStored(Snapshot {
             resting_seq: Some(17),
-            ..object(44, Some(43))
+            seq: 44,
+            ..snapshot.clone()
         }),
+    );
+    check(
+        "snapshot_ack",
+        ServerMessage::SnapshotAck(SnapshotAck {
+            machine: "m_0123456789abcdefghijklmnop".into(),
+            seq: 43,
+            kept: true,
+            gone: vec![],
+            reason: None,
+        }),
+    );
+    check(
+        "snapshot_refused",
+        ServerMessage::SnapshotAck(SnapshotAck {
+            machine: "m_0123456789abcdefghijklmnop".into(),
+            seq: 44,
+            kept: false,
+            gone: vec!["0e".repeat(16)],
+            reason: Some("a pack it reads was deleted".into()),
+        }),
+    );
+    check(
+        "cache_limits",
+        ServerMessage::CacheLimits {
+            high_percent: 70,
+            low_percent: 65,
+        },
     );
     check(
         "leaving",
@@ -677,6 +744,10 @@ fn debug_never_prints_secrets() {
             machine: "m_1".into(),
             generation: 1,
             key: Secret("disk_key_secret".into()),
+            chunks: ChunkKey {
+                domain: "acct_1".into(),
+                key: Secret("chunk_key_secret".into()),
+            },
         },
         MoveTarget {
             host_id: "h_2".into(),
@@ -684,16 +755,8 @@ fn debug_never_prints_secrets() {
             cert_sha256: "ab".into(),
             token: Secret("mv_secret".into()),
         },
-        ReplicaPart {
-            object: ReplicaObject {
-                machine: "m_1".into(),
-                generation: 1,
-                seq: 1,
-                base_seq: None,
-                bytes: 1,
-                sha256: None,
-                resting_seq: None,
-            },
+        PackUrl {
+            pack: "0e".repeat(16),
             url: Secret("https://r2.example/?sig=url_secret".into()),
         },
     );
@@ -702,6 +765,7 @@ fn debug_never_prints_secrets() {
         "me_once",
         "mh_secret",
         "disk_key_secret",
+        "chunk_key_secret",
         "mv_secret",
         "url_secret",
     ] {

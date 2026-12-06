@@ -324,13 +324,15 @@ impl Runtime for Gvisor {
     async fn checkpoint(&self, machine: Machine<'_>) -> Result<()> {
         let id = machine.spec.id.as_str();
         let dir = self.checkpoint_dir(id);
-        files::clear_dir(&dir).map_err(internal("clearing the checkpoint dir"))?;
+        files::clear_dir_async(&dir)
+            .await
+            .map_err(internal("clearing the checkpoint dir"))?;
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(internal("making the checkpoint dir"))?;
         let compression = self.opts.uncompressed_checkpoints;
         if let Err(e) = self.save(id, &dir, compression, false).await {
-            let _ = files::clear_dir(&dir);
+            let _ = files::clear_dir_async(&dir).await;
             return Err(e);
         }
         self.remove_sandbox(id).await;
@@ -342,10 +344,18 @@ impl Runtime for Gvisor {
 
     async fn restore(&self, machine: Machine<'_>) -> Result<()> {
         let dir = self.checkpoint_dir(&machine.spec.id);
-        if !dir.join(COMPLETE).exists() {
+        // On a worker thread only through tokio::fs: the dir is on a lazy volume, whose reads
+        // the kernel may need served before it answers.
+        if !tokio::fs::try_exists(dir.join(COMPLETE))
+            .await
+            .unwrap_or(false)
+        {
             return Err(RuntimeError::internal("there's no complete checkpoint"));
         }
-        self.restore_from(machine, &dir, false).await?;
+        // Raw pages (lazy volumes) restore in the background: the machine runs while its memory
+        // still loads, each page as it's touched or as the loader reaches it (docs/lazy.md).
+        let background = self.opts.uncompressed_checkpoints;
+        self.restore_from(machine, &dir, background).await?;
         // The sandbox may still be reading the image in the background; the files go with the
         // next sleep, stop or delete. Without the marker the checkpoint no longer counts.
         let _ = tokio::fs::remove_file(dir.join(COMPLETE)).await;
@@ -353,8 +363,9 @@ impl Runtime for Gvisor {
     }
 
     async fn drop_checkpoint(&self, machine: Machine<'_>) -> Result<()> {
-        // On ZFS the dir is the checkpoint dataset's mountpoint: emptied, not removed.
-        files::clear_dir(&self.checkpoint_dir(&machine.spec.id))
+        // With lazy volumes the dir is the checkpoint volume's mountpoint: emptied, not removed.
+        files::clear_dir_async(&self.checkpoint_dir(&machine.spec.id))
+            .await
             .map_err(internal("removing the checkpoint"))
     }
 
@@ -362,7 +373,7 @@ impl Runtime for Gvisor {
         let (id, slot) = (machine.spec.id.as_str(), machine.slot);
         self.remove_sandbox(id).await;
         self.drop_checkpoint(machine).await?;
-        let _ = std::fs::remove_dir(self.checkpoint_dir(id));
+        let _ = tokio::fs::remove_dir(self.checkpoint_dir(id)).await;
         setup::detach(id, slot).await;
         self.fabric.untrack(id).await?;
         let dir = self.machine_dir(id);
@@ -395,15 +406,19 @@ impl Runtime for Gvisor {
                 },
             );
         }
+        // Each checkpoint dir is a lazy volume's mountpoint: looked at off the workers.
         let checkpoints = self.opts.data_dir.join("checkpoints");
-        for entry in std::fs::read_dir(&checkpoints)
-            .map_err(internal("listing checkpoints"))?
-            .flatten()
-        {
-            if !entry.path().join(COMPLETE).exists() {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().into_owned();
+        let complete = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
+            Ok(std::fs::read_dir(&checkpoints)?
+                .flatten()
+                .filter(|e| e.path().join(COMPLETE).exists())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect())
+        })
+        .await
+        .map_err(|e| RuntimeError::internal(format!("listing checkpoints: {e}")))?
+        .map_err(internal("listing checkpoints"))?;
+        for id in complete {
             observed
                 .entry(id.clone())
                 .or_insert(Observed {
@@ -473,11 +488,12 @@ impl Runtime for Gvisor {
             return None;
         }
         let dir = self.checkpoint_dir(&machine.spec.id);
-        let modified = std::fs::read_dir(&dir)
+        // An image is there only with its state file (a fresh volume holds `lost+found`).
+        let modified = tokio::fs::metadata(dir.join("checkpoint.img"))
+            .await
             .ok()?
-            .flatten()
-            .filter_map(|e| e.metadata().ok()?.modified().ok())
-            .max()?;
+            .modified()
+            .ok()?;
         Some((dir, modified))
     }
 

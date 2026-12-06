@@ -1,12 +1,12 @@
-//! Keys, generations, replicas and moves between two machined hosts in one process: the fake
-//! runtime, fake ZFS datasets, and the real move listener (TLS on 127.0.0.1).
+//! Keys, generations, snapshots and moves between two machined hosts in one process: the fake
+//! runtime, lazy volumes served nowhere, and the real move listener (TLS on 127.0.0.1).
 
 mod common;
 
 use common::*;
 use machined_proto::{
     Cause, CommandKind, ErrorCode, HostMessage, IncomingMove, MachineState, MoveBase, MoveTarget,
-    Outcome, ReplicaPart, Secret, ServerMessage, Tier,
+    Outcome, Secret, ServerMessage, Tier,
 };
 use sha2::{Digest, Sha256};
 
@@ -29,7 +29,7 @@ fn error_code(reply: &machined_proto::Reply) -> ErrorCode {
     }
 }
 
-/// A replicating host, started and linked, past `hello`; its facts' move target.
+/// A host with lazy volumes, started and linked, past `hello`; its facts' move target.
 async fn replicating(cp: &mut ControlPlane) -> (Host, Link, String, String) {
     let mut host = Host::replicating(cp);
     host.start();
@@ -47,12 +47,13 @@ async fn replicating(cp: &mut ControlPlane) -> (Host, Link, String, String) {
 fn prepare(id: &str, tier: Tier, generation: u64) -> CommandKind {
     CommandKind::Prepare {
         spec: Box::new(moving_spec(id, tier, generation)),
-        replica: vec![],
+        from: None,
         incoming_move: Some(IncomingMove {
             from_host: "h_a".into(),
             token_sha256: hex::encode(Sha256::digest(TOKEN.as_bytes())),
         }),
         arrive: Default::default(),
+        prefetch: Default::default(),
     }
 }
 
@@ -104,7 +105,7 @@ async fn disks_need_their_key_and_older_generations_are_refused() {
         (record.state, record.generation),
         (MachineState::Running, 1)
     );
-    assert!(host.zfs().mounted(id));
+    assert!(host.disks().mounted(id));
 
     // A placement older than the one held.
     let reply = link.run("c_3", create(0)).await;
@@ -163,7 +164,7 @@ async fn a_running_shared_machine_moves_with_its_memory_and_disk() {
     let id = "m_moves";
     placed(&mut a_link, &mut b_link, id, Tier::Shared).await;
 
-    a.zfs().write(id, "home/notes.txt", b"written on a");
+    a.disks().write(id, "home/notes.txt", b"written on a").await;
     a.runtime
         .dirty(id, 12_345, b"memory written before the move");
 
@@ -188,10 +189,10 @@ async fn a_running_shared_machine_moves_with_its_memory_and_disk() {
     assert!(b.runtime.running(id));
     assert_eq!(b.runtime.memory(id), a.runtime.memory(id));
     assert_eq!(
-        b.zfs().read(id, "home/notes.txt").as_deref(),
+        b.disks().read(id, "home/notes.txt").await.as_deref(),
         Some(&b"written on a"[..])
     );
-    assert!(b.zfs().mounted(id));
+    assert!(b.disks().mounted(id));
 
     // The token was one use.
     let reply = a_link
@@ -208,7 +209,7 @@ async fn a_running_shared_machine_moves_with_its_memory_and_disk() {
         .run("c_delete", CommandKind::Delete { machine: id.into() })
         .await;
     assert!(matches!(reply.outcome, Outcome::Ok { record: None }));
-    assert!(a.zfs().snapshot_names(id).is_empty());
+    assert!(a.disks().snapshot_names(id).await.is_empty());
 }
 
 #[tokio::test]
@@ -218,7 +219,7 @@ async fn a_vm_migrates_live_with_its_last_disk_increment_in_the_pause() {
     let (b, mut b_link, addr, cert) = replicating(&mut cp).await;
     let id = "m_vm_moves";
     placed(&mut a_link, &mut b_link, id, Tier::Vm).await;
-    a.zfs().write(id, "home.ext4", b"vm disk");
+    a.disks().write(id, "home.ext4", b"vm disk").await;
     a.runtime.dirty(id, 4 << 10, b"guest memory");
 
     let reply = a_link.run("c_send", send_to(id, &addr, &cert, TOKEN)).await;
@@ -235,7 +236,7 @@ async fn a_vm_migrates_live_with_its_last_disk_increment_in_the_pause() {
     assert!(!a.runtime.running(id) && b.runtime.running(id));
     assert_eq!(b.runtime.memory(id), a.runtime.memory(id));
     assert_eq!(
-        b.zfs().read(id, "home.ext4").as_deref(),
+        b.disks().read(id, "home.ext4").await.as_deref(),
         Some(&b"vm disk"[..])
     );
 }
@@ -256,7 +257,7 @@ async fn a_failed_move_resumes_the_source_and_abort_discards_the_target() {
     assert!(a.runtime.running(id));
 
     // The target's disk fails partway: the machine keeps running on the source.
-    b.zfs().fail_next_receive();
+    b.disks().fail_next_open();
     let reply = a_link.run("c_send", send_to(id, &addr, &cert, TOKEN)).await;
     assert_eq!(error_code(&reply), ErrorCode::MoveFailed, "{reply:?}");
     assert!(
@@ -270,7 +271,7 @@ async fn a_failed_move_resumes_the_source_and_abort_discards_the_target() {
         .run("c_abort", CommandKind::Abort { machine: id.into() })
         .await;
     assert!(matches!(reply.outcome, Outcome::Ok { record: None }));
-    assert!(!b.zfs().mounted(id) && b.zfs().snapshot_names(id).is_empty());
+    assert!(!b.disks().mounted(id) && b.disks().snapshot_names(id).await.is_empty());
     // Abort on the source, whose machine never left: nothing to do.
     let reply = a_link
         .run("c_abort_a", CommandKind::Abort { machine: id.into() })
@@ -303,11 +304,10 @@ async fn an_aborted_move_runs_the_machine_on_its_source_again() {
 }
 
 #[tokio::test]
-async fn replicas_go_up_as_increments_and_a_prepare_restores_from_them() {
-    let objects = Objects::start().await;
+async fn snapshots_go_up_as_the_disk_changes_and_a_prepare_restores_from_the_newest() {
     let mut cp = ControlPlane::start().await;
     let mut a = Host::replicating(&cp);
-    a.config.replicate_every = Some(std::time::Duration::from_millis(200));
+    a.config.writeback_every = Some(std::time::Duration::from_millis(100));
     a.start();
     let mut a_link = cp.next_link().await;
     a_link.hello().await;
@@ -315,51 +315,29 @@ async fn replicas_go_up_as_increments_and_a_prepare_restores_from_them() {
     a_link.send(ServerMessage::Keys {
         keys: vec![key(id, 1)],
     });
-    a_link.command(
-        "c_create",
-        CommandKind::Create {
-            spec: Box::new(moving_spec(id, Tier::Shared, 1)),
-        },
+    a_link
+        .run(
+            "c_create",
+            CommandKind::Create {
+                spec: Box::new(moving_spec(id, Tier::Shared, 1)),
+            },
+        )
+        .await;
+    // A new machine's first snapshot, then one for what it wrote.
+    let first = cp.bucket.until(id, |_| true).await;
+    a.disks().write(id, "home/after-first.txt", b"second").await;
+    let second = cp.bucket.until(id, |s| s.seq > first.seq).await;
+    assert_eq!(second.generation, 1);
+    let uploaded: u64 = second.new_packs.iter().map(|p| p.bytes).sum();
+    assert!(
+        uploaded < 64 << 10,
+        "only what changed goes up, compressed: {uploaded} bytes"
     );
+    // Nothing goes up while nothing changes.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(cp.bucket.newest(id).map(|s| s.seq), Some(second.seq));
 
-    // Answer uploads until three objects are stored: a full send, then increments on it (the
-    // third taken after the disk changed).
-    let mut stored = Vec::new();
-    while stored.len() < 3 {
-        match a_link.recv().await {
-            HostMessage::ReplicaUpload(object) => {
-                assert!(object.sha256.is_some() && object.bytes > 0);
-                let url = objects.url_for(&object);
-                a_link.send(ServerMessage::ReplicaUrl {
-                    object,
-                    url: Secret(url),
-                });
-            }
-            HostMessage::ReplicaStored(object) => {
-                let body = objects.stored.lock().unwrap()
-                    [&format!("{}-{}-{}", object.machine, object.generation, object.seq)]
-                    .clone();
-                assert_eq!(
-                    object.sha256.as_deref(),
-                    Some(hex::encode(Sha256::digest(&body)).as_str())
-                );
-                if stored.is_empty() {
-                    a.zfs().write(id, "home/after-first.txt", b"second");
-                }
-                stored.push(object);
-            }
-            _ => {}
-        }
-    }
-    assert_eq!(
-        stored[0].base_seq, None,
-        "the chain starts with a full send"
-    );
-    assert_eq!(stored[1].base_seq, Some(stored[0].seq));
-    assert_eq!(stored[2].base_seq, Some(stored[1].seq));
-    assert!(stored[1].seq > stored[0].seq);
-
-    // The host is lost: another restores the machine from its replicas (a cold boot).
+    // The host is lost: another restores the machine from its newest snapshot (a cold boot).
     let mut b = Host::replicating(&cp);
     b.start();
     let mut b_link = cp.next_link().await;
@@ -367,27 +345,18 @@ async fn replicas_go_up_as_increments_and_a_prepare_restores_from_them() {
     b_link.send(ServerMessage::Keys {
         keys: vec![key(id, 2)],
     });
-    let parts: Vec<ReplicaPart> = stored
-        .iter()
-        .map(|object| ReplicaPart {
-            object: object.clone(),
-            url: Secret(objects.url_for(object)),
-        })
-        .collect();
-    let restore = |parts: Vec<ReplicaPart>| CommandKind::Prepare {
-        spec: Box::new(moving_spec(id, Tier::Shared, 2)),
-        replica: parts,
-        incoming_move: None,
-        arrive: Default::default(),
-    };
-
-    // An object that isn't what was stored is refused.
-    let mut tampered = parts.clone();
-    tampered[2].object.sha256 = Some("00".repeat(32));
-    let reply = b_link.run("c_bad", restore(tampered)).await;
-    assert!(matches!(reply.outcome, Outcome::Error { .. }), "{reply:?}");
-
-    let reply = b_link.run("c_restore", restore(parts)).await;
+    let reply = b_link
+        .run(
+            "c_restore",
+            CommandKind::Prepare {
+                spec: Box::new(moving_spec(id, Tier::Shared, 2)),
+                from: Some(from(&second)),
+                incoming_move: None,
+                arrive: Default::default(),
+                prefetch: Default::default(),
+            },
+        )
+        .await;
     assert_eq!(ok_record(&reply).state, MachineState::Incoming, "{reply:?}");
     let reply = b_link
         .run(
@@ -400,7 +369,7 @@ async fn replicas_go_up_as_increments_and_a_prepare_restores_from_them() {
         .await;
     assert_eq!(ok_record(&reply).state, MachineState::Running);
     assert_eq!(
-        b.zfs().read(id, "home/after-first.txt").as_deref(),
+        b.disks().read(id, "home/after-first.txt").await.as_deref(),
         Some(&b"second"[..])
     );
 }
@@ -416,7 +385,7 @@ async fn a_sleeping_machine_moves_with_its_checkpoint_on_its_disk() {
         .run("c_sleep", CommandKind::Sleep { machine: id.into() })
         .await;
     assert_eq!(ok_record(&reply).state, MachineState::Sleeping);
-    a.zfs().write(id, "ckpt/pages", b"the checkpoint");
+    a.disks().write(id, "ckpt/pages", b"the checkpoint").await;
 
     let reply = a_link.run("c_send", send_to(id, &addr, &cert, TOKEN)).await;
     assert_eq!(ok_record(&reply).state, MachineState::Moved, "{reply:?}");
@@ -425,7 +394,7 @@ async fn a_sleeping_machine_moves_with_its_checkpoint_on_its_disk() {
     let record = moved_in(&mut b_link).await;
     assert_eq!(record.state, MachineState::Sleeping);
     assert_eq!(
-        b.zfs().read(id, "ckpt/pages").as_deref(),
+        b.disks().read(id, "ckpt/pages").await.as_deref(),
         Some(&b"the checkpoint"[..])
     );
 }
@@ -437,7 +406,7 @@ async fn a_stopped_machine_moves_with_its_disk_only_and_stays_stopped() {
     let (b, mut b_link, addr, cert) = replicating(&mut cp).await;
     let id = "m_stopped";
     placed(&mut a_link, &mut b_link, id, Tier::Shared).await;
-    a.zfs().write(id, "home/work.txt", b"kept");
+    a.disks().write(id, "home/work.txt", b"kept").await;
     let reply = a_link
         .run("c_stop", CommandKind::Stop { machine: id.into() })
         .await;
@@ -463,7 +432,7 @@ async fn a_stopped_machine_moves_with_its_disk_only_and_stays_stopped() {
         (MachineState::Stopped, 2)
     );
     assert_eq!(
-        b.zfs().read(id, "home/work.txt").as_deref(),
+        b.disks().read(id, "home/work.txt").await.as_deref(),
         Some(&b"kept"[..])
     );
     assert!(!a.runtime.running(id) && !b.runtime.running(id));
@@ -477,7 +446,7 @@ async fn a_stopped_machine_moves_with_its_disk_only_and_stays_stopped() {
 }
 
 #[tokio::test]
-async fn a_spot_interruption_says_leaving_and_pushes_every_machine_at_once() {
+async fn a_spot_interruption_says_leaving_and_writes_back_every_machine_at_once() {
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{get, put};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -515,7 +484,7 @@ async fn a_spot_interruption_says_leaving_and_pushes_every_machine_at_once() {
 
     let mut cp = ControlPlane::start().await;
     let mut host = Host::replicating(&cp);
-    host.config.replicate_every = Some(std::time::Duration::from_secs(3600));
+    host.config.writeback_every = Some(std::time::Duration::from_secs(3600));
     host.config.imds_url = Some(imds_url);
     host.start();
     let mut link = cp.next_link().await;
@@ -533,17 +502,20 @@ async fn a_spot_interruption_says_leaving_and_pushes_every_machine_at_once() {
         )
         .await;
     assert_eq!(ok_record(&reply).state, MachineState::Running);
+    host.disks()
+        .write(id, "home/work.txt", b"due in an hour")
+        .await;
 
-    let (mut leaving, mut upload) = (false, false);
-    while !(leaving && upload) {
-        match link.recv().await {
+    let (mut leaving, mut written) = (false, false);
+    while !(leaving && written) {
+        match link.recv_any().await {
             HostMessage::Leaving { at } => {
                 assert_eq!(at, "2026-12-05T12:02:00Z");
                 leaving = true;
             }
-            HostMessage::ReplicaUpload(object) => {
-                assert_eq!(object.machine, id);
-                upload = true;
+            HostMessage::SnapshotStored(snapshot) => {
+                assert_eq!(snapshot.machine, id);
+                written = true;
             }
             _ => {}
         }

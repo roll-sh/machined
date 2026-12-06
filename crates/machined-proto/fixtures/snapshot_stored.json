@@ -1,0 +1,24 @@
+{
+  "type": "snapshot_stored",
+  "machine": "m_0123456789abcdefghijklmnop",
+  "generation": 3,
+  "seq": 43,
+  "root": {
+    "pack": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+    "offset": 268435400,
+    "len": 1840,
+    "id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+  },
+  "packs": [
+    "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+    "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+  ],
+  "new_packs": [
+    {
+      "pack": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+      "bytes": 268437292,
+      "sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    }
+  ],
+  "stored_bytes": 6442450944
+}

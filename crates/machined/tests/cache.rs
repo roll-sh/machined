@@ -1,6 +1,7 @@
-//! A host's NVMe as a cache (docs/cache.md in the machines repo): a resting machine goes up to
-//! object storage whole, is evicted only when that copy is current, comes back on another host
-//! from its chain as it rested, and wakes with its memory.
+//! A host's NVMe as a cache (docs/cache.md in the machines repo): a resting machine is written
+//! back whole, is evicted only when that snapshot is current, comes back on another host by
+//! adopting it (nothing fetched but its root and index pages; chunks as they're read), and
+//! wakes with its memory.
 
 mod common;
 
@@ -8,8 +9,8 @@ use std::time::Duration;
 
 use common::*;
 use machined_proto::{
-    Arrival, CommandKind, ErrorCode, HostMessage, MachineState, Outcome, ReplicaObject,
-    ReplicaPart, Reply, Secret, ServerMessage, Tier, WakeKind,
+    Arrival, CommandKind, ErrorCode, HostMessage, MachineState, Outcome, Prefetch, Reply,
+    ServerMessage, Snapshot, Tier, WakeKind,
 };
 
 const ADDR: &str = "10.64.0.9";
@@ -30,91 +31,16 @@ fn error_code(reply: &Reply) -> ErrorCode {
     }
 }
 
-/// A replicating host uploading every 100 ms, started and past `hello`.
-async fn host(cp: &mut ControlPlane, replicate: bool) -> (Host, Link) {
+/// A host with lazy volumes, writing back every 100 ms (or never), started and past `hello`.
+async fn host(cp: &mut ControlPlane, write_back: bool) -> (Host, Link) {
     let mut host = Host::replicating(cp);
-    if replicate {
-        host.config.replicate_every = Some(Duration::from_millis(100));
+    if write_back {
+        host.config.writeback_every = Some(Duration::from_millis(100));
     }
-    // Small ranges, so a fake object is fetched in several.
-    host.config.fetch = machined::fetch::Fetch {
-        parallel: 4,
-        part: 1 << 20,
-    };
     host.start();
     let mut link = cp.next_link().await;
     link.hello().await;
     (host, link)
-}
-
-/// The control plane's side of uploads: answers each with a URL, keeps what was stored.
-struct Uploads<'a> {
-    objects: &'a Objects,
-    stored: Vec<ReplicaObject>,
-}
-
-impl Uploads<'_> {
-    fn take(&mut self, link: &Link, message: HostMessage) -> Option<HostMessage> {
-        match message {
-            HostMessage::ReplicaUpload(object) => {
-                let url = self.objects.url_for(&object);
-                link.send(ServerMessage::ReplicaUrl {
-                    object,
-                    url: Secret(url),
-                });
-                None
-            }
-            HostMessage::ReplicaStored(object) => {
-                self.stored.push(object);
-                None
-            }
-            other => Some(other),
-        }
-    }
-
-    /// Runs a command, serving uploads meanwhile.
-    async fn run(&mut self, link: &mut Link, id: &str, kind: CommandKind) -> Reply {
-        link.command(id, kind);
-        loop {
-            let m = link.recv().await;
-            match self.take(link, m) {
-                Some(HostMessage::Reply(reply)) if reply.command == id => return reply,
-                Some(HostMessage::Record { .. }) | None => {}
-                Some(m) => panic!("expected the reply to {id}, got {m:?}"),
-            }
-        }
-    }
-
-    /// Serves uploads until one holds the machine at rest as its record `seq` is now.
-    async fn until_resting(&mut self, link: &mut Link, record_seq: u64) -> ReplicaObject {
-        loop {
-            if let Some(o) = self
-                .stored
-                .iter()
-                .find(|o| o.resting_seq == Some(record_seq))
-            {
-                return o.clone();
-            }
-            let m = link.recv().await;
-            self.take(link, m);
-        }
-    }
-
-    fn parts(&self) -> Vec<ReplicaPart> {
-        // The chain: the newest full send and everything after it.
-        let start = self
-            .stored
-            .iter()
-            .rposition(|o| o.base_seq.is_none())
-            .expect("a full send");
-        self.stored[start..]
-            .iter()
-            .map(|o| ReplicaPart {
-                object: o.clone(),
-                url: Secret(self.objects.url_for(o)),
-            })
-            .collect()
-    }
 }
 
 fn evict(id: &str, seq: u64) -> CommandKind {
@@ -124,31 +50,24 @@ fn evict(id: &str, seq: u64) -> CommandKind {
     }
 }
 
-fn come_back(id: &str, parts: Vec<ReplicaPart>, arrive: Arrival) -> CommandKind {
+fn come_back(id: &str, at: &Snapshot, arrive: Arrival) -> CommandKind {
     CommandKind::Prepare {
         spec: Box::new(cache_spec(id)),
-        replica: parts,
+        from: Some(from(at)),
         incoming_move: None,
         arrive,
+        prefetch: Prefetch::WorkingSet,
     }
 }
 
-#[tokio::test]
-async fn a_sleeping_machine_is_evicted_whole_and_wakes_elsewhere_with_its_memory() {
-    let objects = Objects::start().await;
-    let mut cp = ControlPlane::start().await;
-    let (a, mut a_link) = host(&mut cp, true).await;
-    let id = "m_cold";
-    a_link.send(ServerMessage::Keys {
+/// Creates `id` on the host, and puts it to sleep (or stops it): the snapshot that holds it at
+/// rest.
+async fn resting(cp: &ControlPlane, link: &mut Link, id: &str, sleep: bool) -> Snapshot {
+    link.send(ServerMessage::Keys {
         keys: vec![key(id, 1)],
     });
-    let mut up = Uploads {
-        objects: &objects,
-        stored: vec![],
-    };
-    let created = up
+    let created = link
         .run(
-            &mut a_link,
             "c_create",
             CommandKind::Create {
                 spec: Box::new(cache_spec(id)),
@@ -156,66 +75,78 @@ async fn a_sleeping_machine_is_evicted_whole_and_wakes_elsewhere_with_its_memory
         )
         .await;
     assert_eq!(ok_record(&created).state, MachineState::Running);
-    a.zfs()
-        .write(id, "home/notes.txt", b"written before the sleep");
+    let kind = if sleep {
+        CommandKind::Sleep { machine: id.into() }
+    } else {
+        CommandKind::Stop { machine: id.into() }
+    };
+    let rested = link.run("c_rest", kind).await;
+    cp.bucket.resting(id, ok_record(&rested).seq).await
+}
+
+#[tokio::test]
+async fn a_sleeping_machine_is_evicted_whole_and_wakes_elsewhere_with_its_memory() {
+    let mut cp = ControlPlane::start().await;
+    let (a, mut a_link) = host(&mut cp, true).await;
+    let id = "m_cold";
+    a_link.send(ServerMessage::Keys {
+        keys: vec![key(id, 1)],
+    });
+    a_link
+        .run(
+            "c_create",
+            CommandKind::Create {
+                spec: Box::new(cache_spec(id)),
+            },
+        )
+        .await;
+    a.disks()
+        .write(id, "home/notes.txt", b"written before the sleep")
+        .await;
     a.runtime.dirty(id, 4096, b"state only in memory");
     let memory = a.runtime.memory(id).unwrap();
-
-    let slept = up
-        .run(
-            &mut a_link,
-            "c_sleep",
-            CommandKind::Sleep { machine: id.into() },
-        )
+    let slept = a_link
+        .run("c_sleep", CommandKind::Sleep { machine: id.into() })
         .await;
     let slept = ok_record(&slept).clone();
     assert_eq!(slept.state, MachineState::Sleeping);
-    let resting = up.until_resting(&mut a_link, slept.seq).await;
+    let at = cp.bucket.resting(id, slept.seq).await;
 
-    // An eviction for anything but the newest replica as it rests now erases nothing.
-    let wrong = up
-        .run(&mut a_link, "c_evict_old", evict(id, resting.seq - 1))
-        .await;
+    // An eviction for anything but the newest snapshot as it rests now erases nothing.
+    let wrong = a_link.run("c_evict_old", evict(id, at.seq - 1)).await;
     assert_eq!(error_code(&wrong), ErrorCode::InvalidState);
-    assert!(a.zfs().read(id, "home/notes.txt").is_some());
+    assert!(a.disks().read(id, "home/notes.txt").await.is_some());
 
-    let evicted = up.run(&mut a_link, "c_evict", evict(id, resting.seq)).await;
+    let evicted = a_link.run("c_evict", evict(id, at.seq)).await;
     assert_eq!(evicted.outcome, Outcome::Ok { record: None });
     assert!(
-        a.zfs().read(id, "home/notes.txt").is_none(),
+        a.disks().read(id, "home/notes.txt").await.is_none(),
         "the local copy is gone"
     );
-    assert!(a.zfs().snapshot_names(id).is_empty());
     // Again, under a new id: nothing to evict is a success.
-    let again = up
-        .run(&mut a_link, "c_evict_again", evict(id, resting.seq))
-        .await;
+    let again = a_link.run("c_evict_again", evict(id, at.seq)).await;
     assert_eq!(again.outcome, Outcome::Ok { record: None });
 
-    // A cold wake on another host: the chain comes back in parallel ranges, asleep.
+    // A cold wake on another host: only the snapshot's root and index pages come at once.
     let (b, mut b_link) = host(&mut cp, false).await;
     b_link.send(ServerMessage::Keys {
         keys: vec![key(id, 1)],
     });
-    let before = objects
-        .ranged_gets
-        .load(std::sync::atomic::Ordering::SeqCst);
     let back = b_link
-        .run("c_fetch", come_back(id, up.parts(), Arrival::Sleeping))
+        .run("c_fetch", come_back(id, &at, Arrival::Sleeping))
         .await;
     let record = ok_record(&back).clone();
     assert_eq!(record.state, MachineState::Sleeping);
     let fetched = back.fetched.clone().expect("a fetch report");
-    assert_eq!(fetched.objects as usize, up.parts().len());
-    assert!(fetched.parallel > 1, "{fetched:?}");
+    assert!(fetched.objects >= 1, "{fetched:?}");
+    assert_eq!(fetched.stored_bytes, at.stored_bytes);
     assert!(
-        objects
-            .ranged_gets
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > before
+        fetched.bytes < 64 << 10,
+        "nothing but metadata before the first read: {fetched:?}"
     );
+    // The rest as it's read.
     assert_eq!(
-        b.zfs().read(id, "home/notes.txt").as_deref(),
+        b.disks().read(id, "home/notes.txt").await.as_deref(),
         Some(&b"written before the sleep"[..])
     );
 
@@ -233,35 +164,12 @@ async fn a_sleeping_machine_is_evicted_whole_and_wakes_elsewhere_with_its_memory
 }
 
 #[tokio::test]
-async fn a_prefetched_machine_is_evicted_again_without_an_upload() {
-    let objects = Objects::start().await;
+async fn a_prefetched_machine_is_evicted_again_without_a_write_back() {
     let mut cp = ControlPlane::start().await;
     let (_a, mut a_link) = host(&mut cp, true).await;
     let id = "m_prefetched";
-    a_link.send(ServerMessage::Keys {
-        keys: vec![key(id, 1)],
-    });
-    let mut up = Uploads {
-        objects: &objects,
-        stored: vec![],
-    };
-    up.run(
-        &mut a_link,
-        "c_create",
-        CommandKind::Create {
-            spec: Box::new(cache_spec(id)),
-        },
-    )
-    .await;
-    let slept = up
-        .run(
-            &mut a_link,
-            "c_sleep",
-            CommandKind::Sleep { machine: id.into() },
-        )
-        .await;
-    let resting = up.until_resting(&mut a_link, ok_record(&slept).seq).await;
-    up.run(&mut a_link, "c_evict", evict(id, resting.seq)).await;
+    let at = resting(&cp, &mut a_link, id, true).await;
+    a_link.run("c_evict", evict(id, at.seq)).await;
 
     // A prefetch brings it back asleep and doesn't wake it; nobody wakes it, so it goes again.
     let (b, mut b_link) = host(&mut cp, true).await;
@@ -269,64 +177,37 @@ async fn a_prefetched_machine_is_evicted_again_without_an_upload() {
         keys: vec![key(id, 1)],
     });
     let back = b_link
-        .run("c_prefetch", come_back(id, up.parts(), Arrival::Sleeping))
+        .run("c_prefetch", come_back(id, &at, Arrival::Sleeping))
         .await;
     assert_eq!(ok_record(&back).state, MachineState::Sleeping);
     assert!(!b.runtime.running(id));
-    let mut b_up = Uploads {
-        objects: &objects,
-        stored: vec![],
-    };
-    let gone = b_up
-        .run(&mut b_link, "c_evict_b", evict(id, resting.seq))
-        .await;
+    let kept = cp.bucket.snapshots.lock().unwrap().len();
+    let gone = b_link.run("c_evict_b", evict(id, at.seq)).await;
     assert_eq!(gone.outcome, Outcome::Ok { record: None });
-    assert!(b_up.stored.is_empty(), "nothing went up again");
+    assert_eq!(
+        cp.bucket.snapshots.lock().unwrap().len(),
+        kept,
+        "nothing was written back again"
+    );
 }
 
 #[tokio::test]
-async fn a_stopped_machine_goes_up_once_and_comes_back_to_a_cold_boot() {
-    let objects = Objects::start().await;
+async fn a_stopped_machine_is_written_back_once_and_comes_back_to_a_cold_boot() {
     let mut cp = ControlPlane::start().await;
     let (_a, mut a_link) = host(&mut cp, true).await;
     let id = "m_stopped";
-    a_link.send(ServerMessage::Keys {
-        keys: vec![key(id, 1)],
-    });
-    let mut up = Uploads {
-        objects: &objects,
-        stored: vec![],
-    };
-    up.run(
-        &mut a_link,
-        "c_create",
-        CommandKind::Create {
-            spec: Box::new(cache_spec(id)),
-        },
-    )
-    .await;
-    let stopped = up
-        .run(
-            &mut a_link,
-            "c_stop",
-            CommandKind::Stop { machine: id.into() },
-        )
-        .await;
-    let resting = up.until_resting(&mut a_link, ok_record(&stopped).seq).await;
-    // Once: no further upload while it stays stopped.
+    let at = resting(&cp, &mut a_link, id, false).await;
+    // Once: nothing more while it stays stopped.
     tokio::time::sleep(Duration::from_millis(400)).await;
-    while let Ok(m) = tokio::time::timeout(Duration::from_millis(50), a_link.recv()).await {
-        up.take(&a_link, m);
-    }
-    assert_eq!(up.stored.last().map(|o| o.seq), Some(resting.seq));
-    up.run(&mut a_link, "c_evict", evict(id, resting.seq)).await;
+    assert_eq!(cp.bucket.newest(id).map(|s| s.seq), Some(at.seq));
+    a_link.run("c_evict", evict(id, at.seq)).await;
 
     let (_b, mut b_link) = host(&mut cp, false).await;
     b_link.send(ServerMessage::Keys {
         keys: vec![key(id, 1)],
     });
     let back = b_link
-        .run("c_fetch", come_back(id, up.parts(), Arrival::Stopped))
+        .run("c_fetch", come_back(id, &at, Arrival::Stopped))
         .await;
     assert_eq!(ok_record(&back).state, MachineState::Stopped);
     let woke = b_link
@@ -336,9 +217,9 @@ async fn a_stopped_machine_goes_up_once_and_comes_back_to_a_cold_boot() {
 }
 
 #[tokio::test]
-async fn nothing_is_evicted_while_it_runs_or_before_its_upload() {
+async fn nothing_is_evicted_while_it_runs_before_its_write_back_or_with_newer_writes() {
     let mut cp = ControlPlane::start().await;
-    // Replication off: nothing ever goes up.
+    // Write-back off: nothing ever goes up.
     let (a, mut a_link) = host(&mut cp, false).await;
     let id = "m_kept";
     a_link.send(ServerMessage::Keys {
@@ -352,7 +233,7 @@ async fn nothing_is_evicted_while_it_runs_or_before_its_upload() {
             },
         )
         .await;
-    a.zfs().write(id, "home/keep.txt", b"keep");
+    a.disks().write(id, "home/keep.txt", b"keep").await;
     let running = a_link.run("c_evict_running", evict(id, 1)).await;
     assert_eq!(error_code(&running), ErrorCode::InvalidState);
     a_link
@@ -360,59 +241,44 @@ async fn nothing_is_evicted_while_it_runs_or_before_its_upload() {
         .await;
     let unsent = a_link.run("c_evict_unsent", evict(id, 1)).await;
     assert_eq!(error_code(&unsent), ErrorCode::InvalidState);
-    assert!(a.zfs().read(id, "home/keep.txt").is_some());
+    assert!(a.disks().read(id, "home/keep.txt").await.is_some());
     // Still wakeable, with its memory.
     let woke = a_link
         .run("c_wake", CommandKind::Wake { machine: id.into() })
         .await;
     assert_eq!(ok_record(&woke).last_wake, Some(WakeKind::Restored));
+
+    // Written back at rest, then written to again: the snapshot isn't all of it any more.
+    let (b, mut b_link) = host(&mut cp, true).await;
+    let id = "m_newer";
+    let at = resting(&cp, &mut b_link, id, true).await;
+    b.disks()
+        .write(id, "home/late.txt", b"after the snapshot")
+        .await;
+    let refused = b_link.run("c_evict_newer", evict(id, at.seq)).await;
+    // Refused for the bytes not up yet, or for a newer snapshot that holds them.
+    assert_eq!(error_code(&refused), ErrorCode::InvalidState);
+    assert!(b.disks().read(id, "home/late.txt").await.is_some());
 }
 
 #[tokio::test]
 async fn an_eviction_cut_short_is_finished_by_the_same_eviction_after_a_crash() {
-    let objects = Objects::start().await;
     let mut cp = ControlPlane::start().await;
     let (mut a, mut a_link) = host(&mut cp, true).await;
     let id = "m_crash";
-    a_link.send(ServerMessage::Keys {
-        keys: vec![key(id, 1)],
-    });
-    let mut up = Uploads {
-        objects: &objects,
-        stored: vec![],
-    };
-    up.run(
-        &mut a_link,
-        "c_create",
-        CommandKind::Create {
-            spec: Box::new(cache_spec(id)),
-        },
-    )
-    .await;
-    let slept = up
-        .run(
-            &mut a_link,
-            "c_sleep",
-            CommandKind::Sleep { machine: id.into() },
-        )
-        .await;
-    let resting = up.until_resting(&mut a_link, ok_record(&slept).seq).await;
+    let at = resting(&cp, &mut a_link, id, true).await;
 
-    // The erase fails part way (its datasets are gone, the runtime's files aren't).
+    // The erase fails part way (its volumes are gone, the runtime's files aren't).
     a.runtime.fail_next(
         machined::runtime::fake::Op::Delete,
         ErrorCode::Internal,
         "the disk went away",
     );
-    let cut = up.run(&mut a_link, "c_evict", evict(id, resting.seq)).await;
+    let cut = a_link.run("c_evict", evict(id, at.seq)).await;
     assert_eq!(error_code(&cut), ErrorCode::Internal);
     // Nothing but the eviction touches it now: it lives in object storage.
-    let wake = up
-        .run(
-            &mut a_link,
-            "c_wake",
-            CommandKind::Wake { machine: id.into() },
-        )
+    let wake = a_link
+        .run("c_wake", CommandKind::Wake { machine: id.into() })
         .await;
     assert_eq!(error_code(&wake), ErrorCode::InvalidState);
 
@@ -425,18 +291,16 @@ async fn an_eviction_cut_short_is_finished_by_the_same_eviction_after_a_crash() 
         hello.iter().any(|r| r.id == id),
         "still held until finished"
     );
-    let done = up
-        .run(&mut a_link, "c_evict_resent", evict(id, resting.seq))
-        .await;
+    let done = a_link.run("c_evict_resent", evict(id, at.seq)).await;
     assert_eq!(done.outcome, Outcome::Ok { record: None });
 
-    // And it comes back whole from the chain.
+    // And it comes back whole from its snapshot.
     let (_b, mut b_link) = host(&mut cp, false).await;
     b_link.send(ServerMessage::Keys {
         keys: vec![key(id, 1)],
     });
     let back = b_link
-        .run("c_fetch", come_back(id, up.parts(), Arrival::Sleeping))
+        .run("c_fetch", come_back(id, &at, Arrival::Sleeping))
         .await;
     assert_eq!(ok_record(&back).state, MachineState::Sleeping);
     let woke = b_link
@@ -447,40 +311,16 @@ async fn an_eviction_cut_short_is_finished_by_the_same_eviction_after_a_crash() 
 
 #[tokio::test]
 async fn a_wake_racing_an_eviction_either_wakes_it_here_or_finds_it_gone() {
-    let objects = Objects::start().await;
     let mut cp = ControlPlane::start().await;
     let (a, mut a_link) = host(&mut cp, true).await;
     let id = "m_race";
-    a_link.send(ServerMessage::Keys {
-        keys: vec![key(id, 1)],
-    });
-    let mut up = Uploads {
-        objects: &objects,
-        stored: vec![],
-    };
-    up.run(
-        &mut a_link,
-        "c_create",
-        CommandKind::Create {
-            spec: Box::new(cache_spec(id)),
-        },
-    )
-    .await;
-    let slept = up
-        .run(
-            &mut a_link,
-            "c_sleep",
-            CommandKind::Sleep { machine: id.into() },
-        )
-        .await;
-    let resting = up.until_resting(&mut a_link, ok_record(&slept).seq).await;
+    let at = resting(&cp, &mut a_link, id, true).await;
 
-    a_link.command("c_evict", evict(id, resting.seq));
+    a_link.command("c_evict", evict(id, at.seq));
     a_link.command("c_wake", CommandKind::Wake { machine: id.into() });
     let mut replies = std::collections::HashMap::new();
     while replies.len() < 2 {
-        let m = a_link.recv().await;
-        if let Some(HostMessage::Reply(r)) = up.take(&a_link, m) {
+        if let HostMessage::Reply(r) = a_link.recv().await {
             replies.insert(r.command.clone(), r);
         }
     }
@@ -490,8 +330,9 @@ async fn a_wake_racing_an_eviction_either_wakes_it_here_or_finds_it_gone() {
         Outcome::Ok { .. } => {
             assert_eq!(error_code(woke), ErrorCode::NotFound);
             assert!(
-                a.zfs()
+                a.disks()
                     .read(id, machined::runtime::fake::CHECKPOINT_FILE)
+                    .await
                     .is_none()
             );
         }
@@ -505,55 +346,59 @@ async fn a_wake_racing_an_eviction_either_wakes_it_here_or_finds_it_gone() {
 }
 
 #[tokio::test]
-async fn a_cold_wake_fetches_whole_objects_from_a_store_without_ranges_and_refuses_bad_bytes() {
-    let objects = Objects::start().await;
+async fn a_snapshot_the_control_plane_refuses_stays_here_until_one_is_kept() {
     let mut cp = ControlPlane::start().await;
-    let (_a, mut a_link) = host(&mut cp, true).await;
-    let id = "m_noranges";
+    let (a, mut a_link) = host(&mut cp, true).await;
+    let id = "m_refused";
     a_link.send(ServerMessage::Keys {
         keys: vec![key(id, 1)],
     });
-    let mut up = Uploads {
-        objects: &objects,
-        stored: vec![],
-    };
-    up.run(
-        &mut a_link,
-        "c_create",
-        CommandKind::Create {
-            spec: Box::new(cache_spec(id)),
-        },
-    )
-    .await;
-    let slept = up
+    *cp.bucket.refuse_next.lock().unwrap() = Some("the account is over its storage".into());
+    a_link
         .run(
-            &mut a_link,
-            "c_sleep",
-            CommandKind::Sleep { machine: id.into() },
+            "c_create",
+            CommandKind::Create {
+                spec: Box::new(cache_spec(id)),
+            },
         )
         .await;
-    let resting = up.until_resting(&mut a_link, ok_record(&slept).seq).await;
-    up.run(&mut a_link, "c_evict", evict(id, resting.seq)).await;
+    a.disks().write(id, "home/work.txt", b"never lost").await;
+    let slept = a_link
+        .run("c_sleep", CommandKind::Sleep { machine: id.into() })
+        .await;
+    // The refusal costs a round; the next one is kept and holds everything.
+    let at = cp.bucket.resting(id, ok_record(&slept).seq).await;
+    a_link.run("c_evict", evict(id, at.seq)).await;
+    let (b, mut b_link) = host(&mut cp, false).await;
+    b_link.send(ServerMessage::Keys {
+        keys: vec![key(id, 1)],
+    });
+    b_link
+        .run("c_back", come_back(id, &at, Arrival::Sleeping))
+        .await;
+    assert_eq!(
+        b.disks().read(id, "home/work.txt").await.as_deref(),
+        Some(&b"never lost"[..])
+    );
+}
+
+#[tokio::test]
+async fn a_wake_from_a_snapshot_whose_packs_are_gone_fails_and_keeps_nothing() {
+    let mut cp = ControlPlane::start().await;
+    let (_a, mut a_link) = host(&mut cp, true).await;
+    let id = "m_gone";
+    let at = resting(&cp, &mut a_link, id, true).await;
+    a_link.run("c_evict", evict(id, at.seq)).await;
+    cp.bucket.objects.stored.lock().unwrap().clear();
 
     let (b, mut b_link) = host(&mut cp, false).await;
     b_link.send(ServerMessage::Keys {
         keys: vec![key(id, 1)],
     });
-    // A wrong hash fails the prepare, and nothing it received stays.
-    let mut tampered = up.parts();
-    tampered[0].object.sha256 = Some("00".repeat(32));
     let refused = b_link
-        .run("c_bad", come_back(id, tampered, Arrival::Sleeping))
+        .run("c_back", come_back(id, &at, Arrival::Sleeping))
         .await;
     assert_eq!(error_code(&refused), ErrorCode::Internal);
-    assert!(b.zfs().snapshot_names(id).is_empty());
-
-    objects
-        .ranges
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    let back = b_link
-        .run("c_whole", come_back(id, up.parts(), Arrival::Sleeping))
-        .await;
-    assert_eq!(ok_record(&back).state, MachineState::Sleeping);
-    assert_eq!(back.fetched.unwrap().parallel, 1);
+    assert!(b.disks().read(id, "home/anything").await.is_none());
+    assert!(b.disks().snapshot_names(id).await.is_empty());
 }

@@ -157,7 +157,7 @@ impl<R: Runtime> Agent<R> {
                 warn!(machine = %c.id, memory_mib = c.memory_bytes >> 20, growth_mib = c.growth_bytes >> 20, "memory pressure: sleeping a machine");
                 let state = match self.runtime.checkpoint(m.machine()).await {
                     Ok(()) => {
-                        self.replicate_now.notify_one();
+                        self.writeback_now.notify_one();
                         m.record.error = Some(host_error(
                             ErrorCode::NoCapacity,
                             format!("slept: {why}. It wakes on a host with room."),

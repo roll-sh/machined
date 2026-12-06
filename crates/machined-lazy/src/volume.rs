@@ -42,6 +42,8 @@ use crate::{Error, Result};
 const CLEAN: u8 = 0;
 const DATA: u8 = 1;
 const ZERO: u8 = 2;
+/// Chunks fetched ahead of a read that missed the host's cache.
+const READ_AHEAD: u32 = 8;
 const STRIPES: usize = 256;
 /// The live map's first bytes: the boot it was written in.
 const BOOT_LEN: usize = 64;
@@ -240,6 +242,20 @@ fn zero_range(file: &File, offset: u64, len: u64) -> Result<()> {
             return Ok(());
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let hole = libc::fpunchhole_t {
+            fp_flags: 0,
+            reserved: 0,
+            fp_offset: offset as libc::off_t,
+            fp_length: len as libc::off_t,
+        };
+        // SAFETY: F_PUNCHHOLE reads one fpunchhole_t.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) } == 0 {
+            return Ok(());
+        }
+    }
     let zeros = vec![0u8; (len as usize).min(1 << 20)];
     let mut done = 0;
     while done < len {
@@ -302,6 +318,12 @@ impl Volume {
         let data = opts()
             .open(&files.data)
             .map_err(io("opening a volume's data"))?;
+        // A new data file is one hole already: nothing in it to clear.
+        let new_data = data
+            .metadata()
+            .map_err(io("opening a volume's data"))?
+            .len()
+            == 0;
         data.set_len(size).map_err(io("sizing a volume's data"))?;
         let live = opts()
             .open(&files.live)
@@ -366,7 +388,7 @@ impl Volume {
         // Clean chunks have no bytes in the data file (after a reboot, writes the durable map
         // doesn't know of go too).
         let mut run: Option<u32> = None;
-        for c in 0..=n {
+        for c in (0..=n).filter(|_| !new_data) {
             let clean = c < n && state[c as usize] != DATA;
             match (clean, run) {
                 (true, None) => run = Some(c),
@@ -500,14 +522,42 @@ impl Volume {
                     .read_exact_at(out, at)
                     .map_err(io("reading a volume"))?,
                 ZERO => out.fill(0),
-                _ => match self.base_plain(c).await? {
-                    Some(p) => out.copy_from_slice(&p[within..within + n]),
-                    None => out.fill(0),
-                },
+                _ => {
+                    self.read_ahead(c);
+                    match self.base_plain(c).await? {
+                        Some(p) => out.copy_from_slice(&p[within..within + n]),
+                        None => out.fill(0),
+                    }
+                }
             }
             done += n;
         }
         Ok(())
+    }
+
+    /// A read of a clean chunk that isn't on this host: the chunks after it are likely next (a
+    /// file, a directory's files, a memory image), so they're fetched in the background lane
+    /// while this one comes in the demand lane.
+    fn read_ahead(&self, c: u32) {
+        let ctx = &self.ctx;
+        let Some(at) = self.base(c) else { return };
+        if ctx.plain.get(&ctx.domain, &at.id).is_some()
+            || ctx.fetcher.cache().locate(&ctx.domain, &at.id).is_some()
+        {
+            return;
+        }
+        let end = c.saturating_add(READ_AHEAD).min(self.n);
+        let next = self.blobs_of(c + 1..end);
+        if next.is_empty() {
+            return;
+        }
+        let (fetcher, domain, machine) =
+            (ctx.fetcher.clone(), ctx.domain.clone(), ctx.machine.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                fetcher.prefetch(&domain, &machine, &next).await;
+            });
+        }
     }
 
     /// The current bytes of chunk `c` (under its stripe lock).
@@ -653,25 +703,33 @@ impl Volume {
 
     /// Makes every write so far survive the host losing power.
     pub async fn flush(&self) -> Result<()> {
+        // The chunks whose state changed before the data's sync starts: their bytes were
+        // written before their state was, so the sync makes them durable, and only then does
+        // the durable map say so. A chunk changed meanwhile waits for the next flush.
+        let changed: Vec<u32> = self.meta().unflushed.drain().collect();
+        let result = self.flush_changed(&changed).await;
+        if result.is_err() {
+            self.meta().unflushed.extend(changed);
+        }
+        result
+    }
+
+    async fn flush_changed(&self, changed: &[u32]) -> Result<()> {
         let data = self.data.try_clone().map_err(io("flushing a volume"))?;
         tokio::task::spawn_blocking(move || data.sync_data())
             .await
             .map_err(|_| Error::Closed)?
             .map_err(io("flushing a volume"))?;
-        let changed: Vec<(u32, u8)> = {
-            let mut meta = self.meta();
-            let changed = meta.unflushed.drain().collect::<Vec<_>>();
-            changed
-                .into_iter()
-                .map(|c| (c, meta.state[c as usize]))
-                .collect()
-        };
         if changed.is_empty() {
             return Ok(());
         }
-        for (c, s) in &changed {
+        let states: Vec<u8> = {
+            let meta = self.meta();
+            changed.iter().map(|c| meta.state[*c as usize]).collect()
+        };
+        for (c, s) in changed.iter().zip(states) {
             self.durable
-                .write_all_at(&[*s], u64::from(*c))
+                .write_all_at(&[s], u64::from(*c))
                 .map_err(io("writing a volume's map"))?;
         }
         let durable = self.durable.try_clone().map_err(io("flushing a volume"))?;
@@ -794,30 +852,30 @@ impl Volume {
         Ok(())
     }
 
-    /// The chunks written since freeze `k` (a move's increment), with their current bytes. Not
-    /// a point in time: a chunk written while this reads is sent again by the next increment,
-    /// and the last one is taken with the machine stopped.
-    pub async fn changed_since(&self, k: u64) -> Result<Vec<(u32, Frozen)>> {
-        let changed: Vec<u32> = {
-            let meta = self.meta();
-            (0..self.n)
-                .filter(|c| meta.epoch[*c as usize] > k)
-                .collect()
-        };
-        let mut out = Vec::with_capacity(changed.len());
-        for c in changed {
-            let _r = self.stripe(c).read().await;
-            let copy = self.current(c).await?;
-            out.push((
-                c,
-                match copy {
-                    Captured::Zero => Frozen::Hole,
-                    Captured::Data(d) if all_zero(&d) => Frozen::Hole,
-                    Captured::Data(d) => Frozen::Data(d),
-                },
-            ));
+    /// The chunks written since mark `k` (a move's increment): read each with
+    /// [`Volume::chunk_now`]. Not a point in time: a chunk written while it's read is sent again
+    /// by the next increment, and the last one is taken with the machine stopped.
+    pub fn changed_since(&self, k: u64) -> Vec<u32> {
+        let meta = self.meta();
+        (0..self.n)
+            .filter(|c| meta.epoch[*c as usize] > k)
+            .collect()
+    }
+
+    /// Chunk `c`'s bytes now (a hole when they're all zeros).
+    pub async fn chunk_now(&self, c: u32) -> Result<Frozen> {
+        if c >= self.n {
+            return Err(Error::Invalid(format!(
+                "chunk {c} is past volume {}'s end",
+                self.name
+            )));
         }
-        Ok(out)
+        let _r = self.stripe(c).read().await;
+        Ok(match self.current(c).await? {
+            Captured::Zero => Frozen::Hole,
+            Captured::Data(d) if all_zero(&d) => Frozen::Hole,
+            Captured::Data(d) => Frozen::Data(d),
+        })
     }
 
     /// Marks a point in the volume's history (a move's increment is what changed after it).

@@ -252,8 +252,6 @@ pub mod linux {
     const NBD_ATTR_DEAD_CONN_TIMEOUT: u16 = 8;
     const NBD_SOCK_ITEM: u16 = 1;
     const NBD_SOCK_FD: u16 = 1;
-    /// The device goes away when it's disconnected.
-    const NBD_CFLAG_DESTROY_ON_DISCONNECT: u64 = 1;
 
     /// How long the kernel holds I/O while no server is connected (a machined restart).
     pub const DEAD_CONN_SECS: u64 = 300;
@@ -268,7 +266,7 @@ pub mod linux {
             self.0.extend_from_slice(&(len as u16).to_ne_bytes());
             self.0.extend_from_slice(&kind.to_ne_bytes());
             self.0.extend_from_slice(value);
-            while self.0.len() % 4 != 0 {
+            while !self.0.len().is_multiple_of(4) {
                 self.0.push(0);
             }
         }
@@ -286,7 +284,38 @@ pub mod linux {
         }
     }
 
+    static NETNS: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+    /// Opens NBD's netlink sockets in the network namespace at `path` (the initial one, the
+    /// only one with the kernel's `nbd` family) when this process runs in another, as each host
+    /// of a test on one machine does. A socket stays in the namespace it was made in.
+    pub fn use_netns(path: &std::path::Path) -> io::Result<()> {
+        let ns = std::fs::File::open(path)?;
+        NETNS
+            .set(ns)
+            .map_err(|_| io::Error::other("NBD's network namespace is already set"))
+    }
+
     fn socket() -> io::Result<OwnedFd> {
+        let Some(ns) = NETNS.get() else {
+            return netlink_socket();
+        };
+        let ns = ns.as_raw_fd();
+        // A thread of its own joins the namespace, so no other thread's sockets move.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // SAFETY: `ns` is an open namespace file; only this thread changes namespace.
+                if unsafe { libc::setns(ns, libc::CLONE_NEWNET) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                netlink_socket()
+            })
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("opening a netlink socket panicked")))
+        })
+    }
+
+    fn netlink_socket() -> io::Result<OwnedFd> {
         let fd = unsafe {
             libc::socket(
                 libc::AF_NETLINK,
@@ -380,18 +409,23 @@ pub mod linux {
         list
     }
 
-    /// Makes a device served on `fd` (one end of a connected socket pair), `size` bytes with
-    /// 4 KiB blocks. Returns its index (`/dev/nbd<index>`).
-    pub fn connect(fd: RawFd, size: u64) -> io::Result<u32> {
+    /// Makes device `index` (or one the kernel picks) served on `fd` (one end of a connected
+    /// socket pair), `size` bytes with 4 KiB blocks. Returns its index (`/dev/nbd<index>`). The
+    /// device stays when it's disconnected, for the next machine (the installer makes enough:
+    /// `nbds_max`).
+    pub fn connect(fd: RawFd, size: u64, index: Option<u32>) -> io::Result<u32> {
         let sock = socket()?;
         let family = family(&sock)?;
         let mut a = Attrs(Vec::new());
+        if let Some(index) = index {
+            a.u32(NBD_ATTR_INDEX, index);
+        }
         a.u64(NBD_ATTR_SIZE_BYTES, size);
         a.u64(NBD_ATTR_BLOCK_SIZE_BYTES, 4096);
         a.u64(NBD_ATTR_TIMEOUT, REQUEST_SECS);
         a.u64(NBD_ATTR_DEAD_CONN_TIMEOUT, DEAD_CONN_SECS);
         a.u64(NBD_ATTR_SERVER_FLAGS, super::SERVER_FLAGS);
-        a.u64(NBD_ATTR_CLIENT_FLAGS, NBD_CFLAG_DESTROY_ON_DISCONNECT);
+        a.u64(NBD_ATTR_CLIENT_FLAGS, 0);
         a.nested(NBD_ATTR_SOCKETS, sockets(fd));
         let answer = request(&sock, family, NBD_CMD_CONNECT, &a)?;
         attr(&answer, NBD_ATTR_INDEX)
@@ -418,5 +452,149 @@ pub mod linux {
         let mut a = Attrs(Vec::new());
         a.u32(NBD_ATTR_INDEX, index);
         request(&sock, family, NBD_CMD_DISCONNECT, &a).map(drop)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use attach::{Attached, attach, free_device, reattach};
+
+/// Marks the calling thread as one that serves block devices (`PR_SET_IO_FLUSHER`, Linux
+/// 5.6): its writes aren't throttled behind the dirty pages of the devices it serves, and its
+/// allocations don't recurse into I/O. Every thread of a runtime that serves NBD needs it
+/// (`on_thread_start`), or the kernel's writeback to a lazy volume can end up waiting on
+/// itself under memory pressure. Needs `CAP_SYS_RESOURCE`.
+#[cfg(target_os = "linux")]
+pub fn io_flusher() -> std::io::Result<()> {
+    const PR_SET_IO_FLUSHER: libc::c_int = 57;
+    // SAFETY: prctl with integer arguments only.
+    if unsafe { libc::prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Disconnects every NBD device this host has connected (a test's or a benchmark's leftovers:
+/// never on a host serving machines).
+#[cfg(target_os = "linux")]
+pub fn disconnect_all() -> std::io::Result<u32> {
+    let mut n = 0;
+    for entry in std::fs::read_dir("/sys/block")? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let Some(index) = name.strip_prefix("nbd").and_then(|i| i.parse::<u32>().ok()) else {
+            continue;
+        };
+        if std::path::Path::new(&format!("/sys/block/{name}/pid")).exists() {
+            linux::disconnect(index)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+#[cfg(target_os = "linux")]
+mod attach {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use crate::volume::Volume;
+
+    /// A volume the kernel has as `/dev/nbd<index>`, and the task serving it.
+    pub struct Attached {
+        pub index: u32,
+        pub serving: tokio::task::JoinHandle<io::Result<()>>,
+    }
+
+    impl Attached {
+        pub fn device(&self) -> PathBuf {
+            PathBuf::from(format!("/dev/nbd{}", self.index))
+        }
+    }
+
+    fn pair() -> io::Result<(OwnedFd, std::os::unix::net::UnixStream)> {
+        let mut fds = [0; 2];
+        let r = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let kernel = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let ours = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fds[1]) };
+        ours.set_nonblocking(true)?;
+        Ok((kernel, ours))
+    }
+
+    /// Serves `volume` on `ours` on `io`: the runtime that does nothing but volumes' I/O, so no
+    /// blocking call elsewhere in the process (a `stat` of a path on this very device) can
+    /// stand between the kernel and its answer.
+    fn spawn_serving(
+        io: &tokio::runtime::Handle,
+        volume: Arc<Volume>,
+        ours: std::os::unix::net::UnixStream,
+    ) -> tokio::task::JoinHandle<io::Result<()>> {
+        io.spawn(async move {
+            // Registered with the serving runtime's reactor, not the caller's.
+            let ours = tokio::net::UnixStream::from_std(ours)?;
+            super::serve(volume, ours).await
+        })
+    }
+
+    /// A device that isn't serving anything (`/sys/block/nbd<n>` without a `pid`), lowest
+    /// first.
+    pub fn free_device() -> io::Result<u32> {
+        let mut free = Vec::new();
+        for entry in std::fs::read_dir("/sys/block")? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            let Some(n) = name.strip_prefix("nbd").and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            let busy = std::path::Path::new(&format!("/sys/block/{name}/pid")).exists();
+            if !busy && std::path::Path::new(&format!("/dev/{name}")).exists() {
+                free.push(n);
+            }
+        }
+        free.sort_unstable();
+        free.first()
+            .copied()
+            .ok_or_else(|| io::Error::other("no free NBD device (nbds_max)"))
+    }
+
+    /// Serves `volume` as a new device, on `io`.
+    pub fn attach(volume: Arc<Volume>, io: &tokio::runtime::Handle) -> io::Result<Attached> {
+        let (kernel, ours) = pair()?;
+        let mut last = None;
+        // Another process can take the device we picked first: try a few.
+        for _ in 0..8 {
+            let index = free_device()?;
+            match super::linux::connect(kernel.as_raw_fd(), volume.size, Some(index)) {
+                Ok(index) => {
+                    let serving = spawn_serving(io, volume, ours);
+                    return Ok(Attached { index, serving });
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| io::Error::other("no free NBD device")))
+    }
+
+    /// Serves `volume` again on device `index`, which a previous machined served: the kernel
+    /// held its I/O meanwhile.
+    pub fn reattach(
+        index: u32,
+        volume: Arc<Volume>,
+        io: &tokio::runtime::Handle,
+    ) -> io::Result<Attached> {
+        let (kernel, ours) = pair()?;
+        super::linux::reconfigure(index, kernel.as_raw_fd())?;
+        let serving = spawn_serving(io, volume, ours);
+        Ok(Attached { index, serving })
     }
 }

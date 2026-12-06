@@ -441,7 +441,10 @@ impl Peer for Gateway {
                 })),
                 ServerMessage::Drain { .. }
                 | ServerMessage::Keys { .. }
-                | ServerMessage::ReplicaUrl { .. } => {
+                | ServerMessage::PackUrl { .. }
+                | ServerMessage::PackUrls { .. }
+                | ServerMessage::SnapshotAck(_)
+                | ServerMessage::CacheLimits { .. } => {
                     warn!("gateway: ignoring a message meant for a host that runs machines")
                 }
             }

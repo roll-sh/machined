@@ -154,11 +154,31 @@ struct RunArgs {
     /// The guest's init, a static Linux binary.
     #[arg(long, default_value = "/usr/local/lib/machined/machined-init")]
     vm_init: PathBuf,
-    /// Keep machines' disks as natively encrypted ZFS datasets under this dataset (made by the
-    /// installer, `mountpoint=none`). The host then snapshots and replicates them and takes
-    /// part in moves; the data dir needn't be on dm-crypt.
+    /// Machines' disks are lazy volumes (docs/lazy.md): served from encrypted chunks in object
+    /// storage, fetched as they're read, written back every `--writeback-secs`. The host then
+    /// takes part in moves, cold wakes and evictions.
+    #[arg(long, env = "MACHINED_LAZY_VOLUMES")]
+    lazy_volumes: bool,
+    /// With lazy volumes: keep each machine's own data here (what it wrote since its last
+    /// snapshot) in a natively encrypted ZFS dataset of its own under this one (made by the
+    /// installer, `mountpoint=none`), so the data dir needn't be on dm-crypt.
     #[arg(long, env = "MACHINED_ZFS_ROOT")]
     zfs_root: Option<String>,
+    /// The host's chunk cache (sealed chunks, every one in object storage), shared by every
+    /// machine. Default: `<data dir>/lazy/cache`.
+    #[arg(long, env = "MACHINED_CHUNK_CACHE")]
+    chunk_cache: Option<PathBuf>,
+    /// Chunk size of new volumes, in KiB: a power of two from 64 to 16384 (docs/lazy.md has
+    /// how 1024 was chosen).
+    #[arg(long, default_value_t = 1024)]
+    chunk_kib: u32,
+    /// Plaintext chunks kept in memory for reads, MiB.
+    #[arg(long, default_value_t = 256)]
+    plain_cache_mib: u64,
+    /// Tests only: the initial network namespace (`/proc/1/ns/net`), when machined runs in
+    /// another. NBD's netlink family is only there.
+    #[arg(long, hide = true)]
+    nbd_netns: Option<PathBuf>,
     /// The host's address on the fleet's private network (the vRack, or WireGuard on AWS).
     /// The move listener binds there; without it the host takes no part in moves.
     #[arg(long, env = "MACHINED_PRIVATE_ADDR")]
@@ -168,19 +188,13 @@ struct RunArgs {
     /// Where move connections may come from: the private network's ranges.
     #[arg(long, value_delimiter = ',', default_value = "10.0.0.0/8")]
     fleet_network: Vec<machined::moves::Net>,
-    /// Snapshot and upload running machines this often (0: never).
-    #[arg(long, default_value_t = 60)]
-    replicate_every_secs: u64,
+    /// Write machines' changed volumes back to object storage this often (0: never). Each
+    /// round a machine wrote in is a few `PUT`s: docs/lazy.md has what it costs.
+    #[arg(long, default_value_t = 5)]
+    writeback_secs: u64,
     /// Memory images in flight during a move: tmpfs, so a cut-over never waits on a disk.
     #[arg(long, default_value = "/dev/shm/machined-moves")]
     move_dir: PathBuf,
-    /// Ranged GETs in flight when fetching a replica object (a cold wake, a restore, a move's
-    /// target).
-    #[arg(long, default_value_t = 8)]
-    fetch_parallel: usize,
-    /// MiB per ranged GET.
-    #[arg(long, default_value_t = 16)]
-    fetch_part_mb: u64,
     /// The host is an AWS instance: watch the instance metadata service for a spot
     /// interruption, and say `leaving` when one comes.
     #[arg(long)]
@@ -220,12 +234,60 @@ fn main() -> anyhow::Result<()> {
         .init();
     machined::install_crypto();
     match Cli::parse().command {
-        Cmd::Run(args) => tokio::runtime::Runtime::new()?.block_on(run(*args)),
+        Cmd::Run(args) => runtime()?.block_on(run(*args)),
         Cmd::Gateway(GatewayCmd::Run(args)) => {
             tokio::runtime::Runtime::new()?.block_on(gateway(args))
         }
         Cmd::Gateway(GatewayCmd::Config(args)) => gateway_config(args),
     }
+}
+
+/// The runtime machined runs on.
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    flusher(&mut builder);
+    builder.build()
+}
+
+/// Lazy volumes' own runtime: serving their devices to the kernel and fetching their chunks
+/// from object storage, and nothing else. Anything else in machined may block a thread on a
+/// path that lives on a volume (a `stat`, a checkpoint read); the kernel answers that only once
+/// this runtime has served the read, so it never shares threads with anything that could be
+/// the one waiting (a task woken into a blocked thread's slot is stuck with it).
+#[cfg(target_os = "linux")]
+fn io_runtime() -> std::io::Result<tokio::runtime::Handle> {
+    static IO: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    if let Some(rt) = IO.get() {
+        return Ok(rt.handle().clone());
+    }
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
+        .enable_all()
+        .thread_name("machined-io")
+        .worker_threads(4);
+    flusher(&mut builder);
+    let rt = builder.build()?;
+    let handle = rt.handle().clone();
+    if let Err(rt) = IO.set(rt) {
+        // Another call won (never, as machined starts): a runtime can't be dropped here, in
+        // an async context.
+        std::mem::forget(rt);
+        return Ok(IO.get().map_or(handle, |rt| rt.handle().clone()));
+    }
+    Ok(handle)
+}
+
+/// Threads that serve lazy volumes are I/O flushers (`machined_lazy::nbd::io_flusher`).
+fn flusher(builder: &mut tokio::runtime::Builder) {
+    #[cfg(target_os = "linux")]
+    builder.on_thread_start(|| {
+        if let Err(e) = machined_lazy::nbd::io_flusher() {
+            tracing::warn!(error = %e, "PR_SET_IO_FLUSHER: lazy volumes may stall under memory pressure");
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = builder;
 }
 
 fn gateway_config(args: GatewayConfigArgs) -> anyhow::Result<()> {
@@ -322,13 +384,9 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     config.private_addr = args.private_addr;
     config.move_port = args.move_port;
     config.fleet_networks = args.fleet_network.clone();
-    config.replicate_every = (args.replicate_every_secs > 0)
-        .then(|| std::time::Duration::from_secs(args.replicate_every_secs));
+    config.writeback_every =
+        (args.writeback_secs > 0).then(|| std::time::Duration::from_secs(args.writeback_secs));
     config.move_dir = args.move_dir.clone();
-    config.fetch = machined::fetch::Fetch {
-        parallel: args.fetch_parallel.clamp(1, 64),
-        part: args.fetch_part_mb.clamp(1, 256) << 20,
-    };
     config.imds_url = args.aws.then(|| args.imds_url.clone());
     machined::config::set_cgroup_parent(&args.cgroup_parent);
     std::fs::create_dir_all(&config.data_dir)
@@ -350,23 +408,36 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
     use machined::runtime::tiered::Tiered;
 
     use machined::Parts;
-    use machined::storage::{Storage, zfs};
+    use machined::storage::Storage;
 
     let overlay_bytes = args.overlay_mb << 20;
-    let storage: Arc<dyn Storage> = match &args.zfs_root {
-        // Natively encrypted datasets, each with its machine's own key.
-        Some(root) => Arc::new(
-            zfs::Zfs::new(zfs::Layout {
-                root: root.clone(),
-                data_dir: config.data_dir.clone(),
-                overlay_bytes,
-            })
-            .await?,
-        ),
-        None => {
-            machined::disk::require_encrypted(&config.data_dir, args.allow_unencrypted)?;
-            Arc::new(machined::storage::Plain)
+    if args.zfs_root.is_none() {
+        // Without a dataset per machine, what machines write since their snapshot (and every
+        // disk, without lazy volumes) is in the data dir in the clear.
+        machined::disk::require_encrypted(&config.data_dir, args.allow_unencrypted)?;
+    }
+    let (storage, hub): (Arc<dyn Storage>, _) = if args.lazy_volumes {
+        if let Some(ns) = &args.nbd_netns {
+            machined_lazy::nbd::linux::use_netns(ns)
+                .with_context(|| format!("--nbd-netns {}", ns.display()))?;
         }
+        let hub = Arc::new(machined::packs::Hub::default());
+        let store = lazy_store(&config, &args, hub.clone())?;
+        let mount = machined::storage::host::HostMount::new(
+            machined::storage::host::Layout {
+                data_dir: config.data_dir.clone(),
+                zfs_root: args.zfs_root.clone(),
+            },
+            io_runtime()?,
+        )
+        .await?;
+        let lazy = machined::storage::lazy::Lazy::new(store, mount, overlay_bytes);
+        (Arc::new(lazy), Some(hub))
+    } else {
+        if args.zfs_root.is_some() {
+            anyhow::bail!("--zfs-root is for lazy volumes' own data: it needs --lazy-volumes");
+        }
+        (Arc::new(machined::storage::Plain), None)
     };
     let private_iface = match args.private_addr {
         Some(addr) => Some(machined::network::setup::iface_of(addr).await?),
@@ -412,8 +483,8 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
             binary: args.cloud_hypervisor,
             kernel: args.vm_kernel,
             init: args.vm_init,
-            // With ZFS a VM's swap is an encrypted zvol of its own; the data dir isn't
-            // encrypted there, so no swap file goes in it.
+            // With lazy volumes a VM's swap is a volume of its own (in its encrypted dataset
+            // or on dm-crypt), never a file in the data dir.
             swap_files: !storage.replication(),
         };
         match CloudHv::unavailable(&opts) {
@@ -429,9 +500,51 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
     let parts = Parts {
         storage,
         wireguard,
+        hub,
         ..Parts::plain()
     };
     machined::run_with(config, Arc::new(Tiered::new(shared, vm)), parts).await
+}
+
+/// The chunk store: its cache on this host (watermarks from the control plane; until then 70%
+/// and 65% of the cache's filesystem), object storage through URLs the control plane signs.
+#[cfg(target_os = "linux")]
+fn lazy_store(
+    config: &Config,
+    args: &RunArgs,
+    hub: Arc<machined::packs::Hub>,
+) -> anyhow::Result<Arc<machined_lazy::Store>> {
+    use machined_lazy::cache::{Cache, Plain};
+    use machined_lazy::fetch::Fetcher;
+    use machined_lazy::objects::Http;
+
+    let kib = args.chunk_kib;
+    if !kib.is_power_of_two() || !(64..=16384).contains(&kib) {
+        anyhow::bail!("--chunk-kib must be a power of two from 64 to 16384");
+    }
+    let dir = args
+        .chunk_cache
+        .clone()
+        .unwrap_or_else(|| config.data_dir.join("lazy").join("cache"));
+    std::fs::create_dir_all(&dir)?;
+    let fs = nix::sys::statvfs::statvfs(&dir)?;
+    let total = fs.blocks() as u64 * fs.fragment_size() as u64;
+    let cache = Arc::new(Cache::open(&dir, total / 100 * 70, total / 100 * 65)?);
+    // Presigned URLs never redirect.
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    Ok(Arc::new(machined_lazy::Store {
+        fetcher: Arc::new(Fetcher::new(
+            Arc::new(Http::new(http, hub, Some(io_runtime()?))),
+            cache,
+        )),
+        plain: Arc::new(Plain::new(args.plain_cache_mib << 20)),
+        chunk: kib << 10,
+        packs_soft: machined_lazy::disks::PACKS_SOFT,
+        boot: Arc::from(machined_lazy::volume::boot_id().as_str()),
+    }))
 }
 
 #[cfg(not(target_os = "linux"))]

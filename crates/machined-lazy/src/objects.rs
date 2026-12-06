@@ -50,6 +50,7 @@ pub trait Objects: Send + Sync + 'static {
     fn put<'a>(
         &'a self,
         machine: &'a str,
+        generation: u64,
         pack: PackId,
         path: &'a Path,
         len: u64,
@@ -70,6 +71,7 @@ pub trait Urls: Send + Sync + 'static {
     fn put<'a>(
         &'a self,
         machine: &'a str,
+        generation: u64,
         pack: PackId,
         len: u64,
         sha256: [u8; 32],
@@ -82,24 +84,94 @@ pub const CHECKSUM_HEADER: &str = "x-amz-checksum-sha256";
 const URL_FRESH: Duration = Duration::from_secs(30 * 60);
 const GET_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Object storage over HTTP, through presigned URLs.
+/// Object storage over HTTP, through presigned URLs. With an `io` runtime every request runs
+/// there (its connections too), whichever runtime asked: a volume's reads must never wait on
+/// a runtime that may itself be waiting on that volume (nbd's `spawn_serving`).
 pub struct Http {
+    inner: Arc<HttpInner>,
+    io: Option<tokio::runtime::Handle>,
+}
+
+struct HttpInner {
     client: reqwest::Client,
     urls: Arc<dyn Urls>,
     known: Mutex<HashMap<PackId, (Secret, Instant)>>,
 }
 
 impl Http {
-    pub fn new(client: reqwest::Client, urls: Arc<dyn Urls>) -> Http {
+    pub fn new(
+        client: reqwest::Client,
+        urls: Arc<dyn Urls>,
+        io: Option<tokio::runtime::Handle>,
+    ) -> Http {
         Http {
-            client,
-            urls,
-            known: Mutex::default(),
+            inner: Arc::new(HttpInner {
+                client,
+                urls,
+                known: Mutex::default(),
+            }),
+            io,
         }
     }
 
     /// URLs the control plane already sent (a prepare's), used before asking.
     pub fn learn(&self, urls: impl IntoIterator<Item = (PackId, Secret)>) {
+        self.inner.learn(urls);
+    }
+
+    async fn on_io<T, F>(&self, f: impl FnOnce(Arc<HttpInner>) -> F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let fut = f(self.inner.clone());
+        match &self.io {
+            Some(io) => io.spawn(fut).await.map_err(|_| Error::Closed)?,
+            None => fut.await,
+        }
+    }
+}
+
+impl Objects for Http {
+    fn get<'a>(
+        &'a self,
+        machine: &'a str,
+        pack: PackId,
+        offset: u64,
+        len: u64,
+    ) -> BoxFuture<'a, Result<Bytes>> {
+        let machine = machine.to_string();
+        Box::pin(self.on_io(move |h| async move { h.get(&machine, pack, offset, len).await }))
+    }
+
+    fn tail<'a>(
+        &'a self,
+        machine: &'a str,
+        pack: PackId,
+        len: u64,
+    ) -> BoxFuture<'a, Result<Bytes>> {
+        let machine = machine.to_string();
+        Box::pin(self.on_io(move |h| async move { h.tail(&machine, pack, len).await }))
+    }
+
+    fn put<'a>(
+        &'a self,
+        machine: &'a str,
+        generation: u64,
+        pack: PackId,
+        path: &'a Path,
+        len: u64,
+        sha256: [u8; 32],
+    ) -> BoxFuture<'a, Result<()>> {
+        let (machine, path) = (machine.to_string(), path.to_path_buf());
+        Box::pin(self.on_io(move |h| async move {
+            h.put(&machine, generation, pack, &path, len, sha256).await
+        }))
+    }
+}
+
+impl HttpInner {
+    fn learn(&self, urls: impl IntoIterator<Item = (PackId, Secret)>) {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         for (pack, url) in urls {
             known.insert(pack, (url, Instant::now()));
@@ -191,7 +263,7 @@ impl Http {
     }
 }
 
-impl Objects for Http {
+impl Objects for HttpInner {
     fn get<'a>(
         &'a self,
         machine: &'a str,
@@ -223,13 +295,17 @@ impl Objects for Http {
     fn put<'a>(
         &'a self,
         machine: &'a str,
+        generation: u64,
         pack: PackId,
         path: &'a Path,
         len: u64,
         sha256: [u8; 32],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let url = self.urls.put(machine, pack, len, sha256).await?;
+            let url = self
+                .urls
+                .put(machine, generation, pack, len, sha256)
+                .await?;
             let file = tokio::fs::File::open(path).await?;
             let chunks = futures_util::stream::unfold(Some(file), |file| async move {
                 let mut file = file?;
@@ -384,6 +460,7 @@ impl Objects for Memory {
     fn put<'a>(
         &'a self,
         _: &'a str,
+        _: u64,
         pack: PackId,
         path: &'a Path,
         len: u64,

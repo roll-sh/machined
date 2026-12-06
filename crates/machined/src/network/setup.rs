@@ -135,12 +135,18 @@ pub async fn route_add(addr: Ipv4Addr) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sends what still reaches a moved machine's address here on to `via` (the move's target), so
+/// nothing the machine is sent while the fleet's routes switch is lost. `route_del` (its copy
+/// here deleted) or `route_add` (it runs here again) replaces it.
+pub async fn route_via(addr: Ipv4Addr, via: Ipv4Addr) -> anyhow::Result<()> {
+    let to = format!("{addr}/32");
+    run("ip", &["route", "replace", &to, "via", &via.to_string()]).await?;
+    Ok(())
+}
+
+/// The machine's `/32`, to the bridge or forwarded to a move's target.
 pub async fn route_del(addr: Ipv4Addr) {
-    let _ = run(
-        "ip",
-        &["route", "del", &format!("{addr}/32"), "dev", BRIDGE],
-    )
-    .await;
+    let _ = run("ip", &["route", "del", &format!("{addr}/32")]).await;
 }
 
 /// The interface that holds `addr` (the fleet's private network).

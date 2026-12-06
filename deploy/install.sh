@@ -25,11 +25,12 @@
 # MACHINED_WIREGUARD_KEY (from the environment only; it's written to
 # /etc/wireguard/wg-roll.key, 0600, and never printed). The higher --priority starts primary.
 #
-# Replication and moves (README, "Moves") need ZFS and the private network:
+# Lazy volumes and moves (README, "Lazy volumes" and "Moves") need ZFS and the private network:
 # - --zfs-disks: the data disks for the pool `fleet` (a mirror of two, else a stripe), zstd,
-#   ashift 12; machines' disks are natively encrypted datasets under fleet/m, each with its own
-#   key from the control plane, and the data dir (images, mountpoints) is fleet/srv at
-#   /srv/machined. Disks that hold partitions or a filesystem are refused unless --zfs-wipe.
+#   ashift 12; machines' disks are lazy volumes (NBD, nbds_max 4096) written back to object
+#   storage, their own data on the host in natively encrypted datasets under fleet/m, each
+#   with its own key from the control plane; the data dir (images, the chunk cache,
+#   mountpoints) is fleet/srv at /srv/machined. Disks that hold partitions or a filesystem are refused unless --zfs-wipe.
 #   ZFS's ARC is capped at 8 GB so it never competes with machines. An existing pool `fleet`
 #   is used as it is. fleet/reserve holds 5 % of the pool back, so it never reaches 100 %.
 # - --private-addr: the server's address on the vRack (OVH) or WireGuard (AWS). The move
@@ -389,7 +390,12 @@ if [[ -n "$zfs_disks" ]]; then
   zfs list -H fleet/m >/dev/null 2>&1 || zfs create -o mountpoint=none fleet/m
   zfs list -H fleet/srv >/dev/null 2>&1 || zfs create -o mountpoint=/srv/machined fleet/srv
   reserve_pool
-  args="$args --zfs-root fleet/m"
+  # Machines' disks are lazy volumes (docs/lazy.md): NBD devices machined serves, a few per
+  # machine, their own data in encrypted datasets under fleet/m.
+  echo "options nbd nbds_max=4096 max_part=0" > /etc/modprobe.d/machined-nbd.conf
+  echo nbd > /etc/modules-load.d/machined-nbd.conf
+  modprobe nbd
+  args="$args --lazy-volumes --zfs-root fleet/m"
 fi
 
 # The private network: the address the move listener binds, configured if asked. On AWS

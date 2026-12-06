@@ -43,7 +43,7 @@ pub struct Options {
     /// `machined-init`, a static Linux binary: the guest's PID 1.
     pub init: PathBuf,
     /// Make each VM a sparse swap file in its machine dir (the data dir is encrypted). Off
-    /// with ZFS, where a VM's swap is its own encrypted zvol.
+    /// with lazy volumes, where a VM's swap is a volume of its own.
     pub swap_files: bool,
 }
 
@@ -175,8 +175,8 @@ impl CloudHv {
         let _ = std::fs::remove_file(self.layout.reports(id));
     }
 
-    /// The guest's swap disk: a fresh sparse file the size of its memory, or (ZFS) the link to
-    /// its zvol. False when it has none (a ZFS VM made before swap zvols).
+    /// The guest's swap disk: a fresh sparse file the size of its memory, or (lazy volumes) the link to
+    /// its volume. False when it has none.
     fn swap_disk(&self, machine: Machine<'_>) -> Result<bool> {
         let disk = self.layout.swap_disk(&machine.spec.id);
         if !self.opts.swap_files {
@@ -247,7 +247,7 @@ impl CloudHv {
     /// user.
     async fn home_disk(&self, machine: Machine<'_>) -> Result<()> {
         let disk = self.layout.home_disk(&machine.spec.id);
-        // A file, or (ZFS) a link to the machine's zvol, made with its filesystem already.
+        // A file, or (lazy volumes) a link to the machine's device, made with its filesystem already.
         if std::fs::metadata(&disk).is_ok() {
             return Ok(());
         }
@@ -275,9 +275,9 @@ impl CloudHv {
     async fn scratch_disk(&self, id: &str) -> Result<()> {
         use std::os::unix::fs::FileTypeExt;
         let disk = self.layout.scratch_disk(id);
-        let zvol = std::fs::metadata(&disk).is_ok_and(|m| m.file_type().is_block_device());
-        let options = if zvol {
-            // A zvol: a new filesystem on it, without discarding every block first.
+        let device = std::fs::metadata(&disk).is_ok_and(|m| m.file_type().is_block_device());
+        let options = if device {
+            // A device (a lazy volume): a new filesystem on it, without discarding every block.
             "lazy_itable_init=1,lazy_journal_init=1,nodiscard"
         } else {
             let _ = std::fs::remove_file(&disk);
@@ -784,7 +784,7 @@ impl Runtime for CloudHv {
 
     /// A VMM with no VM, then `vm.receive-migration` on the UNIX socket; the VM runs here
     /// when it returns. Its disks, config disk and TAP must be ready (`prepare`, and the
-    /// datasets opened before the source's `state`).
+    /// volumes opened before the source's `state`).
     async fn migrate_receive(&self, machine: Machine<'_>, socket: &Path) -> Result<()> {
         let id = machine.spec.id.as_str();
         self.end_vmm(id).await;
@@ -844,7 +844,7 @@ impl Runtime for CloudHv {
 }
 
 impl CloudHv {
-    /// The scratch disk a migrated VM's config names: a zvol (its contents came with the
+    /// The scratch disk a migrated VM's config names: a lazy volume's device (its contents came with the
     /// disk's increments) or a file that must exist.
     async fn scratch_ready(&self, machine: Machine<'_>) -> Result<()> {
         let disk = self.layout.scratch_disk(&machine.spec.id);

@@ -371,14 +371,17 @@ impl Runtime for Fake {
             m.memory.clone()
         };
         if let Some(disks) = self.disks() {
-            disks.write(id, CHECKPOINT_FILE, &memory);
+            disks.write(id, CHECKPOINT_FILE, &memory).await;
         }
         Ok(())
     }
 
     async fn restore(&self, machine: Machine<'_>) -> Result<()> {
         let id = machine.spec.id.as_str();
-        let on_disk = self.disks().and_then(|d| d.read(id, CHECKPOINT_FILE));
+        let on_disk = match self.disks() {
+            Some(d) => d.read(id, CHECKPOINT_FILE).await,
+            None => None,
+        };
         {
             let mut state = self.enter(Op::Restore)?;
             match state.machines.get_mut(id) {
@@ -403,7 +406,7 @@ impl Runtime for Fake {
             }
         }
         if let Some(disks) = self.disks() {
-            disks.remove(id, CHECKPOINT_FILE);
+            disks.remove(id, CHECKPOINT_FILE).await;
         }
         Ok(())
     }
@@ -414,7 +417,7 @@ impl Runtime for Fake {
             m.broken_checkpoint = false;
         }
         if let Some(disks) = self.disks() {
-            disks.remove(&machine.spec.id, CHECKPOINT_FILE);
+            disks.remove(&machine.spec.id, CHECKPOINT_FILE).await;
         }
         Ok(())
     }
@@ -425,20 +428,26 @@ impl Runtime for Fake {
     }
 
     async fn list(&self) -> Result<Vec<Observed>> {
-        let disks = self.disks();
-        Ok(self
+        let seen: Vec<Observed> = self
             .lock()
             .machines
             .iter()
             .map(|(id, m)| Observed {
                 id: id.clone(),
                 running: m.running,
-                checkpoint: m.checkpoint
-                    || disks
-                        .as_ref()
-                        .is_some_and(|d| d.read(id, CHECKPOINT_FILE).is_some()),
+                checkpoint: m.checkpoint,
             })
-            .collect())
+            .collect();
+        let mut out = Vec::with_capacity(seen.len());
+        for mut o in seen {
+            if !o.checkpoint
+                && let Some(d) = self.disks()
+            {
+                o.checkpoint = d.read(&o.id, CHECKPOINT_FILE).await.is_some();
+            }
+            out.push(o);
+        }
+        Ok(out)
     }
 
     async fn usage(&self) -> Vec<SandboxUsage> {

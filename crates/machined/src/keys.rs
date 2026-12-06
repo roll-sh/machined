@@ -1,6 +1,7 @@
-//! Machines' disk keys, from the control plane's [`ServerMessage::Keys`]: in memory only, never
-//! logged, zeroed when dropped. A machine whose key hasn't come can't be made, started, woken,
-//! prepared or received (`no_key`).
+//! Machines' keys, from the control plane's [`ServerMessage::Keys`]: in memory only, never
+//! logged, zeroed when dropped. Each is the machine's own disk key (its dataset on the host) and
+//! its account's chunk key (what it puts in object storage). A machine whose keys haven't come
+//! can't be made, started, woken, prepared or received (`no_key`).
 //!
 //! [`ServerMessage::Keys`]: machined_proto::ServerMessage::Keys
 
@@ -9,42 +10,72 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
+use machined_lazy::crypto::DomainKey;
 use machined_proto::MachineKey;
 use zeroize::Zeroizing;
 
 /// ZFS's raw keys are 32 bytes (`keyformat=raw`, AES-256-GCM).
 pub const KEY_BYTES: usize = 32;
 
-/// One machine's key. `Debug` never shows it; the bytes are zeroed on drop.
-pub struct DiskKey(Zeroizing<[u8; KEY_BYTES]>);
+/// One machine's keys. `Debug` never shows them; the bytes are zeroed on drop.
+pub struct DiskKey {
+    disk: Zeroizing<[u8; KEY_BYTES]>,
+    /// The account's chunk domain: where its packs are, and what its chunks are deduplicated
+    /// within.
+    pub domain: String,
+    chunks: Arc<DomainKey>,
+}
+
+fn decode32(base64: &str) -> Result<Zeroizing<[u8; KEY_BYTES]>, &'static str> {
+    let bytes = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(base64.trim())
+            .map_err(|_| "the key isn't base64")?,
+    );
+    let array: [u8; KEY_BYTES] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "the key isn't 32 bytes")?;
+    Ok(Zeroizing::new(array))
+}
 
 impl DiskKey {
-    pub fn new(bytes: [u8; KEY_BYTES]) -> DiskKey {
-        DiskKey(Zeroizing::new(bytes))
+    pub fn new(disk: [u8; KEY_BYTES], domain: &str, chunks: [u8; KEY_BYTES]) -> DiskKey {
+        let chunks = Zeroizing::new(chunks);
+        DiskKey {
+            disk: Zeroizing::new(disk),
+            domain: domain.to_string(),
+            chunks: Arc::new(DomainKey::new(&chunks)),
+        }
     }
 
-    /// Decodes the control plane's base64. The error never quotes the value.
-    pub fn decode(base64: &str) -> Result<DiskKey, &'static str> {
-        let bytes = Zeroizing::new(
-            base64::engine::general_purpose::STANDARD
-                .decode(base64.trim())
-                .map_err(|_| "the key isn't base64")?,
-        );
-        let array: [u8; KEY_BYTES] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| "the key isn't 32 bytes")?;
-        Ok(DiskKey::new(array))
+    /// Decodes the control plane's keys. The error never quotes a value.
+    pub fn decode(key: &MachineKey) -> Result<DiskKey, &'static str> {
+        if !machined_lazy::cache::safe_domain(&key.chunks.domain) {
+            return Err("the chunk domain isn't a plain name");
+        }
+        let disk = decode32(&key.key.0)?;
+        let chunks =
+            decode32(&key.chunks.key.0).map_err(|_| "the chunk key isn't 32 bytes of base64")?;
+        Ok(DiskKey::new(*disk, &key.chunks.domain, *chunks))
     }
 
+    /// The machine's own key (its dataset's).
     pub fn bytes(&self) -> &[u8; KEY_BYTES] {
-        &self.0
+        &self.disk
+    }
+
+    /// The account's chunk key.
+    pub fn chunks(&self) -> Arc<DomainKey> {
+        self.chunks.clone()
     }
 }
 
 impl fmt::Debug for DiskKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DiskKey(<redacted>)")
+        f.debug_struct("DiskKey")
+            .field("domain", &self.domain)
+            .finish_non_exhaustive()
     }
 }
 
@@ -58,7 +89,7 @@ impl Keys {
     /// log and never quotes the key.
     pub fn put(&self, key: &MachineKey) -> Result<(), String> {
         let decoded =
-            DiskKey::decode(&key.key.0).map_err(|why| format!("machine {}: {why}", key.machine))?;
+            DiskKey::decode(key).map_err(|why| format!("machine {}: {why}", key.machine))?;
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         match held.get(&key.machine) {
             Some((generation, _)) if *generation > key.generation => {}
@@ -87,7 +118,7 @@ impl Keys {
 
 #[cfg(test)]
 mod tests {
-    use machined_proto::Secret;
+    use machined_proto::{ChunkKey, Secret};
 
     use super::*;
 
@@ -96,6 +127,10 @@ mod tests {
             machine: machine.into(),
             generation,
             key: Secret(base64::engine::general_purpose::STANDARD.encode([byte; 32])),
+            chunks: ChunkKey {
+                domain: "acct_1".into(),
+                key: Secret(base64::engine::general_purpose::STANDARD.encode([byte ^ 1; 32])),
+            },
         }
     }
 

@@ -1,298 +1,233 @@
-//! ZFS for tests: each machine's datasets are files in memory, snapshots are copies, and a send
-//! is a stream that a receiver applies only on the snapshot it was taken from. A dataset
-//! remembers its key's fingerprint, so mounting with another key fails as ZFS would.
+//! The chunk store for tests: real [`Lazy`] volumes (sealed chunks in an in-memory object
+//! store, what's written since in files under a temporary directory), with a [`FakeMount`] that
+//! serves them nowhere. A machine's "files" are a small map kept at the start of its `home`
+//! volume (`ckpt/…` names on its `ckpt` volume), so whatever tests write goes through the
+//! volumes, write-back, adoption and moves like a filesystem's blocks would.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
-use serde::{Deserialize, Serialize};
+use machined_lazy::cache::{Cache, Plain};
+use machined_lazy::fetch::Fetcher;
+use machined_lazy::objects::Objects;
+use machined_lazy::{Disks, Store};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 
-use super::{BoxFuture, Reader, Sending, Storage};
+use super::lazy::{Lazy, Mount};
+use super::{BoxFuture, Storage};
 use crate::keys::DiskKey;
 use crate::runtime::{Machine, Result, RuntimeError};
 
-const MAGIC: &[u8] = b"FAKEZFS1\n";
-/// What a fake receive reads at most.
-const MAX_STREAM: u64 = 256 << 20;
+/// Chunks in tests: small, so a test's few files touch little.
+pub const CHUNK: u32 = 64 << 10;
+/// The overlay size tests' machines get.
+pub const OVERLAY: u64 = 1 << 30;
 
-type Files = BTreeMap<String, Vec<u8>>;
-
-#[derive(Clone, Default)]
-struct Dataset {
-    files: Files,
-    snapshots: Vec<(String, Files)>,
-    key_fingerprint: String,
-    mounted: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Stream {
-    base: Option<String>,
-    snapshot: String,
-    key_fingerprint: String,
-    /// base64 of each file.
-    files: BTreeMap<String, String>,
-}
+pub type Fake = Lazy<FakeMount>;
 
 #[derive(Default)]
-pub struct Fake {
-    datasets: Mutex<HashMap<String, Dataset>>,
-    fail_next_receive: Mutex<bool>,
-}
-
-fn fingerprint(key: &DiskKey) -> String {
-    hex::encode(Sha256::digest(key.bytes()))
+pub struct FakeMount {
+    root: PathBuf,
+    attached: Mutex<HashSet<String>>,
+    fail_next_open: AtomicBool,
 }
 
 fn internal(message: impl Into<String>) -> RuntimeError {
     RuntimeError::internal(message)
 }
 
-impl Fake {
-    pub fn new() -> Fake {
-        Fake::default()
+fn fingerprint(key: &DiskKey) -> String {
+    hex::encode(Sha256::digest(key.bytes()))
+}
+
+impl FakeMount {
+    fn dir(&self, id: &str) -> PathBuf {
+        self.root.join("m").join(id)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Dataset>> {
-        self.datasets.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The machine writes `bytes` to `name` on its disk.
-    pub fn write(&self, id: &str, name: &str, bytes: &[u8]) {
-        if let Some(d) = self.lock().get_mut(id) {
-            d.files.insert(name.into(), bytes.to_vec());
-        }
-    }
-
-    pub fn remove(&self, id: &str, name: &str) {
-        if let Some(d) = self.lock().get_mut(id) {
-            d.files.remove(name);
-        }
-    }
-
-    pub fn read(&self, id: &str, name: &str) -> Option<Vec<u8>> {
-        self.lock().get(id)?.files.get(name).cloned()
-    }
-
-    pub fn mounted(&self, id: &str) -> bool {
-        self.lock().get(id).is_some_and(|d| d.mounted)
-    }
-
-    pub fn snapshot_names(&self, id: &str) -> Vec<String> {
-        self.lock()
-            .get(id)
-            .map(|d| d.snapshots.iter().map(|(n, _)| n.clone()).collect())
-            .unwrap_or_default()
-    }
-
-    /// The next receive fails partway.
-    pub fn fail_next_receive(&self) {
-        *self
-            .fail_next_receive
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = true;
+    fn key_file(&self, id: &str) -> PathBuf {
+        self.root.join("m").join(format!("{id}.key"))
     }
 }
 
-impl Storage for Fake {
-    fn replication(&self) -> bool {
-        true
-    }
-
-    fn quota_enforced(&self) -> bool {
-        true
-    }
-
-    fn create<'a>(&'a self, machine: Machine<'a>, key: &'a DiskKey) -> BoxFuture<'a, Result<()>> {
+impl Mount for FakeMount {
+    fn open_dir<'a>(&'a self, id: &'a str, key: &'a DiskKey) -> BoxFuture<'a, Result<PathBuf>> {
         Box::pin(async move {
-            let mut datasets = self.lock();
-            let d = datasets.entry(machine.spec.id.clone()).or_default();
-            if d.key_fingerprint.is_empty() {
-                d.key_fingerprint = fingerprint(key);
+            if self.fail_next_open.swap(false, Ordering::SeqCst) {
+                return Err(internal("zfs create: out of space"));
             }
-            d.mounted = true;
-            Ok(())
-        })
-    }
-
-    fn open<'a>(&'a self, machine: Machine<'a>, key: &'a DiskKey) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let mut datasets = self.lock();
-            let d = datasets
-                .get_mut(&machine.spec.id)
-                .ok_or_else(|| internal("the machine has no datasets here"))?;
-            if d.key_fingerprint != fingerprint(key) {
-                return Err(internal("zfs load-key: incorrect key provided"));
-            }
-            d.mounted = true;
-            Ok(())
-        })
-    }
-
-    fn exists<'a>(&'a self, id: &'a str) -> BoxFuture<'a, bool> {
-        Box::pin(async move { self.lock().contains_key(id) })
-    }
-
-    fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.lock().remove(id);
-            Ok(())
-        })
-    }
-
-    fn snapshot<'a>(&'a self, id: &'a str, name: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let mut datasets = self.lock();
-            let d = datasets
-                .get_mut(id)
-                .ok_or_else(|| internal("no datasets to snapshot"))?;
-            if d.snapshots.iter().any(|(n, _)| n == name) {
-                return Err(internal(format!("snapshot {name} already exists")));
-            }
-            let files = d.files.clone();
-            d.snapshots.push((name.into(), files));
-            Ok(())
-        })
-    }
-
-    fn destroy_snapshot<'a>(&'a self, id: &'a str, name: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            if let Some(d) = self.lock().get_mut(id) {
-                d.snapshots.retain(|(n, _)| n != name);
-            }
-            Ok(())
-        })
-    }
-
-    fn snapshots<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
-        Box::pin(async move { Ok(self.snapshot_names(id)) })
-    }
-
-    fn send<'a>(
-        &'a self,
-        id: &'a str,
-        base: Option<&'a str>,
-        name: &'a str,
-    ) -> BoxFuture<'a, Result<Sending>> {
-        Box::pin(async move {
-            let datasets = self.lock();
-            let d = datasets.get(id).ok_or_else(|| internal("no datasets"))?;
-            if let Some(base) = base
-                && !d.snapshots.iter().any(|(n, _)| n == base)
-            {
-                return Err(internal(format!("no snapshot {base} to send from")));
-            }
-            let (_, files) = d
-                .snapshots
-                .iter()
-                .find(|(n, _)| n == name)
-                .ok_or_else(|| internal(format!("no snapshot {name}")))?;
-            // An increment carries only the files that changed since its base.
-            let base_files = base.and_then(|b| d.snapshots.iter().find(|(n, _)| n == b));
-            let files = files
-                .iter()
-                .filter(|(f, bytes)| base_files.is_none_or(|(_, old)| old.get(*f) != Some(bytes)))
-                .map(|(f, bytes)| {
-                    (
-                        f.clone(),
-                        base64::engine::general_purpose::STANDARD.encode(bytes),
-                    )
-                })
-                .collect();
-            let stream = Stream {
-                base: base.map(str::to_string),
-                snapshot: name.into(),
-                key_fingerprint: d.key_fingerprint.clone(),
-                files,
-            };
-            let mut bytes = MAGIC.to_vec();
-            bytes.extend(serde_json::to_vec(&stream).map_err(|e| internal(e.to_string()))?);
-            Ok(Sending {
-                stream: Box::pin(std::io::Cursor::new(bytes)),
-                done: Box::pin(async { Ok(()) }),
-            })
-        })
-    }
-
-    fn receive<'a>(&'a self, machine: Machine<'a>, stream: Reader) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let mut bytes = Vec::new();
-            stream
-                .take(MAX_STREAM)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|e| internal(format!("receiving: {e}")))?;
-            if std::mem::take(
-                &mut *self
-                    .fail_next_receive
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            ) {
-                return Err(internal("cannot receive: the stream was cut short"));
-            }
-            let json = bytes
-                .strip_prefix(MAGIC)
-                .ok_or_else(|| internal("not a send stream"))?;
-            let stream: Stream =
-                serde_json::from_slice(json).map_err(|_| internal("a malformed send stream"))?;
-            let mut datasets = self.lock();
-            let id = &machine.spec.id;
-            let mut files = match (&stream.base, datasets.get(id)) {
-                (None, _) => Files::new(),
-                (Some(base), Some(d)) => d
-                    .snapshots
-                    .iter()
-                    .find(|(n, _)| n == base)
-                    .map(|(_, f)| f.clone())
-                    .ok_or_else(|| internal(format!("the destination has no snapshot {base}")))?,
-                (Some(base), None) => {
-                    return Err(internal(format!(
-                        "no datasets to apply {base}'s increment on"
-                    )));
+            let dir = self.dir(id);
+            // The directory stands for an encrypted dataset: another key doesn't open it.
+            match std::fs::read_to_string(self.key_file(id)) {
+                Ok(f) if f != fingerprint(key) => {
+                    return Err(internal("zfs load-key: incorrect key provided"));
                 }
-            };
-            for (f, b64) in stream.files {
-                let file = base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|_| internal("a malformed send stream"))?;
-                files.insert(f, file);
+                Ok(_) => {}
+                Err(_) => {
+                    std::fs::create_dir_all(&dir).map_err(|e| internal(e.to_string()))?;
+                    std::fs::write(self.key_file(id), fingerprint(key))
+                        .map_err(|e| internal(e.to_string()))?;
+                }
             }
-            let d = datasets.entry(id.clone()).or_default();
-            if stream.base.is_none() {
-                d.snapshots.clear();
-            } else if let Some(at) = d
-                .snapshots
-                .iter()
-                .position(|(n, _)| Some(n) == stream.base.as_ref())
-            {
-                // `zfs receive -F` rolls back to the base first.
-                d.snapshots.truncate(at + 1);
-            }
-            d.key_fingerprint = stream.key_fingerprint;
-            d.files = files.clone();
-            d.snapshots.push((stream.snapshot, files));
-            d.mounted = false;
+            std::fs::create_dir_all(&dir).map_err(|e| internal(e.to_string()))?;
+            Ok(dir)
+        })
+    }
+
+    fn has_dir<'a>(&'a self, id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async move { Disks::exists(&self.dir(id)) })
+    }
+
+    fn remove_dir<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            Disks::erase(&self.dir(id)).map_err(|e| internal(e.to_string()))?;
+            let _ = std::fs::remove_file(self.key_file(id));
             Ok(())
         })
     }
 
-    fn used<'a>(&'a self, id: &'a str) -> BoxFuture<'a, u64> {
+    fn attach<'a>(
+        &'a self,
+        machine: Machine<'a>,
+        _: Arc<Disks>,
+        _: bool,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.lock()
-                .get(id)
-                .map(|d| d.files.values().map(|f| f.len() as u64).sum())
-                .unwrap_or(0)
+            self.attached
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(machine.spec.id.clone());
+            Ok(())
         })
     }
 
-    fn fill<'a>(&'a self, machine: Machine<'a>) -> BoxFuture<'a, Option<u64>> {
-        Box::pin(async move { Some(self.used(&machine.spec.id).await) })
+    fn detach<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.attached
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            Ok(())
+        })
+    }
+
+    fn fill<'a>(&'a self, _: Machine<'a>) -> BoxFuture<'a, Option<u64>> {
+        Box::pin(async { None })
     }
 
     fn pool_bytes(&self) -> BoxFuture<'_, Option<u64>> {
         Box::pin(async { None })
+    }
+}
+
+/// Where a file lives: `ckpt/…` on the checkpoint volume, anything else on `home`.
+fn volume_of(name: &str) -> &'static str {
+    if name.starts_with("ckpt/") {
+        "ckpt"
+    } else {
+        "home"
+    }
+}
+
+type Files = BTreeMap<String, String>;
+
+impl Lazy<FakeMount> {
+    /// A host's store: its cache under `dir`, chunks in `objects` (shared by the hosts of a
+    /// test, as object storage is).
+    pub fn for_tests(dir: &Path, objects: Arc<dyn Objects>) -> Fake {
+        let cache = Arc::new(Cache::open(&dir.join("cache"), u64::MAX, u64::MAX).expect("a cache"));
+        let store = Arc::new(Store {
+            fetcher: Arc::new(Fetcher::new(objects, cache)),
+            plain: Arc::new(Plain::new(64 << 20)),
+            chunk: CHUNK,
+            packs_soft: machined_lazy::disks::PACKS_SOFT,
+            boot: Arc::from("test-boot"),
+        });
+        let mount = FakeMount {
+            root: dir.to_path_buf(),
+            ..FakeMount::default()
+        };
+        Lazy::new(store, mount, OVERLAY)
+    }
+
+    async fn files(&self, id: &str, volume: &str) -> Option<Files> {
+        let disks = self.disks(id)?;
+        let v = disks.volume(volume)?.clone();
+        let mut len = [0u8; 8];
+        v.read(0, &mut len).await.ok()?;
+        let len = u64::from_le_bytes(len);
+        if len == 0 {
+            return Some(Files::new());
+        }
+        let mut json = vec![0u8; usize::try_from(len).ok()?];
+        v.read(8, &mut json).await.ok()?;
+        serde_json::from_slice(&json).ok()
+    }
+
+    async fn put_files(&self, id: &str, volume: &str, files: &Files) {
+        let Some(disks) = self.disks(id) else {
+            return;
+        };
+        let Some(v) = disks.volume(volume).cloned() else {
+            return;
+        };
+        let json = serde_json::to_vec(files).expect("json");
+        let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(json);
+        // Whole chunks, so what's past the map stays a hole.
+        let chunk = v.chunk as usize;
+        bytes.resize(bytes.len().div_ceil(chunk) * chunk, 0);
+        v.write(0, &bytes).await.expect("writing a test file");
+    }
+
+    /// The machine writes `bytes` to `name` on its disk.
+    pub async fn write(&self, id: &str, name: &str, bytes: &[u8]) {
+        let volume = volume_of(name);
+        let Some(mut files) = self.files(id, volume).await else {
+            return;
+        };
+        files.insert(
+            name.into(),
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+        );
+        self.put_files(id, volume, &files).await;
+    }
+
+    pub async fn remove(&self, id: &str, name: &str) {
+        let volume = volume_of(name);
+        let Some(mut files) = self.files(id, volume).await else {
+            return;
+        };
+        if files.remove(name).is_some() {
+            self.put_files(id, volume, &files).await;
+        }
+    }
+
+    pub async fn read(&self, id: &str, name: &str) -> Option<Vec<u8>> {
+        let files = self.files(id, volume_of(name)).await?;
+        base64::engine::general_purpose::STANDARD
+            .decode(files.get(name)?)
+            .ok()
+    }
+
+    /// Whether the volumes are where the runtime looks.
+    pub fn mounted(&self, id: &str) -> bool {
+        self.mount
+            .attached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+
+    pub async fn snapshot_names(&self, id: &str) -> Vec<String> {
+        self.snapshots(id).await.unwrap_or_default()
+    }
+
+    /// The next directory opened fails, as a full pool would.
+    pub fn fail_next_open(&self) {
+        self.mount.fail_next_open.store(true, Ordering::SeqCst);
     }
 }

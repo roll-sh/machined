@@ -51,8 +51,25 @@ impl<R: Runtime> Peer for Machines<R> {
             match message {
                 ServerMessage::Command(command) => self.commands.send(command).await?,
                 ServerMessage::Drain { drain } => self.agent.set_draining(drain),
-                ServerMessage::Keys { keys } => self.agent.receive_keys(keys),
-                ServerMessage::ReplicaUrl { object, url } => self.agent.replica_url(object, url),
+                ServerMessage::Keys { keys } => {
+                    self.agent.receive_keys(keys);
+                    // Off the link: opening volumes can ask the control plane for URLs.
+                    let agent = self.agent.clone();
+                    tokio::spawn(async move { agent.reopen().await });
+                }
+                ServerMessage::PackUrl { machine, pack, url } => {
+                    self.agent.pack_url(machine, pack, url)
+                }
+                ServerMessage::PackUrls {
+                    machine,
+                    urls,
+                    missing,
+                } => self.agent.pack_urls(machine, urls, missing),
+                ServerMessage::SnapshotAck(ack) => self.agent.snapshot_ack(ack),
+                ServerMessage::CacheLimits {
+                    high_percent,
+                    low_percent,
+                } => self.agent.cache_limits(high_percent, low_percent).await,
                 ServerMessage::Peers { peers } => self.agent.set_peers(peers).await,
                 ServerMessage::Routes(update) => {
                     warn!(id = %update.id, "ignoring routes: this host isn't a gateway")

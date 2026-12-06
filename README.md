@@ -15,8 +15,8 @@ user: each one is a machine running `roll agent up`.
                                             │ ├─ runtimes: runsc (shared tier),       │
                                             │ │   cloud-hypervisor (vm tier) │ fake   │
                                             │ ├─ images: OCI pull → rootfs cache      │
-                                            │ ├─ disks: encrypted ZFS datasets, quota │
-                                            │ ├─ replication: increments → R2         │
+                                            │ ├─ disks: lazy volumes over R2 chunks   │
+                                            │ ├─ write-back: changed chunks → R2      │
                                             │ ├─ moves: TLS listener on vRack         │
                                             │ └─ network: bridge, nftables, TAP/veth  │
                                             └─────────────────────────────────────────┘
@@ -39,11 +39,15 @@ user: each one is a machine running `roll agent up`.
   - `image/` (registry pulls by digest, the hostile-layer unpacker), `bundle.rs` (`config.json`);
   - `network/` (the fabric both runtimes share: bridge, the nftables ruleset over every port,
     veth or TAP, fleet addresses' `/32` routes, the SNI proxy), `disk.rs`, `usage.rs`;
-  - `storage/` (machines' disks as datasets: `zfs.rs` on Linux, `fake.rs` for tests, `Plain`
-    elsewhere), `keys.rs` (disk keys, in memory only), `quiet.rs` (cgroup CPU and conntrack);
+  - `storage/` (machines' volumes: `lazy.rs` over the chunk store, `host.rs` mounting them on
+    Linux, `fake.rs` for tests, `Plain` elsewhere), `keys.rs` (machine and chunk keys, in
+    memory only), `packs.rs` (pack URLs and snapshot answers from the control plane),
+    `quiet.rs` (cgroup CPU and conntrack);
   - `moves/` (the move listener's TLS, bounded frames, memory diffs, Cloud Hypervisor's
-    migration protocol and its relay) and `agent/{moves,target,replicate}.rs` (a move's source,
-    its target, replication and the spot interruption watch);
+    migration protocol and its relay) and `agent/{moves,target,writeback}.rs` (a move's source,
+    its target, write-back and the spot interruption watch);
+- `crates/machined-lazy`: the chunk store (docs/lazy.md): its format, crypto, the host's chunk
+  cache, fetching, volumes, write-back and the NBD server. No control-plane types.
   - `gateway/` (the gateway role: `table.rs`, routes by generation; `render.rs`, the
     ruleset, keepalived.conf and conntrackd.conf; `mod.rs`, the link's `Peer` and the kernel),
     `network/gateway.rs` (a host's policy routing to the gateways) and `wireguard.rs` (a
@@ -237,10 +241,12 @@ user: each one is a machine running `roll agent up`.
     API socket, the VMM's pid and the guest's console;
   - `<state>/vm-logs/<id>.log`, and `<data>/vm/initramfs.cpio` (`machined-init`, rewritten at
     every start).
-- **Disks are encrypted at rest.** With `--zfs-root` each machine's disks are natively
-  encrypted ZFS datasets with its own key (below). Without it, LUKS2 on the data volume (key
-  fetched at boot, never on the disk) is the installer's job, and machined refuses to start on a
-  data dir that isn't on an encrypted device unless `--allow-unencrypted` (development).
+- **Disks are encrypted at rest.** Chunks are sealed under their account's chunk key before
+  they reach the host's cache or object storage. What a machine wrote since its last snapshot
+  is in its own natively encrypted ZFS dataset with its own key (`--zfs-root`). Without it,
+  LUKS2 on the data volume (key fetched at boot, never on the disk) is the installer's job, and
+  machined refuses to start on a data dir that isn't on an encrypted device unless
+  `--allow-unencrypted` (development).
 
 ## Moves
 
@@ -253,44 +259,44 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
 | a busy shared machine | ≤ 1 s | ≤ 3 s | 0 | 0 |
 | a busy VM | ≤ 300 ms | ≤ 1 s | 0 | 0 |
 
-- **Disks are ZFS datasets** (`--zfs-root fleet/m`; `facts.replication` is true only then).
-  `<root>/<id>` is the machine's encryption root (AES-256-GCM, its 32-byte key fed on stdin,
-  never on disk), with `home` (`refquota` = `disk_gb`, so `disk_quota_enforced`), `upper` (the
-  writable OS layer) and `ckpt` (memory checkpoints) under it; a VM's `home` and `upper` are
-  zvols, linked from its machine dir where the runtime expects its files. Every send is raw
-  (`zfs send -w`): object storage and the private network only ever see ciphertext, and a
-  receive excludes `mountpoint` and `canmount`. Anything that empties a checkpoint dir empties
-  it (it's a mountpoint), never removes it.
-- **Keys.** The control plane sends `keys` (machine, generation, key) after every `hello` and
-  before any command that needs one. machined keeps them in memory only (zeroed on drop, never
-  logged, never in a `Debug` or an error); a machine whose key hasn't come can't be made,
-  started, woken, prepared or received (`no_key`). Every spec carries a `generation`: a command
-  or key for an older generation than the one held is refused (`invalid_state`), and records
-  say their generation.
-- **Replication**, every `--replicate-every-secs` (60; 0 turns it off): each running machine is
-  snapshotted (`r<seq>`, under its lock, skipped while busy), and the increment since its last
-  upload, or a full send when it has no chain or the chain is a day old, is spooled with its
-  sha256, then `replica_upload` → the control plane's `replica_url` (a presigned PUT) → a
-  streamed PUT with its length and SHA-256 (`x-amz-checksum-sha256`, signed into the URL: object
-  storage refuses other bytes) → `replica_stored`. Failures back off (30 s up to 30 min); four
-  machines go up at once; it never blocks a machine. A sleeping or stopped machine goes up once
-  each time its record changes, its checkpoint with it: a *resting* upload (`resting_seq`, the
+- **Disks are lazy volumes** (`--lazy-volumes`; docs/lazy.md; `facts.replication` is true
+  only then). A machine's home (`disk_gb`), its writable OS layer and its memory checkpoints are
+  block devices machined serves (NBD) over fixed-size chunks (`--chunk-kib`, 1024), each sealed
+  under its account's chunk key and named by a keyed hash, so they're deduplicated within an
+  account and never across. Reads come from the host's chunk cache (`--chunk-cache`), or from
+  object storage through presigned `GET`s the control plane signs (`pack_urls`). Every chunk
+  is checked against its name before use.
+- **Keys.** The control plane sends `keys` (machine, generation, key, and its account's chunk
+  key and domain) after every `hello` and before any command that needs one. machined keeps
+  them in memory only (zeroed on drop, never logged, never in a `Debug` or an error); a machine
+  whose key hasn't come can't be made, started, woken, prepared or received (`no_key`). Every
+  spec carries a `generation`: a command or key for an older generation than the one held is
+  refused (`invalid_state`), and records say their generation.
+- **Write-back**, every `--writeback-secs` (5; 0 turns it off): each machine's chunks written
+  since its last snapshot are synced (its filesystems first), sealed, packed and uploaded
+  (`pack_upload` → the control plane's `pack_url`, a presigned PUT signing the pack's length
+  and SHA-256: object storage refuses other bytes), then the snapshot is reported
+  (`snapshot_stored`). Only when the control plane keeps it (`snapshot_ack`) do those chunks
+  count clean; a pack it says is `gone` is forgotten and its chunks written again. Failures
+  back off; it never blocks a machine. A sleeping or stopped machine is snapshotted once each
+  time its record changes, its checkpoint with it: a *resting* snapshot (`resting_seq`, the
   record it holds whole), which is what lets the control plane evict it. Usage carries each
-  machine's `replica_seq`. The last three snapshots are kept.
-- **The disk is a cache** (the control plane's docs/cache.md). `evict {machine, seq}` erases a
-  sleeping or stopped machine's copy here once its resting replica is verified in object
-  storage: only if this host's chain is still at `seq`, at its generation, with the record that
-  upload was taken of (else `invalid_state`, and it stays). The machine is marked `evicting`
-  durably before anything is erased; from then every command but `evict` and `delete` is
-  refused, and a crash mid-erase is finished by the same command resent. Its keys go with it.
-  A cold machine comes back with `prepare {arrive: sleeping | stopped}` at its own generation:
-  the chain is fetched with ranged GETs in parallel (`--fetch-parallel` 8, `--fetch-part-mb`
-  16; one GET when the store ignores `Range`), streamed in order into `zfs receive`, hashed on
-  the way (a wrong byte fails the prepare, which erases what it got); the machine is recorded
-  asleep (its checkpoint kept) or stopped (dropped), and its chain goes on from the object it
-  received, so it can be evicted again without an upload. The reply carries a `fetched`
-  report (objects, bytes, parallelism, fetch and total ms). `examples/cold_fetch_bench.rs`
-  measures the fetch against an S3 endpoint.
+  machine's `snapshot_seq` and `dirty_bytes`.
+- **The disk is a cache** (the control plane's docs/cache.md). The chunk cache drops its least
+  recently used chunks past `cache_limits` (70 % of the pool by default, down to 65 %; the
+  control plane sends both after every `hello`), counting what isn't cache first; usage carries
+  its bytes, hits and misses. `evict {machine, seq}` erases a sleeping or stopped machine here
+  once its resting snapshot is verified in object storage: only if this host's kept snapshot is
+  still `seq`, at its generation, with the record it was taken of and nothing written since
+  (else `invalid_state`, and it stays). The machine is marked `evicting` durably before
+  anything is erased; from then every command but `evict` and `delete` is refused, and a crash
+  mid-erase is finished by the same command resent. Its keys go with it. A machine comes back
+  with `prepare {from, arrive: sleeping | stopped}`: the host adopts snapshot `from` (its root
+  and index pages, a few KiB) and the machine is ready; chunks come as they're read, its
+  working set (what its last wake read first) and memory checkpoint first in the background,
+  every chunk with `prefetch: all`. gVisor restores while memory loads (`runsc restore
+  --background`). The reply carries a `fetched` report (`GET`s, bytes, the snapshot's stored
+  bytes, fetch and total ms).
 - **Quiet.** Usage says `quiet` when a machine used under 2% of a vCPU and moved no bytes on
   any flow but its long-lived idle ones (conntrack, `nf_conntrack_acct`) over 30 s. A
   cut-over waits for the same test over 100 ms (a gap).
@@ -303,19 +309,22 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
   pin. It accepts connections only from `--fleet-network` (10.0.0.0/8), and a source proves
   itself with the one-use token the target's `prepare` named (`incoming_move.token_sha256`).
   Every frame is bounded before anything is allocated.
-- **A move.** `prepare` on the target (image, replica chain fetched and checked against each
-  object's sha256, network; `incoming`), then `send_to` on the source, which:
-  1. catches the target's disk up with increments while the machine runs (until one is under
-     64 MB, 8 rounds, or the deadline);
+- **A move.** `prepare` on the target (image, the source's newest kept snapshot adopted,
+  network; `incoming`), then `send_to` on the source, which:
+  1. catches the target's disk up with the chunks written since that snapshot while the machine
+     runs (until what's left is under 64 MB, 8 rounds, or the deadline);
   2. shared tier: sends a memory base (the last sleep's checkpoint if under 30 min old, else
      `runsc checkpoint --leave-running` in a gap), waits for a gap (or `deadline_secs`), then
-     cuts over: checkpoint, the last disk increment and the memory diff against the base,
+     cuts over: checkpoint, the chunks written since the last round and the memory diff against the base,
      restore on the target (`runsc restore --background`);
   3. VM: Cloud Hypervisor's live migration between the two VMMs, relayed over the connection,
-     with the last disk increment sent in the pause before the device state;
+     with the chunks written since the last round sent in the pause before the device state;
   4. replies with a `MoveReport` (base, catch-up rounds and bytes, gap wait, `in_gap`,
      `pause_ms`, `pause_bytes`, total) and the machine is `moved` here: stopped, data kept,
-     until `delete`. The target sends the record with cause `moved_in`.
+     until `delete`. The target sends the record with cause `moved_in`. Until the fleet's
+     routes switch, what still reaches the machine's fleet address here is forwarded to the
+     target's private address (its `/32` goes `via` the target until `delete`, or until it runs
+     here again), so a client's packets in between, ACKs among them, aren't dropped.
 
   A failure before the target runs it resumes the machine here (from the cut-over image, else
   a cold boot) and answers `move_failed`. Once the target was told to start it, a failure is
@@ -323,11 +332,11 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
   `abort` on a target discards what it received.
 
   A sleeping or stopped machine moves with `send_to` too, without a gap or a memory diff: its
-  catch-up, then the last increment (and a sleeping one's checkpoint), and it arrives as it
+  catch-up, then what was written since (a sleeping one's checkpoint is in its volumes), and it arrives as it
   left (`moved_in`, still asleep or stopped). An `abort` puts a moved machine back as it was:
   a stopped one stays stopped.
 - **Spot interruptions** (`--aws`): machined polls IMDSv2's `spot/instance-action`; on one it
-  says `leaving { at }` (again every 30 s) and pushes a last increment of every machine at once.
+  says `leaving { at }` (again every 30 s) and writes every machine back at once.
 
 ## Gateways
 
@@ -435,9 +444,12 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   sample in usage (`--disk-every-secs 5` here) says it uses 20 MiB, with the host's disk size.
 - Memory: `--pressure-available-mb` (1024), `--thrash-after-secs` (60). The installer's
   `--swap-gb` (default half the memory, at most 64; 0 for none).
-- Moves: `--zfs-root <pool>/m`, `--private-addr <ip>` (the move listener's address, which also
+- Volumes: `--lazy-volumes`, `--zfs-root <pool>/m` (each machine's unwritten-back data),
+  `--chunk-cache` (`<data>/lazy/cache`), `--chunk-kib` (1024), `--plain-cache-mib` (256),
+  `--writeback-secs` (5).
+- Moves: `--private-addr <ip>` (the move listener's address, which also
   names the private interface), `--move-port` (7443), `--fleet-network` (who may connect,
-  10.0.0.0/8), `--replicate-every-secs` (60), `--move-dir` (`/dev/shm/machined-moves`: memory
+  10.0.0.0/8), `--move-dir` (`/dev/shm/machined-moves`: memory
   images in flight), `--aws` (with `--imds-url`), and `--cgroup-parent` (`machined`; another per
   machined sharing a host's cgroups, as the e2e does). The installer's operator inputs:
   `--zfs-disks "<disk> <disk>"` (the pool `fleet`, a mirror of two, zstd, ashift 12; disks with
@@ -446,14 +458,15 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   `--private-iface <if>` (the vRack interface, configured through netplan when it isn't yet),
   `--fleet-network` and `--aws`.
 - `scripts/e2e-moves.sh` measures every row of the targets table: two machineds on one Linux
-  host (each in its own network and mount namespace, its own ZFS pool on a loop file, private
+  host (each in its own network and mount namespace, with its own lazy volumes over NBD, private
   addresses 10.99.0.2 and .3 on one bridge) and the moves control plane
-  (`crates/machined/examples/e2e_moves.rs`), which prepares each target from the replica chain
-  the holder uploaded, moves a quiet machine, a busy shared machine and a busy VM back and forth
+  (`crates/machined/examples/e2e_moves.rs`), which prepares each target from the snapshot the
+  holder wrote back (to the example's own object store), moves a quiet machine, a busy shared machine and a busy VM back and forth
   (`E2E_MOVES`, 10; `E2E_QUIET_MOVES`, 3) with a busy loop and a TCP stream open across every
   move, switches the fleet address's route on `moved_in`, and fails on a missed target, a reset,
-  a gap in the stream's counter or a second boot. It needs `/dev/zfs` where Docker runs (exit 77
-  without it) and `/dev/kvm` for the VM row.
+  a gap in the stream's counter, a second boot or a home that lost what it wrote. It needs the
+  nbd module where Docker runs (exit 77 without it; `/dev/zfs` is optional) and `/dev/kvm` for
+  the VM row.
 - Gateways: `machined gateway run --control-plane <url> --site <name> --public-iface <if>
   --public-addr <ip> --private-addr <ip> --vip <ip/len> [--public-gateway <ip>]
   [--wireguard-iface wg-roll] [--wireguard-port 51820]` (each also from `MACHINED_*`),
@@ -487,12 +500,10 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
 ## Next
 
 - Moves:
-  - `scripts/e2e-moves.sh` hasn't run on a host with ZFS yet (Docker Desktop here has no ZFS
-    module and no KVM: it exits 77), so none of the targets is measured yet. Unverified with
-    the real programs: `runsc restore --background` and whether gVisor's restore keeps
-    established TCP connections, `runsc checkpoint --leave-running` on a busy sandbox, Cloud
-    Hypervisor's `send-migration`/`receive-migration` over the relay, and ZFS's raw receives of
-    each other's increments across hosts.
+  - `scripts/e2e-moves.sh` ran with real gVisor and lazy volumes in Docker Desktop (no KVM:
+    the VM row is skipped): docs/lazy.md, "Measured". Unverified: Cloud Hypervisor's
+    `send-migration`/`receive-migration` over the relay, and a VM's volumes adopted on another
+    host.
   - The control plane's half of the gateways (enrolling them, the route table, waiting for
     `routes_applied` in a handover, `peers`) is in the machines repo.
   - Moves of `incoming` machines that never arrive aren't swept: the control plane aborts them.
@@ -527,8 +538,8 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   - The pinned guest kernel has no PSI (`# CONFIG_PSI is not set`), so a VM's `thrashing`
     comes only from its VMM's cgroup on the host, which sees the host starving it, not a guest
     thrashing its own swap. A kernel of our own with PSI would let the guest report it.
-  - A VM's swap zvol is in its dataset, so replication sends what it swapped too; a swap
-    dataset of its own, never replicated, would save that traffic.
+  - A VM's swap is a lazy volume, so write-back sends what it swapped too; swap of its own,
+    never written back, would save that traffic.
   - The VM e2e's out-of-memory case (`scripts/e2e-vm.sh`) hasn't run: no KVM here.
   - A VM's live resize hasn't run: no KVM here. Not known yet: that the pinned guest kernel
     onlines virtio-mem memory as the command line asks, and how a VM resized with virtio-mem

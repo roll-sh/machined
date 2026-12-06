@@ -89,7 +89,7 @@ impl Layout {
     }
 
     /// The guest's swap disk: a sparse file the size of its memory (fresh at every cold boot),
-    /// or with ZFS a link to its encrypted `swap` zvol.
+    /// or with lazy volumes a link to its `swap` volume.
     pub fn swap_disk(&self, id: &str) -> PathBuf {
         self.machine_dir(id).join("swap.img")
     }

@@ -233,16 +233,28 @@ impl Cache {
             return Err(Error::Invalid("a blob that isn't its length".into()));
         }
         let key: Key = (Arc::from(domain), at.id);
-        if self
-            .index
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .contains_key(&key)
-        {
-            return Ok(());
-        }
         let path = self.path(domain, &at.id);
+        {
+            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = index.entries.get_mut(&key) {
+                // The same blob, copied to another pack (a repack): later write-backs that
+                // deduplicate against it name where it is now.
+                if e.at != *at {
+                    let mut header = Vec::with_capacity(HEADER);
+                    header.extend_from_slice(&at.pack.0);
+                    header.extend_from_slice(&at.offset.to_le_bytes());
+                    header.extend_from_slice(&at.len.to_le_bytes());
+                    let rewritten = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|f| std::os::unix::fs::FileExt::write_all_at(&f, &header, 0));
+                    if rewritten.is_ok() {
+                        e.at = *at;
+                    }
+                }
+                return Ok(());
+            }
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }

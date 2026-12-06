@@ -75,12 +75,13 @@ impl<R: Runtime> Agent<R> {
             CommandKind::Create { spec } => return Ok(self.create(command, *spec).await?.into()),
             CommandKind::Prepare {
                 spec,
-                replica,
+                from,
                 incoming_move,
                 arrive,
+                prefetch,
             } => {
                 let (done, fetched) = self
-                    .prepare(command, *spec, replica, incoming_move, arrive)
+                    .prepare(command, *spec, from, incoming_move, arrive, prefetch)
                     .await?;
                 return Ok(Ran {
                     done,
@@ -108,7 +109,7 @@ impl<R: Runtime> Agent<R> {
             return Ok(refuse(
                 ErrorCode::InvalidState,
                 format!(
-                    "{id} is being evicted: it lives in object storage from replica {seq}, and \
+                    "{id} is being evicted: it lives in object storage from snapshot {seq}, and \
                      only finishing the eviction touches it here"
                 ),
             )
@@ -141,17 +142,21 @@ impl<R: Runtime> Agent<R> {
         })
     }
 
-    /// Drops the copy of a resting machine whose newest replica holds it as it is now
+    /// Drops the copy of a resting machine whose newest snapshot holds it as it is now
     /// ([`CommandKind::Evict`]). The mark goes into the store before anything is erased, so a
     /// crash part way leaves a machine that only the same eviction (resent by the control
     /// plane) finishes; a mark already there skips the checks, which the first try passed.
     async fn evict(&self, m: Stored, seq: u64, marked: Option<u64>) -> anyhow::Result<Done> {
         let id = m.spec.id.clone();
+        // A write-back in flight finishes first (its snapshot may be the one named), and none
+        // starts while this runs.
+        let writing = self.writeback_lock(&id);
+        let _writing = writing.lock().await;
         match marked {
             Some(at) if at != seq => {
                 return Ok(refuse(
                     ErrorCode::InvalidState,
-                    format!("{id} is being evicted down to replica {at}, not {seq}"),
+                    format!("{id} is being evicted down to snapshot {at}, not {seq}"),
                 ));
             }
             Some(_) => {}
@@ -162,19 +167,25 @@ impl<R: Runtime> Agent<R> {
                 ) {
                     return Ok(invalid(&m, "evict"));
                 }
-                let chain = self.shared().store.chain(&id)?;
-                let newest = chain
-                    .last
-                    .as_ref()
-                    .filter(|_| chain.generation == m.spec.generation)
-                    .map(|(s, _)| *s);
-                if newest != Some(seq) || chain.record_seq != m.record.seq {
+                let kept = self.shared().store.kept(&id)?;
+                let newest = kept.newest.filter(|_| kept.generation == m.spec.generation);
+                if newest != Some(seq) || kept.resting_seq != Some(m.record.seq) {
                     return Ok(refuse(
                         ErrorCode::InvalidState,
                         format!(
-                            "{id}'s replica {seq} isn't its newest as it is now (newest: {}); \
+                            "{id}'s snapshot {seq} isn't its newest as it is now (newest: {}); \
                              nothing was erased",
                             newest.map_or("none".to_string(), |s| s.to_string())
+                        ),
+                    ));
+                }
+                // What's written since stays here until a snapshot holds it.
+                let dirty = self.storage.used(&id).await;
+                if dirty > 0 {
+                    return Ok(refuse(
+                        ErrorCode::InvalidState,
+                        format!(
+                            "{id} has {dirty} bytes not in object storage yet; nothing was erased"
                         ),
                     ));
                 }
@@ -183,7 +194,7 @@ impl<R: Runtime> Agent<R> {
         }
         Ok(match self.erase(&m).await {
             Ok(()) => {
-                info!(machine = %id, replica = seq, "evicted: it lives in object storage now");
+                info!(machine = %id, snapshot = seq, "evicted: it lives in object storage now");
                 self.keys.forget(&id);
                 (Change::Removed(id), Ok(()))
             }
@@ -192,7 +203,7 @@ impl<R: Runtime> Agent<R> {
         })
     }
 
-    /// The machine's disk key, when its disks are encrypted datasets (`None` when they aren't).
+    /// The machine's disk key, when its disks are lazy volumes (`None` when they aren't).
     pub(super) fn key_for(&self, spec: &MachineSpec) -> Result<Option<Arc<DiskKey>>, HostError> {
         if !self.storage.replication() {
             return Ok(None);
@@ -209,8 +220,8 @@ impl<R: Runtime> Agent<R> {
         }
     }
 
-    /// Mounts the machine's datasets (made when there are none), with its key. Nothing to do
-    /// when disks aren't datasets.
+    /// Serves the machine's volumes (made when there are none), with its key. Nothing to do
+    /// when disks aren't lazy volumes.
     pub(super) async fn open_disks(&self, m: &Stored) -> Result<(), HostError> {
         let Some(key) = self.key_for(&m.spec)? else {
             return Ok(());
@@ -298,7 +309,7 @@ impl<R: Runtime> Agent<R> {
         Ok(self.finish_op(m, result, MachineState::Running, None).await)
     }
 
-    /// Stops the machine and erases everything it has here: sandbox, datasets, disks, network.
+    /// Stops the machine and erases everything it has here: sandbox, volumes, disks, network.
     pub(super) async fn erase(&self, m: &Stored) -> Result<(), RuntimeError> {
         // Datasets are mounted where the runtime keeps its files: stop, unmount, then erase.
         if self.storage.replication() {
@@ -357,12 +368,16 @@ impl<R: Runtime> Agent<R> {
         }
         let result = self.runtime.checkpoint(m.machine()).await;
         let slept = result.is_ok();
+        if slept && let Some(d) = self.storage.disks(&m.spec.id) {
+            // What it read since it woke is its working set: the next wake fetches it first.
+            d.finish_hot();
+        }
         let done = self
             .finish_op(m, result, MachineState::Sleeping, None)
             .await;
         if slept {
             // The checkpoint goes up to object storage now.
-            self.replicate_now.notify_one();
+            self.writeback_now.notify_one();
         }
         done
     }
@@ -376,6 +391,9 @@ impl<R: Runtime> Agent<R> {
             MachineState::Sleeping => {
                 if let Err(e) = self.open_disks(&m).await {
                     return (Change::Unchanged(Some(m.record)), Err(e));
+                }
+                if let Some(d) = self.storage.disks(&m.spec.id) {
+                    d.record_hot();
                 }
                 match self.runtime.restore(m.machine()).await {
                     Ok(()) => {

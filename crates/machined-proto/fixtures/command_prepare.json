@@ -24,29 +24,6 @@
     "address": "10.64.0.7",
     "generation": 4
   },
-  "replica": [
-    {
-      "object": {
-        "machine": "m_0123456789abcdefghijklmnop",
-        "generation": 3,
-        "seq": 40,
-        "bytes": 1048576,
-        "sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
-      },
-      "url": "https://r2.example/full?sig=x"
-    },
-    {
-      "object": {
-        "machine": "m_0123456789abcdefghijklmnop",
-        "generation": 3,
-        "seq": 42,
-        "base_seq": 40,
-        "bytes": 1048576,
-        "sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
-      },
-      "url": "https://r2.example/inc?sig=y"
-    }
-  ],
   "incoming_move": {
     "from_host": "h_1",
     "token_sha256": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"

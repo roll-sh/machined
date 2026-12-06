@@ -1,0 +1,5 @@
+{
+  "type": "cache_limits",
+  "high_percent": 70,
+  "low_percent": 65
+}

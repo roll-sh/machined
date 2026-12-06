@@ -1,0 +1,6 @@
+{
+  "type": "pack_url",
+  "machine": "m_0123456789abcdefghijklmnop",
+  "pack": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "url": "https://r2.example/put?sig=z"
+}

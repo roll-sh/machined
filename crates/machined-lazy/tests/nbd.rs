@@ -43,6 +43,7 @@ async fn the_kernel_reads_writes_flushes_and_discards_through_nbd() {
         fetcher: Arc::new(Fetcher::new(Arc::new(Memory::new()), cache)),
         plain: Arc::new(Plain::new(MIB)),
         chunk: 64 << 10,
+        packs_soft: machined_lazy::disks::PACKS_SOFT,
         boot: Arc::from("b"),
     });
     let disks = Disks::create(
@@ -107,6 +108,7 @@ async fn garbage_ends_the_connection_and_nothing_huge_is_allocated() {
         fetcher: Arc::new(Fetcher::new(Arc::new(Memory::new()), cache)),
         plain: Arc::new(Plain::new(MIB)),
         chunk: 64 << 10,
+        packs_soft: machined_lazy::disks::PACKS_SOFT,
         boot: Arc::from("b"),
     });
     let disks = Disks::create(

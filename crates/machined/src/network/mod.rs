@@ -22,6 +22,18 @@ pub mod sni;
 
 use std::net::Ipv4Addr;
 
+/// Routes a moved machine's fleet address on to `via`, its move's target (`setup::route_via`).
+#[cfg(target_os = "linux")]
+pub async fn forward(addr: Ipv4Addr, via: Ipv4Addr) -> anyhow::Result<()> {
+    setup::route_via(addr, via).await
+}
+
+/// Machines' addresses are routed only on Linux.
+#[cfg(not(target_os = "linux"))]
+pub async fn forward(_addr: Ipv4Addr, _via: Ipv4Addr) -> anyhow::Result<()> {
+    Ok(())
+}
+
 use machined_proto::Tier;
 pub use machined_proto::{FLEET_GATEWAY, FLEET_NETWORK, FLEET_PREFIX};
 
