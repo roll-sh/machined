@@ -134,6 +134,23 @@ user: each one is a machine running `roll agent up`.
   - A stopped or failed machine takes any valid size (smaller too) at its next start; a
     sleeping one is `invalid_state` (its checkpoint has its old memory). The same size is a
     no-op. The record's `size` is the new one.
+- **A full disk is a warning first, never a dead host** (the control plane decides; machined
+  measures):
+  - **Each machine's disk**: about once a minute (`--disk-every-secs`, 60) usage carries each
+    running machine's `disk_used_bytes`, as the machine sees its disk against `disk_gb`: a
+    shared machine's ZFS `referenced` (what its `refquota` counts, never its snapshots), a VM's
+    zvol's `logicalreferenced` (what its guest wrote and didn't discard, before compression),
+    or, without ZFS, its home's blocks. The control plane warns its owner at 85 % and 95 %; at
+    100 % its writes fail inside it (`ENOSPC`), and nothing else does.
+  - **The host's disk**: the same reports carry `disk_total_bytes`, the pool's usable size
+    (its root's used plus available: a dataset's own statvfs total shrinks as its siblings
+    grow), so the control plane sees how full the pool is and acts on its watermarks (no new
+    disks at 75 %, moves at 85 %, the operator at 90 %).
+  - **The pool never reaches 100 %**: the installer's `fleet/reserve` holds 5 % of it (at least
+    1 GiB) that nothing can take; the operator frees it in an emergency (`zfs set
+    refreservation=none fleet/reserve`).
+  - **A VM's swap counts**: its swap disk is the size of its memory, so a create needs
+    `disk_gb` plus that free (`Size::disk_bytes`), as placement counts it.
 - **CPU: no machine starves its neighbours.** Every machine's cgroup has `cpu.max` of its vCPUs
   (a VM's VMM a quarter CPU more, for its I/O threads), so one pegging its vCPUs gets exactly
   them. `cpu.weight` is 100 per vCPU for a shared machine and 200 for a VM's: under contention
@@ -398,7 +415,8 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   error `out_of_memory`, in the same pass. It starts again. Then resize: a 128 MiB machine is
   resized to 512 MiB while running (its `memory.max` reads 512 MiB) and then allocates 256 MiB:
   it does in 28 s, with no swap and no OOM, and keeps running. (What the machine's own
-  `/proc/meminfo` shows after a resize wasn't checked.)
+  `/proc/meminfo` shows after a resize wasn't checked.) Then its disk: it writes 20 MiB to its home, and the next disk
+  sample in usage (`--disk-every-secs 5` here) says it uses 20 MiB, with the host's disk size.
 - Memory: `--pressure-available-mb` (1024), `--thrash-after-secs` (60). The installer's
   `--swap-gb` (default half the memory, at most 64; 0 for none).
 - Moves: `--zfs-root <pool>/m`, `--private-addr <ip>` (the move listener's address, which also
@@ -408,7 +426,7 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   machined sharing a host's cgroups, as the e2e does). The installer's operator inputs:
   `--zfs-disks "<disk> <disk>"` (the pool `fleet`, a mirror of two, zstd, ashift 12; disks with
   partitions or a filesystem are refused unless `--zfs-wipe`; ARC capped at 8 GB; `fleet/m` for
-  machines, `fleet/srv` at `/srv/machined` for the data dir), `--private-addr <ip/len>` with
+  machines, `fleet/srv` at `/srv/machined` for the data dir, `fleet/reserve` holding 5 % back), `--private-addr <ip/len>` with
   `--private-iface <if>` (the vRack interface, configured through netplan when it isn't yet),
   `--fleet-network` and `--aws`.
 - `scripts/e2e-moves.sh` measures every row of the targets table: two machineds on one Linux
@@ -510,3 +528,12 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
     host with little disk free stops it instead (the sleep fails). Sleep under pressure hasn't
     run with real gVisor (only the fake runtime).
   - Garbage-collect `rootfs.ext4` images with the other rootfs caches.
+- Disk:
+  - The pool reserve and the ZFS readings (`referenced`, `logicalreferenced`, the pool's size)
+    haven't run on real ZFS: the reserve's arithmetic ran against a stubbed `zfs`, and the
+    e2e (no ZFS) reads a shared machine's home by walking it.
+  - Without ZFS a shared machine's home is measured by walking it once a minute: a home of
+    millions of files costs machined that walk. ZFS hosts read one property.
+  - Each machine's writable OS layer (`--overlay-mb`) isn't counted in a create's room, nor
+    reported: it's capped, but a host full of them is the pool watermarks' job.
+  - A VM resized live keeps the swap disk of its boot size.

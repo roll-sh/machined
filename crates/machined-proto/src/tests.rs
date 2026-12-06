@@ -238,6 +238,7 @@ fn the_wire_matches_the_fixtures() {
                 memory_available_bytes: 150 << 30,
                 cpu_load: 0.25,
                 disk_free_bytes: 800 << 30,
+                disk_total_bytes: Some(1800 << 30),
                 draining: false,
             },
             machines: vec![MachineUsage {
@@ -254,6 +255,7 @@ fn the_wire_matches_the_fixtures() {
                     killed: None,
                     from_guest: false,
                 }),
+                disk_used_bytes: Some(9 << 30),
             }],
         }),
     );
@@ -682,4 +684,15 @@ fn a_spec_address_must_be_a_fleet_machine_address() {
         .validate()
         .is_ok()
     );
+}
+
+#[test]
+fn a_vms_disks_count_its_swap() {
+    let size = Size {
+        vcpus: 2,
+        memory_mb: 4096,
+        disk_gb: 10,
+    };
+    assert_eq!(size.disk_bytes(Tier::Shared), 10 << 30);
+    assert_eq!(size.disk_bytes(Tier::Vm), 14 << 30);
 }

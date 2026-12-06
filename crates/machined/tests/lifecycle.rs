@@ -294,6 +294,50 @@ async fn usage_says_when_a_machine_is_throttled_swapping_or_thrashing() {
 }
 
 #[tokio::test]
+async fn usage_carries_each_machines_disk_and_the_hosts_disk_size_about_once_a_minute() {
+    let mut cp = ControlPlane::start().await;
+    let mut host = Host::new(&cp);
+    host.config.usage_interval = Duration::from_millis(50);
+    host.config.disk_every = Duration::from_millis(400);
+    host.start();
+    let mut link = cp.next_link().await;
+    link.hello().await;
+    link.run("c_1", create("m_a")).await;
+    async fn next(link: &mut Link) -> machined_proto::Usage {
+        loop {
+            if let HostMessage::Usage(u) = link.recv_any().await
+                && u.machines.iter().any(|m| m.id == "m_a")
+            {
+                return u;
+            }
+        }
+    }
+    // The first report with the machine in it after a sample is due carries both.
+    let mut u = next(&mut link).await;
+    while u.host.disk_total_bytes.is_none() {
+        u = next(&mut link).await;
+    }
+    let sampled = std::time::Instant::now();
+    assert_eq!(u.host.disk_total_bytes, Some(500 << 30));
+    assert_eq!(u.machines[0].disk_used_bytes, Some(4096));
+    // In between, neither.
+    let u = next(&mut link).await;
+    assert_eq!(
+        (u.host.disk_total_bytes, u.machines[0].disk_used_bytes),
+        (None, None)
+    );
+    let mut u = next(&mut link).await;
+    while u.machines[0].disk_used_bytes.is_none() {
+        u = next(&mut link).await;
+    }
+    assert!(
+        sampled.elapsed() >= Duration::from_millis(300),
+        "{:?}",
+        sampled.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn a_running_machine_grows_its_memory_live_and_a_stopped_one_takes_any_size() {
     let mut cp = ControlPlane::start().await;
     let mut host = Host::new(&cp);

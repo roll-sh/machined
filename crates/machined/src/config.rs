@@ -6,6 +6,7 @@ use machined_proto::USAGE_INTERVAL_SECS;
 
 pub const DEFAULT_MOVE_PORT: u16 = 7443;
 pub const REPLICATE_EVERY: Duration = Duration::from_secs(60);
+pub const DISK_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -23,6 +24,8 @@ pub struct Config {
     pub thrash_after: Duration,
     /// How far back a machine's memory growth is measured, for who goes first under pressure.
     pub growth_window: Duration,
+    /// How often usage carries each running machine's disk use and the host's disk size.
+    pub disk_every: Duration,
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
     /// The host's address on the fleet's private network; the move listener binds there.
@@ -51,6 +54,7 @@ impl Config {
             pressure_available_bytes: 1 << 30,
             thrash_after: crate::memory::THRASH_FOR,
             growth_window: crate::agent::GROWTH_WINDOW,
+            disk_every: DISK_EVERY,
             backoff_base: Duration::from_millis(500),
             backoff_cap: Duration::from_secs(30),
             private_addr: None,

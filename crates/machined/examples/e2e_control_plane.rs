@@ -509,6 +509,42 @@ impl Run {
             exec(ID, &["true"]).await,
             "resize: still running after 256 MiB",
         )?;
+        // Its disk, in usage (machined runs with `--disk-every-secs 5` here).
+        expect(
+            exec(
+                ID,
+                &["sh", "-c", "head -c 20971520 /dev/zero > /home/roll/disk"],
+            )
+            .await,
+            "disk: wrote 20 MiB to its home",
+        )?;
+        let started = std::time::Instant::now();
+        loop {
+            if started.elapsed() > Duration::from_secs(60) {
+                return Err("disk: usage never carried the machine's 20 MiB".into());
+            }
+            if let HostMessage::Usage(u) = self.recv().await?
+                && let Some(used) = u
+                    .machines
+                    .iter()
+                    .find(|m| m.id == ID)
+                    .and_then(|m| m.disk_used_bytes)
+                && used >= 20 << 20
+            {
+                println!(
+                    "control plane: disk: the machine uses {} MiB, the host's disk is {:?} GiB \
+                     ({} GiB free)",
+                    used >> 20,
+                    u.host.disk_total_bytes.map(|b| b >> 30),
+                    u.host.disk_free_bytes >> 30
+                );
+                expect(
+                    u.host.disk_total_bytes.is_some(),
+                    "disk: usage carries the host's disk size with it",
+                )?;
+                break;
+            }
+        }
         self.command(
             "c_resize_delete",
             CommandKind::Delete { machine: ID.into() },

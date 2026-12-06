@@ -91,6 +91,8 @@ pub struct Agent<R> {
     stalled_since: Mutex<HashMap<String, Instant>>,
     /// Each running machine's recent memory use, for who grew under pressure.
     memory_history: Mutex<pressure::History>,
+    /// When usage last carried disk use (`disk_every`).
+    disk_sampled: Mutex<Option<Instant>>,
     /// Disk keys, in memory only.
     keys: Keys,
     /// CPU and flow samples per machine, for `quiet`.
@@ -176,6 +178,7 @@ impl<R: Runtime> Agent<R> {
             high_seen: Mutex::default(),
             stalled_since: Mutex::default(),
             memory_history: Mutex::default(),
+            disk_sampled: Mutex::default(),
             keys: Keys::default(),
             watch: Mutex::default(),
             uploads: Mutex::default(),
@@ -269,9 +272,13 @@ impl<R: Runtime> Agent<R> {
     }
 
     /// Bytes the machine's home disk uses.
+    /// How full the machine's home is against its `disk_gb` (`Storage::fill`).
     async fn disk_used(&self, m: &Stored) -> u64 {
         if self.storage.replication() {
-            self.storage.used(&m.spec.id).await
+            match self.storage.fill(m.machine()).await {
+                Some(bytes) => bytes,
+                None => self.storage.used(&m.spec.id).await,
+            }
         } else {
             self.runtime.disk_used(m.machine()).await
         }
@@ -555,6 +562,32 @@ impl<R: Runtime> Agent<R> {
     async fn usage(&self) -> Usage {
         let host = self.runtime.host().await;
         let sandboxes = self.runtime.usage().await;
+        // About once a minute: each running machine's disk, and the host's disk size.
+        let sample_disk = {
+            let mut last = self.disk_sampled.lock().unwrap_or_else(|e| e.into_inner());
+            let due = last.is_none_or(|at| at.elapsed() >= self.config.disk_every);
+            if due {
+                *last = Some(Instant::now());
+            }
+            due
+        };
+        let mut disk_used: HashMap<String, u64> = HashMap::new();
+        let mut disk_total = None;
+        if sample_disk {
+            let stored = self.shared().store.machines().unwrap_or_default();
+            for m in stored
+                .iter()
+                .filter(|m| sandboxes.iter().any(|s| s.id == m.spec.id))
+            {
+                disk_used.insert(m.spec.id.clone(), self.disk_used(m).await);
+            }
+            disk_total = Some(
+                self.storage
+                    .pool_bytes()
+                    .await
+                    .unwrap_or(host.disk_total_bytes),
+            );
+        }
         let replica_seqs: HashMap<String, u64> = {
             let shared = self.shared();
             shared
@@ -610,6 +643,7 @@ impl<R: Runtime> Agent<R> {
                     quiet: watch.quiet(&s.id),
                     replica_seq: replica_seqs.get(&s.id).copied(),
                     memory,
+                    disk_used_bytes: disk_used.get(&s.id).copied(),
                     id: s.id,
                 }
             })
@@ -634,6 +668,7 @@ impl<R: Runtime> Agent<R> {
                 memory_available_bytes: host.memory_available_bytes,
                 cpu_load: host.load_one / f64::from(host.cpus.max(1)),
                 disk_free_bytes: host.disk_free_bytes,
+                disk_total_bytes: disk_total,
                 draining: self.draining(),
             },
             machines,

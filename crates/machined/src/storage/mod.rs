@@ -66,6 +66,13 @@ pub trait Storage: Send + Sync + 'static {
     fn receive<'a>(&'a self, machine: Machine<'a>, stream: Reader) -> BoxFuture<'a, Result<()>>;
     /// Bytes the machine's home uses.
     fn used<'a>(&'a self, id: &'a str) -> BoxFuture<'a, u64>;
+    /// How full the machine's home is against its `disk_gb`, as it fills: a shared machine's
+    /// `referenced` (what its `refquota` counts, snapshots not), a VM's zvol's
+    /// `logicalreferenced` (what its guest wrote and didn't discard, before compression).
+    fn fill<'a>(&'a self, machine: Machine<'a>) -> BoxFuture<'a, Option<u64>>;
+    /// What machines' disks can use in all (the pool's root: used plus available, a reserve
+    /// counted as used). `None`: the data dir's filesystem says.
+    fn pool_bytes(&self) -> BoxFuture<'_, Option<u64>>;
 }
 
 fn no_zfs() -> RuntimeError {
@@ -128,5 +135,13 @@ impl Storage for Plain {
 
     fn used<'a>(&'a self, _: &'a str) -> BoxFuture<'a, u64> {
         Box::pin(async { 0 })
+    }
+
+    fn fill<'a>(&'a self, _: Machine<'a>) -> BoxFuture<'a, Option<u64>> {
+        Box::pin(async { None })
+    }
+
+    fn pool_bytes(&self) -> BoxFuture<'_, Option<u64>> {
+        Box::pin(async { None })
     }
 }

@@ -810,6 +810,19 @@ pub struct Size {
     pub disk_gb: u32,
 }
 
+impl Size {
+    /// What the machine's disks can grow to on its host: its home (`disk_gb`), and a VM's swap
+    /// disk, the size of its memory. Sparse, but a hostile guest can fill both, so placement
+    /// and a host's create check count this, not `disk_gb` alone.
+    pub fn disk_bytes(&self, tier: Tier) -> u64 {
+        let home = u64::from(self.disk_gb) << 30;
+        match tier {
+            Tier::Shared => home,
+            Tier::Vm => home.saturating_add(self.memory_mb.saturating_mul(1 << 20)),
+        }
+    }
+}
+
 /// Outbound traffic. Private, link-local, metadata and the host's own addresses, and every other
 /// machine, are always blocked whatever this says.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -910,6 +923,11 @@ pub struct HostUsage {
     /// One-minute load average divided by `cpus`.
     pub cpu_load: f64,
     pub disk_free_bytes: u64,
+    /// What machines' disks can use in all, used or free (a ZFS host's pool, its reserve
+    /// counted as used), so the control plane sees how full the host is. Sent with each
+    /// machine's disk sample (about once a minute); `None` in between and from older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_total_bytes: Option<u64>,
     pub draining: bool,
 }
 
@@ -929,6 +947,11 @@ pub struct MachineUsage {
     /// How the machine is doing inside its own memory, when the runtime can tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryHealth>,
+    /// Bytes its home disk uses, as the machine sees its disk (of `disk_gb`): sampled about
+    /// once a minute, `None` in between. A shared machine's is the host's own reading; a VM's
+    /// is what its guest wrote and didn't discard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_used_bytes: Option<u64>,
 }
 
 /// A machine near or at its own memory limit: what its owner should be warned about. A shared

@@ -31,7 +31,7 @@
 #   key from the control plane, and the data dir (images, mountpoints) is fleet/srv at
 #   /srv/machined. Disks that hold partitions or a filesystem are refused unless --zfs-wipe.
 #   ZFS's ARC is capped at 8 GB so it never competes with machines. An existing pool `fleet`
-#   is used as it is.
+#   is used as it is. fleet/reserve holds 5 % of the pool back, so it never reaches 100 %.
 # - --private-addr: the server's address on the vRack (OVH) or WireGuard (AWS). The move
 #   listener binds there (port 7443), and accepts only --fleet-network addresses. With
 #   --private-iface the address is configured on that interface (netplan) if it isn't yet.
@@ -347,6 +347,25 @@ if [[ $want_vm -eq 1 ]]; then
   fi
 fi
 
+# The pool never fills: fleet/reserve, an empty dataset, holds 5 % of it (at least 1 GiB) that
+# nothing else can take, so a full pool is the control plane's 90 % alert and its moves, never
+# a host whose every write fails. In an emergency the operator frees it:
+#   zfs set refreservation=none fleet/reserve
+# Each run sets it again from the pool's size (its own share counted: used + available).
+reserve_pool() {
+  local used avail total reserve
+  used=$(zfs get -Hp -o value used fleet)
+  avail=$(zfs get -Hp -o value available fleet)
+  total=$((used + avail))
+  reserve=$((total / 20))
+  (( reserve < 1 << 30 )) && reserve=$((1 << 30))
+  zfs list -H fleet/reserve >/dev/null 2>&1 \
+    || zfs create -o mountpoint=none -o canmount=off fleet/reserve
+  if ! zfs set refreservation="$reserve" fleet/reserve; then
+    echo "warning: couldn't reserve $((reserve >> 30)) GiB of the pool (is it full?)" >&2
+  fi
+}
+
 # ZFS: the pool, the data dir and the parent of machines' datasets, and the ARC's cap.
 if [[ -n "$zfs_disks" ]]; then
   arc=$((8 << 30))
@@ -369,6 +388,7 @@ if [[ -n "$zfs_disks" ]]; then
   fi
   zfs list -H fleet/m >/dev/null 2>&1 || zfs create -o mountpoint=none fleet/m
   zfs list -H fleet/srv >/dev/null 2>&1 || zfs create -o mountpoint=/srv/machined fleet/srv
+  reserve_pool
   args="$args --zfs-root fleet/m"
 fi
 

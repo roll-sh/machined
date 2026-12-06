@@ -206,6 +206,8 @@ mod linux {
     use tokio::process::Command;
     use tracing::info;
 
+    use machined_proto::Tier;
+
     use super::{Layout, safe_name};
     use crate::bundle::{GID, UID};
     use crate::keys::DiskKey;
@@ -563,6 +565,26 @@ mod linux {
                 }
                 copied.map_err(|e| internal(format!("receiving: {e}")))?;
                 Ok(())
+            })
+        }
+
+        fn fill<'a>(&'a self, machine: Machine<'a>) -> BoxFuture<'a, Option<u64>> {
+            Box::pin(async move {
+                let ds = format!("{}/home", self.layout.dataset(&machine.spec.id));
+                let property = match machine.spec.tier {
+                    Tier::Shared => "referenced",
+                    Tier::Vm => "logicalreferenced",
+                };
+                get(property, &ds).await.ok()?.parse().ok()
+            })
+        }
+
+        fn pool_bytes(&self) -> BoxFuture<'_, Option<u64>> {
+            Box::pin(async move {
+                let pool = super::pool(&self.layout.root);
+                let used: u64 = get("used", pool).await.ok()?.parse().ok()?;
+                let available: u64 = get("available", pool).await.ok()?.parse().ok()?;
+                Some(used.saturating_add(available))
             })
         }
 

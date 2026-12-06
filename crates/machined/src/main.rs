@@ -18,7 +18,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Enroll if needed, then keep the link to the control plane and run its commands.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// The egress gateway role: route fleet addresses to their hosts, NAT the fleet's traffic.
     #[command(subcommand)]
     Gateway(GatewayCmd),
@@ -131,6 +131,10 @@ struct RunArgs {
     /// How long a machine stays stalled on memory (PSI) before usage says it's thrashing.
     #[arg(long, default_value_t = 60)]
     thrash_after_secs: u64,
+    /// How often usage carries each running machine's disk use (for its owner's warnings) and
+    /// the host's disk size (for its watermarks).
+    #[arg(long, default_value_t = 60)]
+    disk_every_secs: u64,
     /// The writable OS layer's cap per machine (writes outside home).
     #[arg(long, default_value_t = 2048)]
     overlay_mb: u64,
@@ -209,7 +213,7 @@ fn main() -> anyhow::Result<()> {
         .init();
     machined::install_crypto();
     match Cli::parse().command {
-        Cmd::Run(args) => tokio::runtime::Runtime::new()?.block_on(run(args)),
+        Cmd::Run(args) => tokio::runtime::Runtime::new()?.block_on(run(*args)),
         Cmd::Gateway(GatewayCmd::Run(args)) => {
             tokio::runtime::Runtime::new()?.block_on(gateway(args))
         }
@@ -307,6 +311,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     config.enroll_token_file = args.enroll_token_file.clone();
     config.pressure_available_bytes = args.pressure_available_mb << 20;
     config.thrash_after = std::time::Duration::from_secs(args.thrash_after_secs);
+    config.disk_every = std::time::Duration::from_secs(args.disk_every_secs.max(1));
     config.private_addr = args.private_addr;
     config.move_port = args.move_port;
     config.fleet_networks = args.fleet_network.clone();

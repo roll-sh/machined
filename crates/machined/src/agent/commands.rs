@@ -167,7 +167,7 @@ impl<R: Runtime> Agent<R> {
                 ),
             ));
         }
-        if host.disk_free_bytes < u64::from(spec.size.disk_gb) << 30 {
+        if host.disk_free_bytes < spec.size.disk_bytes(spec.tier) {
             return Some(refuse(
                 ErrorCode::NoCapacity,
                 format!(

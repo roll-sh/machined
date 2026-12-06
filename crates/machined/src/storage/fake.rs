@@ -281,4 +281,12 @@ impl Storage for Fake {
                 .unwrap_or(0)
         })
     }
+
+    fn fill<'a>(&'a self, machine: Machine<'a>) -> BoxFuture<'a, Option<u64>> {
+        Box::pin(async move { Some(self.used(&machine.spec.id).await) })
+    }
+
+    fn pool_bytes(&self) -> BoxFuture<'_, Option<u64>> {
+        Box::pin(async { None })
+    }
 }

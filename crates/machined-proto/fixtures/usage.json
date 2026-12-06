@@ -6,6 +6,7 @@
     "memory_available_bytes": 161061273600,
     "cpu_load": 0.25,
     "disk_free_bytes": 858993459200,
+    "disk_total_bytes": 1932735283200,
     "draining": false
   },
   "machines": [
@@ -21,7 +22,8 @@
         "throttled": true,
         "thrashing": true,
         "from_guest": false
-      }
+      },
+      "disk_used_bytes": 9663676416
     }
   ]
 }
