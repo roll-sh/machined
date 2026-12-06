@@ -1154,6 +1154,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "machined-lazy"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "hex",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zeroize",
+ "zstd",
+]
+
+[[package]]
 name = "machined-proto"
 version = "0.1.0"
 dependencies = [

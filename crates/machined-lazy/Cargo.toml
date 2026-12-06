@@ -1,0 +1,27 @@
+[package]
+name = "machined-lazy"
+description = "Machines' disks and memory as encrypted, content-addressed chunks in object storage, fetched on demand and written back continuously."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+zstd.workspace = true
+base64.workspace = true
+fastrand.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

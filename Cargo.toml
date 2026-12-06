@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/machined-proto", "crates/machined", "crates/machined-init"]
+members = ["crates/machined-proto", "crates/machined", "crates/machined-init", "crates/machined-lazy"]
 
 [workspace.package]
 edition = "2024"
@@ -10,9 +10,12 @@ publish = false
 [workspace.dependencies]
 machined-proto = { path = "crates/machined-proto" }
 machined-init = { path = "crates/machined-init" }
+machined-lazy = { path = "crates/machined-lazy" }
 anyhow = "1.0.105"
+aws-lc-rs = "1.19.0"
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.22.1"
+bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 fastrand = "2.5.0"
 flate2 = "1.1.11"
