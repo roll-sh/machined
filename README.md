@@ -84,9 +84,14 @@ user: each one is a machine running `roll agent up`.
   `invalid_state` (`wake` it).
 - **A shared machine's memory isn't reserved.** gVisor shares host memory across machines. A
   machine's size is a limit. machined reports real use every 10 s and the scheduler places by
-  it. Under memory pressure machined stops the heaviest shared machines first (VMs only when no
-  shared machine is left: their memory is reserved and counted) and says so in their records
-  (`error`, and the cause `memory_pressure`).
+  it. The control plane acts first (no new shared machines on a host under 15 % free; moves
+  machines away under 10 %). Under machined's own floor (`--pressure-available-mb`) it
+  **sleeps** one machine (stops it only when the sleep fails), says so in its record (`error`,
+  cause `memory_pressure`), and checks again; the control plane wakes it on a host with room.
+  Which one (`agent/pressure.rs`): shared machines before VMs (their memory is reserved and
+  counted); a machine using under half its size only when nothing else is left (a machine
+  within its size is the last touched); then the one whose use grew most in the last five
+  minutes, then the one using most.
 - **A machine that fills its own memory slows down; it's never silently stuck** (`memory.rs`):
   - **Shared**: `memory.max` is its size. On a host with swap (the installer's zswap and
     encrypted swap file), its cgroup also gets `memory.swap.max` = its size and `memory.high`
@@ -478,6 +483,7 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   - The installer's host swap hasn't run on a real host: its swap file and the unit's
     dm-crypt, `mkswap` and `swapon` steps ran in a privileged Ubuntu 24.04 container (systemd
     stubbed); zswap turned on there, but that kernel has no `zstd` for it.
-  - Under host pressure machined stops the heaviest shared machine; sleeping it first, and
-    picking machines that grew most recently, is the next change.
+  - Sleeping a machine under pressure writes its memory to disk while the host is short: a
+    host with little disk free stops it instead (the sleep fails). Sleep under pressure hasn't
+    run with real gVisor (only the fake runtime).
   - Garbage-collect `rootfs.ext4` images with the other rootfs caches.

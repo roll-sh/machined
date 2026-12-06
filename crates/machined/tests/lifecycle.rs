@@ -73,26 +73,44 @@ async fn a_draining_host_refuses_new_machines() {
 }
 
 #[tokio::test]
-async fn memory_pressure_stops_the_heaviest_machine() {
+async fn memory_pressure_sleeps_the_machine_that_grew_and_stops_it_only_if_sleeping_fails() {
     let mut cp = ControlPlane::start().await;
     let mut host = Host::new(&cp);
     host.config.usage_interval = Duration::from_millis(50);
+    host.config.growth_window = Duration::from_millis(300);
     host.start();
     let mut link = cp.next_link().await;
     link.hello().await;
-    link.run("c_1", create("m_light")).await;
-    link.run("c_2", create("m_heavy")).await;
-    // 16 GiB in all, 1 GiB for the host: the heavy one leaves under the 1 GiB floor.
-    host.runtime.set_memory("m_heavy", 14_800 << 20);
+    link.run("c_1", create("m_steady")).await;
+    link.run("c_2", create("m_grew")).await;
+    // m_steady has used 9 GiB all along; m_grew jumps to 5.5 GiB: 15.5 GiB of 16 with the
+    // host's 1 GiB, under the 1 GiB floor. The one that grew goes, not the biggest.
+    host.runtime.set_memory("m_steady", 9 << 30);
+    // Steady for longer than the growth window.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    host.runtime.set_memory("m_grew", 11 << 29);
 
+    let (slept, cause) = link.record().await;
+    assert_eq!(cause, Cause::MemoryPressure);
+    assert_eq!(slept.id, "m_grew");
+    assert_eq!(slept.state, MachineState::Sleeping);
+    let error = slept.error.unwrap();
+    assert_eq!(error.code, ErrorCode::NoCapacity);
+    assert!(error.message.starts_with("slept:"), "{}", error.message);
+    assert!(host.runtime.running("m_steady"));
+
+    // Sleeping fails: stopped instead.
+    host.runtime.set_memory("m_steady", 15 << 30);
+    host.runtime.fail_next(
+        Op::Checkpoint,
+        ErrorCode::Internal,
+        "no room for the checkpoint",
+    );
     let (stopped, cause) = link.record().await;
     assert_eq!(cause, Cause::MemoryPressure);
-    assert_eq!(stopped.id, "m_heavy");
+    assert_eq!(stopped.id, "m_steady");
     assert_eq!(stopped.state, MachineState::Stopped);
-    let error = stopped.error.unwrap();
-    assert_eq!(error.code, ErrorCode::NoCapacity);
-    assert!(error.message.contains("memory"), "{}", error.message);
-    assert!(host.runtime.running("m_light"));
+    assert!(stopped.error.unwrap().message.starts_with("stopped:"));
 }
 
 #[tokio::test]
@@ -146,17 +164,17 @@ async fn the_last_cause_is_stored_and_sent_in_hello() {
     assert_eq!(ok_record(&created).tier, Tier::Vm);
     link.run("c_2", create("m_heavy")).await;
     host.runtime.set_memory("m_heavy", 14_800 << 20);
-    let (stopped, cause) = link.record().await;
-    assert_eq!(stopped.id, "m_heavy");
-    assert_eq!(stopped.last_cause, Some(cause));
+    let (slept, cause) = link.record().await;
+    assert_eq!(slept.id, "m_heavy");
+    assert_eq!(slept.last_cause, Some(cause));
 
-    // The link drops; the stop the host made reaches the control plane in hello.
+    // The link drops; the sleep the host made reaches the control plane in hello.
     link.close();
     let mut link = cp.next_link().await;
     let hello = link.hello().await;
     let by_id = |id: &str| hello.iter().find(|r| r.id == id).unwrap().clone();
     assert_eq!(by_id("m_heavy").last_cause, Some(Cause::MemoryPressure));
-    assert_eq!(by_id("m_heavy").state, MachineState::Stopped);
+    assert_eq!(by_id("m_heavy").state, MachineState::Sleeping);
     assert_eq!(by_id("m_vm").last_cause, command("c_1"));
 }
 

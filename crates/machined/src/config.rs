@@ -21,6 +21,8 @@ pub struct Config {
     pub pressure_available_bytes: u64,
     /// How long a machine stays stalled on memory before usage says it's thrashing.
     pub thrash_after: Duration,
+    /// How far back a machine's memory growth is measured, for who goes first under pressure.
+    pub growth_window: Duration,
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
     /// The host's address on the fleet's private network; the move listener binds there.
@@ -48,6 +50,7 @@ impl Config {
             usage_interval: Duration::from_secs(USAGE_INTERVAL_SECS),
             pressure_available_bytes: 1 << 30,
             thrash_after: crate::memory::THRASH_FOR,
+            growth_window: crate::agent::GROWTH_WINDOW,
             backoff_base: Duration::from_millis(500),
             backoff_cap: Duration::from_secs(30),
             private_addr: None,

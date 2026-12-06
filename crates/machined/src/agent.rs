@@ -4,6 +4,7 @@
 mod commands;
 mod moves;
 mod pressure;
+pub use pressure::GROWTH_WINDOW;
 mod replicate;
 mod target;
 
@@ -88,6 +89,8 @@ pub struct Agent<R> {
     high_seen: Mutex<HashMap<String, u64>>,
     /// Since when each machine has been stalled on memory, for `thrashing`.
     stalled_since: Mutex<HashMap<String, Instant>>,
+    /// Each running machine's recent memory use, for who grew under pressure.
+    memory_history: Mutex<pressure::History>,
     /// Disk keys, in memory only.
     keys: Keys,
     /// CPU and flow samples per machine, for `quiet`.
@@ -172,6 +175,7 @@ impl<R: Runtime> Agent<R> {
             cpu_seen: Mutex::default(),
             high_seen: Mutex::default(),
             stalled_since: Mutex::default(),
+            memory_history: Mutex::default(),
             keys: Keys::default(),
             watch: Mutex::default(),
             uploads: Mutex::default(),
@@ -613,6 +617,14 @@ impl<R: Runtime> Agent<R> {
         seen.retain(|id, _| machines.iter().any(|m| &m.id == id));
         high_seen.retain(|id, _| machines.iter().any(|m| &m.id == id));
         stalled.retain(|id, _| machines.iter().any(|m| &m.id == id));
+        self.memory_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note(
+                now,
+                self.config.growth_window,
+                machines.iter().map(|m| (m.id.clone(), m.memory_bytes)),
+            );
         Usage {
             at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
             host: HostUsage {
