@@ -511,6 +511,35 @@ mod linux {
             })
         }
 
+        fn abandon<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                check(id)?;
+                // Nobody serves these devices again: ended first, their I/O fails at once
+                // instead of waiting out the dead-connection timeout under an unmount.
+                if !self
+                    .attached
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(id)
+                {
+                    for (_, i) in self.previous(id) {
+                        let _ = nbd::linux::disconnect(i);
+                    }
+                }
+                let data = &self.layout.data_dir;
+                for path in [
+                    data.join("machines").join(id).join("home"),
+                    data.join("machines").join(id).join("overlay"),
+                    data.join("checkpoints").join(id),
+                ] {
+                    if self.unmount(&path).await.is_err() {
+                        let _ = run("umount", &["-l", &path.to_string_lossy()], None).await;
+                    }
+                }
+                self.detach(id).await
+            })
+        }
+
         fn fill<'a>(&'a self, machine: Machine<'a>) -> BoxFuture<'a, Option<u64>> {
             Box::pin(async move {
                 let (_, home) = self

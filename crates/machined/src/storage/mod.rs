@@ -104,6 +104,40 @@ pub trait Storage: Send + Sync + 'static {
     fn sync<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
     }
+    /// Keeps a released machine's copy as it is (its volumes still served where the runtime
+    /// looks) as one entry in the chunk cache's order of use, pinning what its wake reads first
+    /// (docs/lazy.md, "A released machine's copy"). Err when there's nothing to keep.
+    fn park<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(no_store()) })
+    }
+    /// Takes a kept copy back: true when it was still kept (it's the caller's then), false when
+    /// the cache dropped it first or there was none.
+    fn unpark(&self, _id: &str) -> bool {
+        false
+    }
+    /// Whether `id`'s copy is kept now.
+    fn is_parked(&self, _id: &str) -> bool {
+        false
+    }
+    /// Copies kept here now.
+    fn parked(&self) -> usize {
+        0
+    }
+    /// Drops the least recently kept copy (its name comes from [`Storage::take_dropped`]).
+    fn drop_oldest_parked(&self) {}
+    /// Kept copies the cache dropped since the last call: the host erases them.
+    fn take_dropped(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Resolves once the cache dropped a kept copy.
+    fn dropped(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+    /// Erases volumes no one will serve again (a kept copy after a restart: its key is gone),
+    /// without waiting on their I/O. Unknown ids succeed.
+    fn abandon<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        self.destroy(id)
+    }
     /// The chunk cache, when there is one.
     fn cache(&self) -> Option<CacheUsage>;
     /// The chunk cache's watermarks: past `high` bytes, the least recently used chunks go

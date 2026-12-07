@@ -1,5 +1,9 @@
 //! The state database: machines (spec with env, record, slot) and command replies. SQLite in
 //! the state dir, 0600.
+//!
+//! A machine released with its copy kept here (`parked`, docs/lazy.md) keeps its row and slot
+//! but is hidden from [`Store::machines`] and [`Store::machine`]: nothing but taking it back,
+//! erasing it, or [`Store::parked`] sees it, so it's in no `hello`, usage, write-back or record.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -9,7 +13,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use machined_proto::{MachineRecord, MachineSpec, MachineState, Reply};
+use machined_proto::{MachineRecord, MachineSpec, MachineState, Reply, SnapshotRef};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +101,10 @@ impl Store {
                  machine TEXT PRIMARY KEY,
                  seq INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS parked (
+                 machine TEXT PRIMARY KEY,
+                 snapshot TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS commands (
                  id TEXT PRIMARY KEY,
                  reply TEXT NOT NULL,
@@ -110,23 +118,50 @@ impl Store {
         Ok(Store { conn })
     }
 
+    /// The machines this host holds (not the copies it kept of machines it released).
     pub fn machines(&self) -> anyhow::Result<Vec<Stored>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT spec, slot, record FROM machines ORDER BY id")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT spec, slot, record FROM machines
+             WHERE id NOT IN (SELECT machine FROM parked) ORDER BY id",
+        )?;
         let rows = stmt.query_map([], row)?;
         rows.map(|r| r?).collect()
     }
 
+    /// A machine this host holds (not a copy it kept of one it released).
     pub fn machine(&self, id: &str) -> anyhow::Result<Option<Stored>> {
         self.conn
             .query_row(
-                "SELECT spec, slot, record FROM machines WHERE id = ?1",
+                "SELECT spec, slot, record FROM machines
+                 WHERE id = ?1 AND id NOT IN (SELECT machine FROM parked)",
                 [id],
                 row,
             )
             .optional()?
             .transpose()
+    }
+
+    /// The copy kept of a machine released from here, and the snapshot it is.
+    pub fn parked_one(&self, id: &str) -> anyhow::Result<Option<(Stored, SnapshotRef)>> {
+        self.conn
+            .query_row(
+                "SELECT m.spec, m.slot, m.record, p.snapshot FROM machines m
+                 JOIN parked p ON p.machine = m.id WHERE m.id = ?1",
+                [id],
+                parked_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// Every copy kept of a machine released from here.
+    pub fn parked(&self) -> anyhow::Result<Vec<(Stored, SnapshotRef)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.spec, m.slot, m.record, p.snapshot FROM machines m
+             JOIN parked p ON p.machine = m.id ORDER BY m.id",
+        )?;
+        let rows = stmt.query_map([], parked_row)?;
+        rows.map(|r| r?).collect()
     }
 
     /// Made with this database, from SQLite's OS-seeded randomness, so it changes exactly when
@@ -330,7 +365,29 @@ impl Txn<'_> {
         Ok(())
     }
 
+    /// The machine is released and its copy kept here, as snapshot `at` holds it: hidden from
+    /// everything but taking it back and erasing it. Its release is done.
+    pub fn park(&self, id: &str, at: &SnapshotRef) -> anyhow::Result<()> {
+        self.tx.execute(
+            "INSERT INTO parked (machine, snapshot) VALUES (?1, ?2)
+             ON CONFLICT (machine) DO UPDATE SET snapshot = excluded.snapshot",
+            params![id, serde_json::to_string(at)?],
+        )?;
+        self.tx
+            .execute("DELETE FROM releasing WHERE machine = ?1", [id])?;
+        Ok(())
+    }
+
+    /// A kept copy is the machine again (taken back by a `prepare`).
+    pub fn unpark(&self, id: &str) -> anyhow::Result<()> {
+        self.tx
+            .execute("DELETE FROM parked WHERE machine = ?1", [id])?;
+        Ok(())
+    }
+
     pub fn remove(&self, id: &str) -> anyhow::Result<()> {
+        self.tx
+            .execute("DELETE FROM parked WHERE machine = ?1", [id])?;
         self.tx
             .execute("DELETE FROM machines WHERE id = ?1", [id])?;
         self.tx
@@ -368,6 +425,11 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<anyhow::Result<Stored>> {
             record: serde_json::from_str(&record)?,
         })
     })())
+}
+
+fn parked_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<anyhow::Result<(Stored, SnapshotRef)>> {
+    let snapshot: String = r.get(3)?;
+    Ok(row(r)?.and_then(|m| Ok((m, serde_json::from_str(&snapshot)?))))
 }
 
 fn now_secs() -> i64 {

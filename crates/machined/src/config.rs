@@ -41,7 +41,14 @@ pub struct Config {
     pub move_dir: PathBuf,
     /// The instance metadata service to watch for a spot interruption (AWS hosts only).
     pub imds_url: Option<String>,
+    /// Copies of released machines kept here at most (each holds its volumes' NBD devices and
+    /// mounts); past it the least recently kept goes. 0: none are kept.
+    pub parked_max: usize,
 }
+
+/// Copies of released machines a host keeps by default: 4 NBD devices each at most, well
+/// within the installer's `nbds_max` of 4096 beside the machines it holds.
+pub const PARKED_MAX: usize = 256;
 
 impl Config {
     pub fn new(control_plane: String, state_dir: PathBuf, data_dir: PathBuf) -> Config {
@@ -63,6 +70,7 @@ impl Config {
             writeback_every: None,
             move_dir: PathBuf::from("/dev/shm/machined-moves"),
             imds_url: None,
+            parked_max: PARKED_MAX,
         }
     }
 }

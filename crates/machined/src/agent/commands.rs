@@ -45,6 +45,7 @@ pub(super) fn op_name(kind: &CommandKind) -> &'static str {
         CommandKind::Abort { .. } => "abort",
         CommandKind::Resize { .. } => "resize",
         CommandKind::Release { .. } => "release",
+        CommandKind::Forget { .. } => "forget",
     }
 }
 
@@ -78,9 +79,10 @@ impl<R: Runtime> Agent<R> {
                 from,
                 incoming_move,
                 arrive,
+                run,
             } => {
                 let (done, fetched) = self
-                    .prepare(command, *spec, from, incoming_move, arrive)
+                    .prepare(command, *spec, from, incoming_move, arrive, run)
                     .await?;
                 return Ok(Ran {
                     done,
@@ -88,15 +90,26 @@ impl<R: Runtime> Agent<R> {
                     fetched,
                 });
             }
+            CommandKind::Forget { machine, seq } => {
+                return Ok(self.forget(&machine, seq).await.into());
+            }
             kind => kind,
         };
         let id = kind.machine().to_string();
         let Some(m) = self.shared().store.machine(&id)? else {
             return Ok(match kind {
+                // A copy kept of a released machine goes with it.
+                CommandKind::Delete { .. } => {
+                    let parked = self.shared().store.parked_one(&id)?;
+                    match parked {
+                        Some((p, _)) => self.drop_parked(&p, "deleted").await,
+                        None => (Change::Unchanged(None), Ok(())),
+                    }
+                }
                 // Gone already: a released machine's copy is erased, a deleted one's too.
-                CommandKind::Delete { .. }
-                | CommandKind::Abort { .. }
-                | CommandKind::Release { .. } => (Change::Unchanged(None), Ok(())),
+                CommandKind::Abort { .. } | CommandKind::Release { .. } => {
+                    (Change::Unchanged(None), Ok(()))
+                }
                 _ => refuse(ErrorCode::NotFound, format!("no machine {id} on this host")),
             }
             .into());
@@ -118,7 +131,9 @@ impl<R: Runtime> Agent<R> {
             .into());
         }
         Ok(match kind {
-            CommandKind::Create { .. } | CommandKind::Prepare { .. } => {
+            CommandKind::Create { .. }
+            | CommandKind::Prepare { .. }
+            | CommandKind::Forget { .. } => {
                 unreachable!("handled above")
             }
             CommandKind::Start { env, .. } => self.start(m, env).await.into(),
@@ -149,6 +164,9 @@ impl<R: Runtime> Agent<R> {
     /// stay in this host's cache. The mark goes into the store before anything is erased, so a
     /// crash part way leaves a machine that only the same release (resent by the control
     /// plane) finishes; a mark already there skips the checks, which the first try passed.
+    ///
+    /// On the first try its copy is kept here as it is ([`Agent::park`]) when it can be, so a
+    /// wake back here takes it in place; a resent release erases it.
     async fn release(&self, m: Stored, seq: u64, marked: Option<u64>) -> anyhow::Result<Done> {
         let id = m.spec.id.clone();
         // A write-back in flight finishes first (its snapshot may be the one named), and none
@@ -193,6 +211,11 @@ impl<R: Runtime> Agent<R> {
                     ));
                 }
                 self.shared().store.set_releasing(&id, seq)?;
+                if let Some(at) = self.park(&m, seq).await {
+                    info!(machine = %id, snapshot = seq, "released: it rests in object storage now; its copy is kept here");
+                    self.keys.forget(&id);
+                    return Ok((Change::Parked(id, at), Ok(())));
+                }
             }
         }
         Ok(match self.erase(&m).await {
@@ -204,6 +227,55 @@ impl<R: Runtime> Agent<R> {
             // The mark stays: the control plane sends the release again.
             Err(e) => (Change::Unchanged(Some(m.record)), Err(e.into())),
         })
+    }
+
+    /// Keeps a released machine's copy here as it is, when its volumes are exactly snapshot
+    /// `seq` at its generation with nothing written since: they stay served and mounted (the
+    /// kernel's page cache with them, which is what makes a wake here fast), and the chunk cache
+    /// counts the copy as one entry in its order of use. The copy holds no key in the key store;
+    /// its volumes keep the account's chunk key they're open with until the copy goes.
+    async fn park(&self, m: &Stored, seq: u64) -> Option<machined_proto::SnapshotRef> {
+        if self.config.parked_max == 0 {
+            return None;
+        }
+        let disks = self.storage.disks(&m.spec.id)?;
+        let at = disks.root_at()?;
+        if at.seq != seq || disks.generation() != m.spec.generation || disks.dirty() {
+            return None;
+        }
+        if self.storage.parked() >= self.config.parked_max {
+            self.storage.drop_oldest_parked();
+        }
+        if let Err(e) = self.storage.park(&m.spec.id).await {
+            warn!(machine = %m.spec.id, error = %e, "keeping a released machine's copy; erasing it");
+            return None;
+        }
+        Some(crate::storage::lazy::snapshot_ref(&at))
+    }
+
+    /// Erases a released machine's kept copy here: it can never be taken back (`why`).
+    pub(super) async fn drop_parked(&self, p: &Stored, why: &str) -> Done {
+        let id = p.spec.id.clone();
+        self.storage.unpark(&id);
+        if let Err(e) = self.erase(p).await {
+            warn!(machine = %id, error = %e, why, "erasing a released machine's kept copy");
+            return (Change::Unchanged(None), Err(e.into()));
+        }
+        info!(machine = %id, why, "a released machine's kept copy is erased");
+        (Change::Removed(id), Ok(()))
+    }
+
+    /// [`CommandKind::Forget`]: the kept copy goes if it's of snapshot `seq` or older. Never a
+    /// machine this host holds.
+    async fn forget(&self, id: &str, seq: u64) -> Done {
+        let parked = match self.shared().store.parked_one(id) {
+            Ok(p) => p,
+            Err(e) => return refuse(ErrorCode::Internal, e.to_string()),
+        };
+        match parked {
+            Some((p, at)) if at.seq <= seq => self.drop_parked(&p, "adopted elsewhere").await,
+            _ => (Change::Unchanged(None), Ok(())),
+        }
     }
 
     /// The machine's disk key, when its disks are lazy volumes (`None` when they aren't).
@@ -324,7 +396,7 @@ impl<R: Runtime> Agent<R> {
         Ok(())
     }
 
-    async fn start(&self, mut m: Stored, env: Option<Env>) -> Done {
+    pub(super) async fn start(&self, mut m: Stored, env: Option<Env>) -> Done {
         match m.record.state {
             // Already running: a new env is kept for the next boot.
             MachineState::Running => {
@@ -385,7 +457,7 @@ impl<R: Runtime> Agent<R> {
         done
     }
 
-    async fn wake(&self, m: Stored) -> Done {
+    pub(super) async fn wake(&self, m: Stored) -> Done {
         match m.record.state {
             MachineState::Running => return unchanged(m),
             MachineState::Creating | MachineState::Incoming | MachineState::Moved => {

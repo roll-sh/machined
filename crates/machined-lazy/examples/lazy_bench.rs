@@ -514,6 +514,34 @@ while True:
         )
     }
 
+    /// Wakes the machine on the host that kept its copy: nothing adopted, attached or mounted,
+    /// only restored from the checkpoint still on its volume, and asked. `cold` drops the
+    /// host's page cache first, so the image is read back through the volume's chunk cache.
+    fn kept_wake(h: &Host, rootfs: &Path, id: &str, cold: bool) -> (u64, u64, u64) {
+        if cold {
+            sh("sync", &[]);
+            std::fs::write("/proc/sys/vm/drop_caches", "3\n").expect("dropping caches");
+        }
+        let t0 = Instant::now();
+        let bundle = h.bundle(id, rootfs);
+        let img = h.mnt("ckpt").join("img");
+        runsc_detached(&[
+            "restore",
+            "--detach",
+            "--background",
+            "--image-path",
+            img.to_str().unwrap(),
+            "--bundle",
+            bundle.to_str().unwrap(),
+            id,
+        ]);
+        let restored_ms = t0.elapsed().as_millis() as u64;
+        ask(id);
+        let answer_ms = t0.elapsed().as_millis() as u64;
+        let warm_answer_ms = ask(id).as_millis() as u64;
+        (restored_ms, answer_ms, warm_answer_ms)
+    }
+
     fn print_wake(label: &str, gb: u64, w: &Wake) {
         println!(
             "RESULT disk={gb}GiB wake={label} adopt={}ms first_byte={}ms mounted={}ms restored={}ms answer={}ms \
@@ -644,6 +672,20 @@ while True:
             // Host C again: its wake adopts it where it last rested.
             let (w, d, m) = cold_wake(&c, at3, &key, &rootfs, &id, false).await;
             print_wake("released+last_host", gb, &w);
+            // It sleeps again and is released, but C keeps its copy (its volumes attached and
+            // mounted, as a bound sleeping machine's): woken on C, it's only restored.
+            for (label, cold) in [
+                ("kept+last_host", false),
+                ("kept+last_host+dropped_caches", true),
+            ] {
+                checkpoint(&c, &id);
+                let _ = write_back(&c, &d).await;
+                let (restored, answer, warm) =
+                    tokio::task::block_in_place(|| kept_wake(&c, &rootfs, &id, cold));
+                println!(
+                    "RESULT disk={gb}GiB wake={label} restored={restored}ms answer={answer}ms warm_answer={warm}ms"
+                );
+            }
             let _ = runsc(&["kill", &id, "KILL"]);
             let _ = runsc(&["delete", "-force", &id]);
             c.detach(m).await;

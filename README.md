@@ -291,14 +291,19 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
   taken of and nothing written since (else `invalid_state`, and it stays). The machine is marked
   `releasing` durably before anything is erased; from then every command but `release`, `delete`
   and a `prepare` at a newer generation is refused, and a crash mid-erase is finished by the
-  same command resent. Its keys go with it; its chunks stay in the cache. A machine comes back,
+  same command resent. Its keys go with it; its chunks stay in the cache, and the host keeps
+  its copy (volumes mounted, checkpoint and all) while the cache has room (`--parked-max`, 256):
+  a `prepare` naming exactly the snapshot it was released at, at its generation, takes the copy
+  back in place, nothing fetched (`fetched.kept`), and `forget {machine, seq}` drops it once the
+  machine went elsewhere (docs/lazy.md, "A released machine's copy"). A machine comes back,
   on this host or any other, with `prepare {from, arrive: sleeping | stopped}`: the host adopts
   snapshot `from` (its root and index pages, a few KiB) and the machine is ready; chunks come as
   they're read, from the cache when it holds them, its working set (what its last wake read
   first) and memory checkpoint first in the background. gVisor restores while memory loads
   (`runsc restore --background`). The reply carries a `fetched` report (`GET`s, bytes, the
   snapshot's stored bytes, fetch and total ms, and how many of the chunks its wake reads first
-  the cache held).
+  the cache held). With `run: true` the prepare wakes (or starts) the machine too, so a wake of a
+  released machine is one command.
 - **Quiet.** Usage says `quiet` when a machine used under 2% of a vCPU and moved no bytes on
   any flow but its long-lived idle ones (conntrack, `nf_conntrack_acct`) over 30 s. A
   cut-over waits for the same test over 100 ms (a gap).

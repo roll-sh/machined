@@ -142,6 +142,8 @@ enum Change {
     Unchanged(Option<MachineRecord>),
     Put(Box<Stored>),
     Removed(String),
+    /// Released, its copy kept here as this snapshot holds it.
+    Parked(String, machined_proto::SnapshotRef),
 }
 
 fn host_error(code: ErrorCode, message: impl Into<String>) -> HostError {
@@ -421,9 +423,53 @@ impl<R: Runtime> Agent<R> {
         self.draining.load(Ordering::SeqCst)
     }
 
+    /// Erases the copies the chunk cache dropped (least recently kept first, as its room
+    /// needs), each under its machine's lock: one taken back or kept again meanwhile stays.
+    pub async fn parked_loop(self: Arc<Self>) -> anyhow::Result<()> {
+        loop {
+            self.storage.dropped().await;
+            for id in self.storage.take_dropped() {
+                let lock = self.machine_lock(&id);
+                let _guard = lock.lock().await;
+                if self.storage.is_parked(&id) {
+                    continue;
+                }
+                let parked = self.shared().store.parked_one(&id)?;
+                let Some((p, _)) = parked else {
+                    continue;
+                };
+                if let (Change::Removed(id), Ok(())) =
+                    self.drop_parked(&p, "the cache needed its room").await
+                {
+                    let mut shared = self.shared();
+                    let tx = shared.store.transaction()?;
+                    tx.remove(&id)?;
+                    tx.commit()?;
+                }
+            }
+        }
+    }
+
     /// Brings stored records in line with what the runtime has. At startup this covers a host
     /// reboot (running machines are gone; checkpoints on disk stay) and a crash mid-command.
+    ///
+    /// Copies kept of released machines go first: their keys went with the restart, so their
+    /// volumes can't be served again, and a copy is only ever taken back as it was left.
     pub async fn reconcile(&self) -> anyhow::Result<()> {
+        let parked = self.shared().store.parked()?;
+        for (p, _) in parked {
+            let id = p.spec.id.as_str();
+            info!(
+                machine = id,
+                "machined restarted: erasing a released machine's kept copy"
+            );
+            self.storage.abandon(id).await?;
+            self.runtime.delete(p.machine()).await?;
+            let mut shared = self.shared();
+            let tx = shared.store.transaction()?;
+            tx.remove(id)?;
+            tx.commit()?;
+        }
         let stored = self.shared().store.machines()?;
         let machines: Vec<Machine<'_>> = stored.iter().map(Stored::machine).collect();
         // A machine moved away keeps forwarding to its target until its copy here is deleted:
@@ -551,6 +597,10 @@ impl<R: Runtime> Agent<R> {
             }
             Change::Removed(id) => {
                 tx.remove(&id)?;
+                (None, false)
+            }
+            Change::Parked(id, at) => {
+                tx.park(&id, &at)?;
                 (None, false)
             }
         };

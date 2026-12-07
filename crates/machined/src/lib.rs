@@ -111,6 +111,7 @@ pub async fn run_with<R: Runtime>(
         }),
     ));
     tasks.spawn(agent.clone().usage_loop());
+    tasks.spawn(agent.clone().parked_loop());
     tasks.spawn(agent.clone().quiet_loop());
     if let Some(every) = config.writeback_every
         && replication

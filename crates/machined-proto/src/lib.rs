@@ -23,7 +23,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Sent in [`Hello`]; the control plane refuses a link whose major version it doesn't speak.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Path machined enrolls at (`POST`), relative to the control plane's base URL.
 pub const ENROLL_PATH: &str = "/v1/hosts/enroll";
@@ -643,6 +643,16 @@ pub enum CommandKind {
     /// one), arrives as it rested (`arrive`): `sleeping`, its memory checkpoint in its volumes
     /// so a `wake` restores it, or `stopped` (any checkpoint dropped). The reply's `fetched`
     /// says how it went.
+    ///
+    /// With `run` (a resting machine's wake, in one command) the host then wakes it (`sleeping`)
+    /// or starts it (`stopped`) as `wake` and `start` would, and the reply's record is the
+    /// result. Once the machine is here the reply is `ok` even when running it failed: its
+    /// record says how it is (its `error`, and a state that isn't `running`).
+    ///
+    /// A host that released this machine kept its copy (docs/lazy.md, "A released machine's
+    /// copy"): when that copy is exactly snapshot `from` at this generation, untouched since,
+    /// the host takes it back in place (nothing fetched; `fetched.kept`), else it adopts `from`
+    /// and drops the copy.
     Prepare {
         spec: Box<MachineSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -651,6 +661,8 @@ pub enum CommandKind {
         incoming_move: Option<IncomingMove>,
         #[serde(default, skip_serializing_if = "Arrival::is_incoming")]
         arrive: Arrival,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        run: bool,
     },
     /// Move a running, sleeping or stopped machine to `target` (the source's side; the target
     /// got a `prepare` first): send disk increments while it runs, a memory base (shared tier),
@@ -680,6 +692,11 @@ pub enum CommandKind {
     /// machine in any other state, or whose snapshot isn't current, is `invalid_state` and
     /// nothing is touched.
     Release { machine: MachineId, seq: u64 },
+    /// Drop the copy this host kept of a machine it released, if that copy is of snapshot `seq`
+    /// or older: the machine was adopted elsewhere (or deleted), so the copy can never be taken
+    /// back. Never touches a machine the host holds (that's `delete`), so it's safe in any order
+    /// with other commands. Answers `ok` without a record, whatever the host had.
+    Forget { machine: MachineId, seq: u64 },
     /// Change the machine's memory. A running machine only grows, and at once: a shared
     /// machine's limit rises; a VM's memory is plugged in live (virtio-mem) up to four times
     /// what it last cold-booted with (past that it's `invalid_state`: stop it, resize, start).
@@ -737,8 +754,12 @@ pub struct FetchReport {
     pub first_cached: u64,
     /// From the first `GET` to the volumes ready.
     pub fetch_ms: u64,
-    /// The whole `prepare`: the image, the adoption, the network.
+    /// The whole `prepare`: the image, the adoption, the network, and with `run` the wake.
     pub total_ms: u64,
+    /// Nothing was adopted: this host still had the machine exactly as snapshot `from` holds
+    /// it (it kept its copy when it released it) and took it back in place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 /// Where a source sends a machine.
@@ -773,6 +794,7 @@ impl CommandKind {
             | CommandKind::SendTo { machine, .. }
             | CommandKind::Abort { machine }
             | CommandKind::Release { machine, .. }
+            | CommandKind::Forget { machine, .. }
             | CommandKind::Resize { machine, .. } => machine,
             CommandKind::Prepare { spec, .. } => &spec.id,
         }

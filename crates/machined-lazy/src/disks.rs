@@ -537,14 +537,22 @@ impl Disks {
     /// host's cache already: (chunks here, chunks). Counted when a snapshot is adopted, it says
     /// whether the wake found its host's cache warm (the host it last rested on) or cold.
     pub fn first_warmth(&self) -> (u64, u64) {
+        self.store.cache().holds(&self.ctx.domain, self.first_ids())
+    }
+
+    /// The blobs a wake reads first (its working set and [`WAKE_FIRST`]), each once.
+    pub fn first_ids(&self) -> Vec<BlobId> {
         let mut seen = std::collections::HashSet::new();
-        let ids = self
-            .blobs_first(WAKE_FIRST)
+        self.blobs_first(WAKE_FIRST)
             .into_iter()
             .map(|b| b.id)
             .filter(|id| seen.insert(*id))
-            .collect::<Vec<_>>();
-        self.store.cache().holds(&self.ctx.domain, ids)
+            .collect()
+    }
+
+    /// Whether `key` is the account key these volumes are sealed under.
+    pub fn sealed_with(&self, key: &DomainKey) -> bool {
+        self.ctx.key.same(key)
     }
 
     /// Bytes of chunks the snapshot holds (not holes).

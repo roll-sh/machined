@@ -110,7 +110,10 @@ async fn requests<R: AsyncRead + Unpin>(
         if magic != REQUEST_MAGIC {
             return Err(std::io::Error::other("not an NBD request"));
         }
-        if len > MAX_REQUEST {
+        // What a read answers or a write carries is allocated here, so it's bounded; a discard
+        // or write-zeroes carries nothing, and the kernel sends them up to 4 GiB (deleting a
+        // large file on an ext4 mounted with `discard`): the volume checks their range.
+        if matches!(kind, CMD_READ | CMD_WRITE) && len > MAX_REQUEST {
             return Err(std::io::Error::other(format!(
                 "an NBD request of {len} bytes"
             )));
@@ -542,7 +545,13 @@ mod attach {
         io.spawn(async move {
             // Registered with the serving runtime's reactor, not the caller's.
             let ours = tokio::net::UnixStream::from_std(ours)?;
-            super::serve(volume, ours).await
+            let name = volume.name.clone();
+            let served = super::serve(volume, ours).await;
+            match &served {
+                Ok(()) => tracing::debug!(volume = %name, "serving a volume ended"),
+                Err(e) => tracing::warn!(volume = %name, error = %e, "serving a volume failed"),
+            }
+            served
         })
     }
 

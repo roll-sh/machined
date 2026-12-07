@@ -99,7 +99,10 @@ writeback to a volume never waits on reclaim that waits on that writeback.
 
 - A **chunk** is a fixed-size piece of a volume, `--chunk-kib` (1024 by default; "Chunk size"
   below). An all-zero chunk is a hole: never stored, never fetched. Filesystems are mounted with
-  `discard`, so what a machine deletes becomes holes.
+  `discard`, so what a machine deletes becomes holes. A discard can be as large as the kernel
+  likes (deleting a 124 MiB checkpoint image sent one of 124 MiB): only reads and writes, whose
+  bytes the server holds, are bounded (`nbd::MAX_REQUEST`, 32 MiB). A larger discard used
+  to end the connection, leaving the device dead with its writes held.
 - A **pack** is one object, written once by one write-back: sealed blobs back to back and a
   footer locating the snapshot's root. A write-back is one `PUT` however many chunks changed
   (several only past 256 MiB). Its name is 16 random bytes; its key is the control plane's,
@@ -229,7 +232,41 @@ keyed by account and blob id: one account's machines share chunks, no two accoun
   bound to no host) needs a snapshot taken while it rested (`resting_seq`) that the control
   plane verified (a `HEAD` of every pack its root reads); machined erases nothing a later write
   could have changed (it takes the machine's write-back lock and refuses with dirty bytes). Its
-  chunks stay in this host's cache, so a wake adopted back here reads them from disk.
+  chunks stay in this host's cache, so a wake adopted back here reads them from disk, and the
+  host may keep its whole copy (below).
+
+## A released machine's copy (`agent/commands.rs`, `agent/target.rs`, `cache.rs`)
+
+Most wakes of a released machine come back to the host it rested on. Adopting its own snapshot
+there and restoring from it costs 360–670 ms to a first answer (measured below) where restoring
+the copy it had costs about 150 ms. So a release **keeps the copy** when it can:
+
+- **What's kept.** On the release's first run, when its volumes are held, its kept snapshot's
+  root is `seq` at its generation and nothing is dirty, the host keeps everything a sleeping
+  machine has: its row and slot, its volumes served and mounted (the page cache stays warm), its
+  checkpoint. The store marks it `parked` (it's in no `hello`, no usage, no write-back), the keys
+  go from the key store as for any release, and the chunk cache registers a **keep**: a place in
+  its LRU order, pinning the blobs its wake reads first (working set and checkpoint). Anything
+  short of that (a crash mid-release, dirty bytes, `--parked-max 0`) erases the copy as before.
+- **Taking it back.** `prepare {from, arrive}` for a machine with a kept copy takes it back in
+  place only when everything matches: not a move or a restore; the same generation; `from` names
+  exactly the root the copy was released at; the same size, tier and image; its volumes still at
+  that root, at that generation, with nothing written; the keys sent are the ones its chunks are
+  sealed with; and admission has room. Then the copy is the machine again, under the machine's
+  command lock: nothing fetched, `fetched.kept: true`, and with `run: true` it's woken (or
+  started) in the same command. Anything that doesn't match drops the copy and the prepare
+  adopts `from` as before. `run` works for adopted machines too: a wake is one command either way.
+- **Never stale.** A copy can only be woken by a prepare naming the snapshot it was released at,
+  at its generation. Once the machine is adopted anywhere else, that host's write-backs make
+  newer snapshots, and a move or restore a new generation, so the copy never matches again; the
+  control plane also sends `forget {machine, seq}` to the host it left, which drops kept copies
+  of snapshots up to `seq` and never touches a machine the host holds (a late `forget` can't hurt
+  a machine that came back since). `delete` of the id drops it too. A restart abandons every kept
+  copy before the host links (`reconcile`: devices disconnected first, so a dead connection's
+  timeout never blocks it, then the mounts and files).
+- **Room.** Copies take turns with the chunks: the cache's trim drops the oldest keep before any
+  blob used after it (its pins released), and the agent erases that copy unless it was taken back
+  in between. `--parked-max` (256) caps them by NBD devices; past it the oldest goes first.
 
 ## Garbage collection (machines repo, docs/cache.md)
 
@@ -272,10 +309,33 @@ after a write-back that recorded the first wake's working set (`prefetch: workin
   in coalesced ranges, cut the `GET`s before the answer from about 125 to about 65 and the
   answer by 1–1.8 s.
 - **A second write-back** after the wake moved 2.5–2.9 MiB: only what changed.
-- **Released, then woken on its last host** (its copy erased, its chunks still in that host's
-  cache): adopt 27–29 ms, restored 99–119 ms, the agent answers in 358–425 ms, with nothing
-  fetched (one `GET`: the root). 1 and 10 GiB, run on 2026-12-07; a machine that never left its
-  host (no release: a wake before its resting snapshot is kept) answers in 51–60 ms.
+- **Released, then woken on its last host.** With its copy kept (above): restored in 16–20 ms,
+  the agent's first answer at **145–157 ms**, nothing fetched; with the host's page cache dropped
+  first (the copy's blocks read back through the chunk cache), restored in 37–44 ms, answer
+  317–370 ms. With its copy erased (adopted from its chunks in the cache): adopt 30–34 ms,
+  restored 104–123 ms, answer 357–673 ms, nothing fetched (one `GET`: the root). The agent's
+  next answer is 49–51 ms either way, as on a machine that never slept (51–52 ms: one
+  `runsc exec`, which is what a request to a running machine costs here). 1 and 10 GiB, run on
+  2026-12-07. A first answer after a restore includes gVisor's restore of the sandbox, so no wake
+  answers as fast as a running machine.
+
+**Released wakes through machined** (`scripts/e2e-moves.sh` with `E2E_RELEASED_ONLY=1`: the
+moves harness's quiet machine slept, released and woken by one `prepare {run: true}` each,
+alternately where it rested and on the other host; debug builds, unshaped link). From the
+prepare sent to the machine's first echo:
+
+| Wake | Where | Prepare (one command) | First echo |
+|---|---|---|---|
+| kept copy, where it rested (5) | a, b, a, b, a | 159–315 ms (p50 174) | 162–319 ms (p50 177) |
+| adopted, on the other host (4) | a, b, a, b | 201–273 ms | 203–276 ms |
+| adopted, the image not yet on that host (1) | b | 2,941 ms | 2,944 ms |
+
+Ten wakes, run on 2026-12-07; every one answered on the connection, the machine never booted
+again, and each host it left forgot its copy (its directory gone after the `forget`). The
+machine here is tiny (a shell and `nc`: a few MiB of memory, a 29 MiB snapshot) on a local
+link, so adopting it costs little more than taking its copy back; the bench above, with 256 MiB
+of memory over a link like R2's, is where the difference shows. The image pull is the host's
+first sight of the image, as on any host.
 
 **Chunk size** (1 GiB disk, the same run with `CHUNK_KIB`):
 
@@ -351,6 +411,9 @@ Until gVisor does, a move keeps the peer's packets from being lost where it can:
   by design, not measured).
 - **Cloud Hypervisor.** VMs' volumes are served the same way, but no VM ran on them here (no
   KVM in Docker Desktop): not a VM's wake, its lazy memory (userfaultfd), nor a VM's move.
+- **Kept copies on a real host**: how long a page cache stays warm for a copy under memory
+  pressure from running machines, and how often a host's last-host wakes find their copy, on
+  real traffic (`GET /v1/fleet/cache`'s `kept_rate`).
 - **Many machines on one host**: one machine was woken at a time. Concurrent wakes share the
   host's link; the per-host fetch limits haven't been tuned.
 - **Days of write-back**: repacking (past 1,024 packs) is unit-tested, not run over a long life.

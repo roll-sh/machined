@@ -326,6 +326,7 @@ fn the_wire_matches_the_fixtures() {
                     token_sha256: "ef".repeat(32),
                 }),
                 arrive: Arrival::Incoming,
+                run: false,
             },
         }),
     );
@@ -344,6 +345,36 @@ fn the_wire_matches_the_fixtures() {
                 }),
                 incoming_move: None,
                 arrive: Arrival::Sleeping,
+                run: false,
+            },
+        }),
+    );
+    check(
+        "command_prepare_run",
+        ServerMessage::Command(Command {
+            id: "c_11".into(),
+            kind: CommandKind::Prepare {
+                spec: Box::new(MachineSpec {
+                    generation: 3,
+                    ..spec()
+                }),
+                from: Some(SnapshotRef {
+                    seq: 43,
+                    root: root.clone(),
+                }),
+                incoming_move: None,
+                arrive: Arrival::Sleeping,
+                run: true,
+            },
+        }),
+    );
+    check(
+        "command_forget",
+        ServerMessage::Command(Command {
+            id: "c_12".into(),
+            kind: CommandKind::Forget {
+                machine: "m_0123456789abcdefghijklmnop".into(),
+                seq: 43,
             },
         }),
     );
@@ -376,6 +407,31 @@ fn the_wire_matches_the_fixtures() {
                 first_cached: 388,
                 fetch_ms: 140,
                 total_ms: 610,
+                kept: false,
+            }),
+        }),
+    );
+    check(
+        "reply_fetched_kept",
+        HostMessage::Reply(Reply {
+            command: "c_11".into(),
+            outcome: Outcome::Ok {
+                record: Some(MachineRecord {
+                    state: MachineState::Running,
+                    last_wake: Some(WakeKind::Restored),
+                    ..record()
+                }),
+            },
+            moved: None,
+            fetched: Some(FetchReport {
+                objects: 0,
+                bytes: 0,
+                stored_bytes: 6 << 30,
+                first_chunks: 410,
+                first_cached: 410,
+                fetch_ms: 0,
+                total_ms: 64,
+                kept: true,
             }),
         }),
     );

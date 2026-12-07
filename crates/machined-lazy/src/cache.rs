@@ -8,6 +8,13 @@
 //! two watermarks. A blob a write-back deduplicated against is pinned until that write-back is
 //! settled, so it can still be uploaded again if its pack turns out to be gone.
 //!
+//! **Kept copies.** A host that releases a machine may keep its copy (machined's `parked`
+//! machines: its volumes as they were, so a wake back here takes it in place). Each kept copy
+//! is one entry in the same order of use, stamped when it was kept, and pins what its wake reads
+//! first (its working set and memory checkpoint) while it lasts. Trimming drops a kept copy
+//! before any blob used after it: its pins go, its blobs (old by then) can leave like any
+//! other, and its name is handed to [`Cache::take_dropped`] for the host to erase the copy.
+//!
 //! Each blob is one file, `<dir>/<domain>/<id[..2]>/<id>`: a header (where it is in object
 //! storage) and the sealed bytes, written to a temporary name and renamed. A torn or damaged
 //! file fails to open (its seal) and is dropped like a miss.
@@ -42,15 +49,49 @@ struct Entry {
     pins: u32,
 }
 
+/// A kept copy: its place in the order of use and the blobs it pins.
+struct Keep {
+    tick: u64,
+    pins: Vec<Key>,
+}
+
 #[derive(Default)]
 struct Index {
     entries: HashMap<Key, Entry>,
     lru: BTreeMap<u64, Key>,
     tick: u64,
     bytes: u64,
+    keeps: HashMap<String, Keep>,
+    /// Kept copies by their tick, oldest first.
+    keep_order: BTreeMap<u64, String>,
+    /// Kept copies trimming dropped, for the host to erase.
+    dropped: Vec<String>,
 }
 
 impl Index {
+    /// Ends a kept copy: its pins go. False when there was none.
+    fn unkeep(&mut self, name: &str) -> bool {
+        let Some(keep) = self.keeps.remove(name) else {
+            return false;
+        };
+        self.keep_order.remove(&keep.tick);
+        for key in keep.pins {
+            if let Some(e) = self.entries.get_mut(&key) {
+                e.pins = e.pins.saturating_sub(1);
+            }
+        }
+        true
+    }
+
+    /// Drops the oldest kept copy, for the host to erase.
+    fn drop_oldest_keep(&mut self) -> Option<String> {
+        let (_, name) = self.keep_order.first_key_value()?;
+        let name = name.clone();
+        self.unkeep(&name);
+        self.dropped.push(name.clone());
+        Some(name)
+    }
+
     fn touch(&mut self, key: &Key) {
         self.tick += 1;
         let tick = self.tick;
@@ -83,6 +124,8 @@ pub struct Cache {
     misses: AtomicU64,
     evicted_blobs: AtomicU64,
     evicted_bytes: AtomicU64,
+    /// Rung when trimming drops a kept copy.
+    dropped: tokio::sync::Notify,
 }
 
 impl Cache {
@@ -99,6 +142,7 @@ impl Cache {
             misses: AtomicU64::new(0),
             evicted_blobs: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
+            dropped: tokio::sync::Notify::new(),
         };
         let mut found = Vec::new();
         for domain in std::fs::read_dir(dir)? {
@@ -194,6 +238,78 @@ impl Cache {
         if let Some(e) = index.entries.get_mut(&(Arc::from(domain), *id)) {
             e.pins = e.pins.saturating_sub(1);
         }
+    }
+
+    /// Keeps a released machine's copy (`name`) as one entry in the order of use, newest now,
+    /// pinning `ids` of `domain` that are here (what its wake reads first) while it lasts.
+    /// Keeping a name again starts it over.
+    pub fn keep(&self, name: &str, domain: &str, ids: impl IntoIterator<Item = BlobId>) {
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        index.unkeep(name);
+        let domain: Arc<str> = Arc::from(domain);
+        let mut pins = Vec::new();
+        for id in ids {
+            let key = (domain.clone(), id);
+            if let Some(e) = index.entries.get_mut(&key) {
+                e.pins += 1;
+                pins.push(key);
+            }
+        }
+        index.tick += 1;
+        let tick = index.tick;
+        index.keep_order.insert(tick, name.to_string());
+        index.keeps.insert(name.to_string(), Keep { tick, pins });
+    }
+
+    /// Takes a kept copy back (a wake here, or the host erasing it): true when it was still
+    /// kept, false when trimming dropped it first (it's in [`Cache::take_dropped`]) or there
+    /// was none. Whoever gets true owns the copy.
+    pub fn unkeep(&self, name: &str) -> bool {
+        self.index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unkeep(name)
+    }
+
+    /// Drops the least recently kept copy now (the host keeps no more than it can serve).
+    pub fn drop_oldest_keep(&self) -> Option<String> {
+        let name = self
+            .index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drop_oldest_keep();
+        if name.is_some() {
+            self.dropped.notify_one();
+        }
+        name
+    }
+
+    /// Whether `name` is kept now.
+    pub fn is_kept(&self, name: &str) -> bool {
+        self.index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keeps
+            .contains_key(name)
+    }
+
+    /// How many copies are kept.
+    pub fn keeps(&self) -> usize {
+        self.index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keeps
+            .len()
+    }
+
+    /// Kept copies trimming dropped since the last call: the host erases them.
+    pub fn take_dropped(&self) -> Vec<String> {
+        std::mem::take(&mut self.index.lock().unwrap_or_else(|e| e.into_inner()).dropped)
+    }
+
+    /// Resolves once a kept copy was dropped (maybe before this was called).
+    pub async fn wait_dropped(&self) {
+        self.dropped.notified().await
     }
 
     /// The sealed bytes of `at`, if they're here.
@@ -336,6 +452,7 @@ impl Cache {
     /// Evicts down to `low` if over `high`.
     pub fn trim_to(&self, high: u64, low: u64) -> u64 {
         let mut gone = Vec::new();
+        let dropped_keeps;
         {
             let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
             if index.bytes <= high {
@@ -343,6 +460,19 @@ impl Cache {
             }
             let mut skipped = Vec::new();
             while index.bytes > low {
+                // A kept copy older than the next blob goes first: its pins with it.
+                let next = index.lru.first_key_value().map(|(t, _)| *t);
+                let oldest_keep = index.keep_order.first_key_value().map(|(t, _)| *t);
+                if let Some(k) = oldest_keep
+                    && next.is_none_or(|t| k < t)
+                {
+                    index.drop_oldest_keep();
+                    // What it pinned may leave now, in its order of use.
+                    for (tick, key) in skipped.drain(..) {
+                        index.lru.insert(tick, key);
+                    }
+                    continue;
+                }
                 let Some((tick, key)) = index.lru.pop_first() else {
                     break;
                 };
@@ -359,6 +489,10 @@ impl Cache {
             for (tick, key) in skipped {
                 index.lru.insert(tick, key);
             }
+            dropped_keeps = !index.dropped.is_empty();
+        }
+        if dropped_keeps {
+            self.dropped.notify_one();
         }
         let mut freed = 0;
         for ((domain, id), bytes) in gone {
@@ -508,6 +642,46 @@ mod tests {
         let again = Cache::open(dir.path(), 10 * entry, 10 * entry).unwrap();
         assert_eq!(again.stats().blobs, 2);
         assert_eq!(again.get("d_a", &blob(1)).unwrap(), vec![1; 1000]);
+    }
+
+    #[test]
+    fn a_kept_copy_lasts_as_long_as_what_was_used_after_it_and_pins_its_blobs_until_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = |n: u8| at(n, 1000);
+        let entry = 1000 + HEADER as u64;
+        let cache = Cache::open(dir.path(), u64::MAX, u64::MAX).unwrap();
+        for n in 1..=3 {
+            cache.put("d_a", &blob(n), &vec![n; 1000]).unwrap();
+        }
+        // m_1's copy is kept after 1-3 were used, pinning 1 (its checkpoint); 4 is used later.
+        cache.keep("m_1", "d_a", [blob(1).id, blob(9).id]);
+        cache.put("d_a", &blob(4), &[4; 1000]).unwrap();
+        // Room for three: 2 and 3 go (older than the copy, unpinned); 1 is pinned by it.
+        assert_eq!(cache.trim_to(3 * entry, 2 * entry), 2 * entry);
+        // (`locate` doesn't count as a use.)
+        assert!(cache.is_kept("m_1") && cache.locate("d_a", &blob(1).id).is_some());
+        assert!(cache.take_dropped().is_empty());
+        // Room for one: the copy is older than 4, so it goes before 4, and then its blob 1.
+        assert_eq!(cache.trim_to(entry, entry), entry);
+        assert!(!cache.is_kept("m_1"));
+        assert_eq!(cache.take_dropped(), vec!["m_1".to_string()]);
+        assert!(cache.locate("d_a", &blob(1).id).is_none());
+        assert!(cache.locate("d_a", &blob(4).id).is_some());
+        // Taken back by a wake first: it's the wake's, and trimming has nothing to drop.
+        cache.put("d_a", &blob(5), &[5; 1000]).unwrap();
+        cache.keep("m_2", "d_a", [blob(5).id]);
+        assert!(cache.unkeep("m_2"));
+        assert!(!cache.unkeep("m_2"));
+        assert_eq!(cache.trim_to(0, 0), 2 * entry);
+        assert!(cache.take_dropped().is_empty());
+        // At most so many: the least recently kept goes.
+        cache.keep("m_3", "d_a", []);
+        cache.keep("m_4", "d_a", []);
+        assert_eq!(cache.drop_oldest_keep().as_deref(), Some("m_3"));
+        assert_eq!(
+            (cache.keeps(), cache.take_dropped()),
+            (1, vec!["m_3".to_string()])
+        );
     }
 
     #[test]

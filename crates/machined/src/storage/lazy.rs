@@ -64,6 +64,11 @@ pub trait Mount: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<()>>;
     /// Takes the volumes from where the runtime looks. Unknown ids succeed.
     fn detach<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>>;
+    /// Takes away volumes no one serves any more (a previous machined's, whose key is gone)
+    /// without waiting on their I/O: their devices end first. Unknown ids succeed.
+    fn abandon<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        self.detach(id)
+    }
     /// How full the machine's home is, as the machine sees it, when the mount can tell.
     fn fill<'a>(&'a self, machine: Machine<'a>) -> BoxFuture<'a, Option<u64>>;
     /// What the machines' directories and the cache can use in all.
@@ -542,6 +547,55 @@ impl<M: Mount> Storage for Lazy<M> {
 
     fn disks(&self, id: &str) -> Option<Arc<Disks>> {
         self.held().get(id).map(|h| h.disks.clone())
+    }
+
+    fn park<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let disks = self.require(id)?;
+            self.store
+                .cache()
+                .keep(id, disks.domain(), disks.first_ids());
+            Ok(())
+        })
+    }
+
+    fn unpark(&self, id: &str) -> bool {
+        self.store.cache().unkeep(id)
+    }
+
+    fn is_parked(&self, id: &str) -> bool {
+        self.store.cache().is_kept(id)
+    }
+
+    fn parked(&self) -> usize {
+        self.store.cache().keeps()
+    }
+
+    fn drop_oldest_parked(&self) {
+        self.store.cache().drop_oldest_keep();
+    }
+
+    fn take_dropped(&self) -> Vec<String> {
+        let cache = self.store.cache();
+        // A name dropped and kept again since (released here once more) is kept.
+        cache
+            .take_dropped()
+            .into_iter()
+            .filter(|id| !cache.is_kept(id))
+            .collect()
+    }
+
+    fn dropped(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.store.cache().wait_dropped())
+    }
+
+    fn abandon<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.store.cache().unkeep(id);
+            self.mount.abandon(id).await?;
+            self.held().remove(id);
+            self.mount.remove_dir(id).await
+        })
     }
 
     fn snapshot<'a>(&'a self, id: &'a str, name: &'a str) -> BoxFuture<'a, Result<()>> {

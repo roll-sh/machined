@@ -18,7 +18,8 @@
 # netlink sockets in the initial network namespace (--nbd-netns); it only ever kills what's in
 # its own cgroups.
 #
-# E2E_MOVES (10) busy moves per row, E2E_QUIET_MOVES (3) quiet ones.
+# E2E_MOVES (10) busy moves per row, E2E_QUIET_MOVES (3) quiet ones, E2E_RELEASED_WAKES (6)
+# released wakes (half taking back the copy their host kept); E2E_RELEASED_ONLY=1 runs only those.
 #
 # Docker named volumes keep the Linux target dir, cargo's registry and the pools' loop files
 # apart: machined-e2e-moves-target, machined-e2e-cargo, machined-e2e-moves-data.
@@ -70,7 +71,7 @@ DOCKERFILE
     -v machined-e2e-moves-data:/srv \
     -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
     -e IMAGE="$IMAGE" -e GARCH="$garch" -e WITH_VM="$with_vm" -e WITH_ZFS="$with_zfs" \
-    -e E2E_MOVES -e E2E_QUIET_MOVES \
+    -e E2E_MOVES -e E2E_QUIET_MOVES -e E2E_RELEASED_WAKES -e E2E_RELEASED_ONLY -e E2E_RELEASED_RUN \
     -w /src machined-e2e-moves bash scripts/e2e-moves.sh inside
 fi
 
@@ -279,7 +280,7 @@ for h in "${HOSTS[@]}"; do
 done
 
 # Keys, tokens and presigned URLs are never logged.
-for id in m_e2emoves9 m_e2emoves10 m_e2emoves11; do
+for id in m_e2emoves9 m_e2emoves10 m_e2emoves11 m_e2emoves12; do
   key=$(printf '%s' "$id$id$id$id" | head -c 32 | base64)
   if grep -qF "$key" /tmp/machined-*.log; then
     echo "FAIL: a disk key was logged"

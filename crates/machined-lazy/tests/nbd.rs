@@ -54,7 +54,7 @@ async fn the_kernel_reads_writes_flushes_and_discards_through_nbd() {
         Arc::new(DomainKey::new(&[1; 32])),
         &[VolumeSpec {
             name: "home".into(),
-            size: 4 * MIB,
+            size: 64 * MIB,
         }],
         &dir.path().join("m"),
     )
@@ -89,8 +89,14 @@ async fn the_kernel_reads_writes_flushes_and_discards_through_nbd() {
     volume.read(60 << 10, &mut first).await.unwrap();
     assert_eq!(first, vec![0u8; 4096]);
 
+    // A discard larger than any read or write (the kernel sends them up to 4 GiB) is served.
+    wr.write_all(&request(4, 0, 13, 8 * MIB, 48 << 20))
+        .await
+        .unwrap();
+    assert_eq!(reply(&mut rd).await, (0, 13));
+
     // Past the end is EINVAL, and the connection carries on.
-    wr.write_all(&request(0, 0, 11, 4 * MIB - 512, 4096))
+    wr.write_all(&request(0, 0, 11, 64 * MIB - 512, 4096))
         .await
         .unwrap();
     assert_eq!(reply(&mut rd).await, (22, 11));

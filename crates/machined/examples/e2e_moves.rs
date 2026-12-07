@@ -9,7 +9,14 @@
 //! | a busy VM             | ≤ 300 ms  | ≤ 1 s     | 0                 | 0                   |
 //!
 //! `e2e_moves <listen addr> <image> <with vm: yes|no>`; `E2E_MOVES` busy moves per row (10),
-//! `E2E_QUIET_MOVES` quiet ones (3).
+//! `E2E_QUIET_MOVES` quiet ones (3), `E2E_RELEASED_WAKES` released wakes (6; `E2E_RELEASED_ONLY`
+//! runs only those).
+//!
+//! Then a quiet machine is slept, released and woken again `E2E_RELEASED_WAKES` times, by one
+//! `prepare {run: true}` each, alternately on the host it was released from (which takes back the
+//! copy it kept: `kept`) and on the other (which adopts it from object storage, and its last host
+//! is told to `forget` its copy, whose directory must then be gone). Each wake is timed from the
+//! prepare sent to the machine's first echo; it must never boot again.
 //!
 //! A busy machine spins a CPU and streams a counter over one TCP connection the whole time (a
 //! line every 50 ms); a quiet one holds an idle TCP connection. The clients here connect from
@@ -81,10 +88,62 @@ async fn main() {
     };
     let moves = env_number("E2E_MOVES", 10);
     let quiet_moves = env_number("E2E_QUIET_MOVES", 3);
+    let released_wakes = env_number("E2E_RELEASED_WAKES", 6);
+    let released_only = std::env::var("E2E_RELEASED_ONLY").is_ok_and(|v| v == "1");
     let fleet = Fleet::start(listen).await;
 
     let mut rows = Vec::new();
     let mut failed = false;
+    match released(&fleet, image, Ipv4Addr::new(10, 64, 0, 12), released_wakes).await {
+        Ok(wakes) => {
+            println!();
+            println!("| Wake | On | Copy | Prepare (one command) | First echo | Objects fetched |");
+            println!("|---|---|---|---|---|---|");
+            for w in &wakes {
+                println!(
+                    "| {} | {} | {} | {} ms | {} ms | {} |",
+                    w.n,
+                    w.on,
+                    if w.kept { "kept" } else { "adopted" },
+                    w.prepare_ms,
+                    w.answer_ms,
+                    w.objects
+                );
+            }
+            for kept in [true, false] {
+                let mut ms: Vec<u64> = wakes
+                    .iter()
+                    .filter(|w| w.kept == kept)
+                    .map(|w| w.answer_ms)
+                    .collect();
+                ms.sort_unstable();
+                println!(
+                    "e2e-moves: released wakes {}: first echo {ms:?} ms",
+                    if kept {
+                        "kept (same host)"
+                    } else {
+                        "adopted (other host)"
+                    }
+                );
+            }
+        }
+        Err(e) => {
+            println!("e2e-moves: FAIL: released wakes: {e}");
+            failed = true;
+        }
+    }
+    if released_only {
+        if fleet.leaked() {
+            println!("e2e-moves: FAIL: a key or a presigned URL came up the link where it mustn't");
+            failed = true;
+        }
+        if failed {
+            println!("e2e-moves: control plane: FAIL");
+            std::process::exit(1);
+        }
+        println!("e2e-moves: control plane: PASS");
+        return;
+    }
     let runs: [(&str, Tier, &str, Ipv4Addr, usize); 3] = [
         (
             "a quiet machine",
@@ -392,6 +451,181 @@ async fn diagnose(addr: Ipv4Addr, port: u16) {
 }
 
 /// How many times the machine booted (its `$HOME/boots`, over TCP 9001).
+/// One wake of a released machine.
+struct ReleasedWake {
+    n: usize,
+    on: &'static str,
+    kept: bool,
+    prepare_ms: u64,
+    answer_ms: u64,
+    objects: u32,
+}
+
+/// A quiet machine slept, released and woken `count` times, alternately on the host it was
+/// released from and on the other, each by one `prepare {run: true}`.
+async fn released(
+    fleet: &Fleet,
+    image: &str,
+    addr: Ipv4Addr,
+    count: usize,
+) -> Result<Vec<ReleasedWake>, String> {
+    let id = format!("m_e2emoves{}", addr.octets()[3]);
+    println!("e2e-moves: == released wakes ({id} at {addr})");
+    // `E2E_RELEASED_RUN=0`: the prepare, then a wake, as before `run`.
+    let one_command = std::env::var("E2E_RELEASED_RUN").map_or(true, |v| v != "0");
+    let mut machine = fleet.create(&id, Tier::Shared, QUIET, image, addr).await?;
+    Echo::open(addr).await?;
+    let mut wakes = vec![];
+    for n in 0..count {
+        let from = machine.holder;
+        let slept = fleet.hosts[from]
+            .command(CommandKind::Sleep {
+                machine: id.clone(),
+            })
+            .await?
+            .ok_or("sleep: no record")?;
+        // A release refused for bytes written since (a fresh ext4 initialises its inode tables
+        // in the background) waits for the next resting snapshot, as the control plane does.
+        let mut after = 0;
+        let mut tries = 0;
+        let at = loop {
+            tries += 1;
+            let at = fleet.resting(&machine, slept.seq, after).await?;
+            match fleet.hosts[from]
+                .command(CommandKind::Release {
+                    machine: id.clone(),
+                    seq: at.seq,
+                })
+                .await
+            {
+                Ok(_) => break at,
+                Err(e) if e.contains("InvalidState") && tries < 5 => {
+                    println!("e2e-moves: release refused ({e}); waiting for the next snapshot");
+                    after = at.seq;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        // Every other wake goes back where it rested, so each host keeps a copy in turn.
+        let to = if n % 2 == 0 { from } else { 1 - from };
+        fleet.send_keys(to, key(&id, machine.generation));
+        route(addr, HOSTS[to].1).await?;
+        let t0 = Instant::now();
+        let reply = fleet.hosts[to]
+            .command_reply(CommandKind::Prepare {
+                spec: Box::new(machine.spec(machine.generation)),
+                from: Some(at.clone()),
+                incoming_move: None,
+                arrive: Arrival::Sleeping,
+                run: one_command,
+            })
+            .await?;
+        if !one_command {
+            fleet.hosts[to]
+                .command(CommandKind::Wake {
+                    machine: id.clone(),
+                })
+                .await?;
+        }
+        let prepare_ms = t0.elapsed().as_millis() as u64;
+        let record = match reply.outcome {
+            Outcome::Ok { record } => record.ok_or("prepare: no record")?,
+            Outcome::Error { error } => {
+                return Err(format!("prepare on {}: {error:?}", HOSTS[to].0));
+            }
+        };
+        if record.state != MachineState::Running {
+            return Err(format!(
+                "a wake's prepare left it {:?}, not running",
+                record.state
+            ));
+        }
+        let mut echo = Echo(BufReader::new(connect_now(addr, ECHO_PORT).await?));
+        echo.round_trip(&format!("wake{n}")).await?;
+        let answer_ms = t0.elapsed().as_millis() as u64;
+        let fetched = reply.fetched.unwrap_or_default();
+        if fetched.kept != (to == from) {
+            return Err(format!(
+                "wake {n} on {} ({}): kept is {}",
+                HOSTS[to].0,
+                if to == from {
+                    "where it rested"
+                } else {
+                    "elsewhere"
+                },
+                fetched.kept
+            ));
+        }
+        println!(
+            "e2e-moves: released wake {n} on {} ({}): prepare {prepare_ms} ms, first echo {answer_ms} ms, {} objects",
+            HOSTS[to].0,
+            if fetched.kept { "kept" } else { "adopted" },
+            fetched.objects
+        );
+        wakes.push(ReleasedWake {
+            n,
+            on: HOSTS[to].0,
+            kept: fetched.kept,
+            prepare_ms,
+            answer_ms,
+            objects: fetched.objects,
+        });
+        if to != from {
+            // Adopted elsewhere: the host it rested on forgets the copy it kept.
+            fleet.hosts[from]
+                .command(CommandKind::Forget {
+                    machine: id.clone(),
+                    seq: at.seq,
+                })
+                .await?;
+            let left = std::path::Path::new("/srv/e2e")
+                .join(HOSTS[from].0)
+                .join("lazy/m")
+                .join(&id);
+            if left.exists() {
+                return Err(format!(
+                    "{} still holds {} after forgetting it",
+                    HOSTS[from].0,
+                    left.display()
+                ));
+            }
+            machine.holder = to;
+        }
+        machine.since = Instant::now();
+        if boots(addr).await? != 1 {
+            return Err(format!("wake {n}: the machine booted again"));
+        }
+    }
+    fleet.delete(&machine).await?;
+    Ok(wakes)
+}
+
+/// A connection retried every few milliseconds, to time when the machine first answers.
+async fn connect_now(addr: Ipv4Addr, port: u16) -> Result<tokio::net::TcpStream, String> {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let socket = tokio::net::TcpSocket::new_v4().map_err(|e| e.to_string())?;
+        socket
+            .bind(SocketAddr::from((CLIENT, 0)))
+            .map_err(|e| format!("binding {CLIENT}: {e}"))?;
+        match tokio::time::timeout(
+            Duration::from_secs(1),
+            socket.connect(SocketAddr::from((addr, port))),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => return Ok(conn),
+            Ok(Err(e)) if Instant::now() > until => {
+                return Err(format!("connecting to {addr}:{port}: {e}"));
+            }
+            Err(_) if Instant::now() > until => {
+                return Err(format!("connecting to {addr}:{port}: timed out"));
+            }
+            _ => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    }
+}
+
 async fn boots(addr: Ipv4Addr) -> Result<usize, String> {
     let read = async {
         let mut conn = connect(addr, BOOTS_PORT).await?;
@@ -791,6 +1025,39 @@ impl Fleet {
         }
     }
 
+    /// The newest resting snapshot past `after` the holder kept of the machine's record `seq`.
+    async fn resting(&self, machine: &Placed, seq: u64, after: u64) -> Result<SnapshotRef, String> {
+        let until = Instant::now() + Duration::from_secs(300);
+        loop {
+            let notified = self.shared.changed.notified();
+            let found = self
+                .shared
+                .stored
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(host, _, s)| {
+                    *host == machine.holder
+                        && s.machine == machine.id
+                        && s.generation == machine.generation
+                        && s.resting_seq == Some(seq)
+                        && s.seq > after
+                })
+                .max_by_key(|(_, _, s)| s.seq)
+                .map(|(_, _, s)| SnapshotRef {
+                    seq: s.seq,
+                    root: s.root.clone(),
+                });
+            if let Some(found) = found {
+                return Ok(found);
+            }
+            if Instant::now() > until {
+                return Err(format!("no resting snapshot of {} in 300 s", machine.id));
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+        }
+    }
+
     async fn wait_quiet(&self, machine: &Placed, within: Duration) {
         let until = Instant::now() + within;
         loop {
@@ -843,6 +1110,7 @@ impl Fleet {
                     token_sha256: hex::encode(Sha256::digest(token.as_bytes())),
                 }),
                 arrive: Default::default(),
+                run: false,
             })
             .await?;
         if record.map(|r| r.state) != Some(MachineState::Incoming) {
@@ -1152,6 +1420,24 @@ impl HostLink {
         self.command_full(kind).await.1
     }
 
+    /// Sends a command and answers its whole reply.
+    async fn command_reply(&self, kind: CommandKind) -> Result<Reply, String> {
+        let id = format!(
+            "c_r{}",
+            NEXT_REPLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id.clone(), tx);
+        self.send(&ServerMessage::Command(Command {
+            id: id.clone(),
+            kind,
+        }));
+        match tokio::time::timeout(Duration::from_secs(600), rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            _ => Err(format!("{id} on {}: no reply", self.host_id)),
+        }
+    }
+
     /// Sends a command; its move report (a `send_to`'s) and its outcome.
     async fn command_full(
         &self,
@@ -1187,6 +1473,8 @@ impl HostLink {
         (reply.moved, outcome)
     }
 }
+
+static NEXT_REPLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 async fn enroll(Json(req): Json<EnrollRequest>) -> impl IntoResponse {
     let index = HOSTS

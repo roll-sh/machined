@@ -17,8 +17,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 
-use super::Agent;
 use super::commands::{Done, new_machine, refuse, stale, unchanged};
+use super::{Agent, Change};
 use crate::moves::relay::{self, DiskSink};
 use crate::moves::wire::{self, Control, Frame};
 use crate::moves::{self, Sessions, Stream};
@@ -26,6 +26,23 @@ use crate::runtime::{Runtime, RuntimeError};
 use crate::storage::{BoxFuture, safe_name};
 use crate::store::{Kept, Stored};
 use machined_lazy::disks::WAKE_FIRST;
+
+/// What a `prepare` asks for, as [`Agent::take_back`] checks a kept copy against it.
+struct Ask<'a> {
+    spec: &'a MachineSpec,
+    from: Option<&'a SnapshotRef>,
+    incoming: Option<&'a IncomingMove>,
+    arrive: Arrival,
+}
+
+enum TakeBack {
+    /// It's the machine again, stored as it arrives.
+    Taken(Box<Stored>, FetchReport),
+    /// The prepare is refused (no key yet, no room): the copy stays kept.
+    Refused(Done),
+    /// It can never be taken back (why): it goes, and the snapshot is adopted.
+    No(&'static str),
+}
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -48,8 +65,38 @@ impl<R: Runtime> Agent<R> {
         from: Option<SnapshotRef>,
         incoming: Option<IncomingMove>,
         arrive: Arrival,
+        run: bool,
     ) -> anyhow::Result<(Done, Option<FetchReport>)> {
         let started = Instant::now();
+        // A copy kept here when it was released: taken back in place when it's exactly what's
+        // asked for, else it can never be, and goes before anything is adopted over it.
+        let parked = self.shared().store.parked_one(&spec.id)?;
+        if let Some((p, at)) = parked {
+            let asked = Ask {
+                spec: &spec,
+                from: from.as_ref(),
+                incoming: incoming.as_ref(),
+                arrive,
+            };
+            match self.take_back(command, &p, &at, &asked).await? {
+                TakeBack::Taken(m, mut fetched) => {
+                    let done = self.run_arrived(*m, run).await;
+                    fetched.total_ms = started.elapsed().as_millis() as u64;
+                    return Ok((done, Some(fetched)));
+                }
+                TakeBack::Refused(done) => return Ok((done, None)),
+                TakeBack::No(why) => {
+                    info!(machine = %spec.id, why, "a kept copy can't be taken back; adopting");
+                    if let (Change::Unchanged(_), Err(e)) = self.drop_parked(&p, why).await {
+                        return Ok(((Change::Unchanged(None), Err(e)), None));
+                    }
+                    let mut shared = self.shared();
+                    let tx = shared.store.transaction()?;
+                    tx.remove(&spec.id)?;
+                    tx.commit()?;
+                }
+            }
+        }
         let held = self.shared().store.machine(&spec.id)?;
         if let Some(m) = &held {
             if spec.generation < m.spec.generation {
@@ -141,7 +188,7 @@ impl<R: Runtime> Agent<R> {
             }
         }
         fetched.total_ms = started.elapsed().as_millis() as u64;
-        let fetched = (fetched.objects > 0).then_some(fetched);
+        let mut fetched = (fetched.objects > 0).then_some(fetched);
         let ok = result.is_ok();
         let done = self.finish_op(m, result, arrive.state(), None).await;
         if !ok || arrive.is_incoming() {
@@ -168,7 +215,143 @@ impl<R: Runtime> Agent<R> {
         };
         self.shared().store.set_kept(&m.spec.id, &kept)?;
         info!(machine = %m.spec.id, state = ?m.record.state, snapshot = top, "back from object storage");
-        Ok(((super::Change::Unchanged(Some(m.record)), result), fetched))
+        if !run {
+            return Ok(((super::Change::Unchanged(Some(m.record)), result), fetched));
+        }
+        let done = self.run_arrived(*m, true).await;
+        if let Some(f) = &mut fetched {
+            f.total_ms = started.elapsed().as_millis() as u64;
+        }
+        Ok((done, fetched))
+    }
+
+    /// Takes back the copy kept here when the machine was released, when it's exactly what the
+    /// prepare asks for: the same generation and snapshot, the same shape, its volumes still
+    /// that snapshot with nothing written since, sealed under the account key that came for it,
+    /// and still kept (the chunk cache didn't drop it first). Nothing is fetched or moved: its
+    /// volumes are served and mounted as they were, and its record becomes the machine's again.
+    async fn take_back(
+        &self,
+        command: &str,
+        p: &Stored,
+        at: &SnapshotRef,
+        asked: &Ask<'_>,
+    ) -> anyhow::Result<TakeBack> {
+        let spec = asked.spec;
+        let Some(from) = asked.from else {
+            return Ok(TakeBack::No("not from a snapshot"));
+        };
+        if asked.incoming.is_some() || asked.arrive.is_incoming() {
+            return Ok(TakeBack::No("a move or a restore, not a wake"));
+        }
+        if spec.generation != p.spec.generation {
+            return Ok(TakeBack::No("another generation"));
+        }
+        let (Ok(want), Ok(kept)) = (
+            crate::storage::lazy::root_at(from),
+            crate::storage::lazy::root_at(at),
+        ) else {
+            return Ok(TakeBack::No("a snapshot that isn't a chunk store location"));
+        };
+        if want != kept {
+            return Ok(TakeBack::No("another snapshot"));
+        }
+        if spec.size != p.spec.size || spec.tier != p.spec.tier || spec.image != p.spec.image {
+            return Ok(TakeBack::No("another shape"));
+        }
+        // Asleep needs the memory it rested with; a copy that rested stopped has none.
+        if asked.arrive == Arrival::Sleeping && p.record.state != MachineState::Sleeping {
+            return Ok(TakeBack::No("it rested stopped"));
+        }
+        let Some(disks) = self.storage.disks(&spec.id) else {
+            return Ok(TakeBack::No("its volumes aren't served"));
+        };
+        if disks.root_at() != Some(want) || disks.generation() != spec.generation || disks.dirty() {
+            return Ok(TakeBack::No("its volumes changed since it was kept"));
+        }
+        let key = match self.key_for(spec) {
+            Ok(Some(key)) => key,
+            Ok(None) => return Ok(TakeBack::No("no lazy volumes")),
+            Err(e) => return Ok(TakeBack::Refused((Change::Unchanged(None), Err(e)))),
+        };
+        if disks.domain() != key.domain || !disks.sealed_with(&key.chunks()) {
+            return Ok(TakeBack::No("another account's key"));
+        }
+        if let Some(refused) = self.admit(spec).await {
+            return Ok(TakeBack::Refused(refused));
+        }
+        // Whoever takes it from the cache owns it: dropped first, it's erased instead.
+        if !self.storage.unpark(&spec.id) {
+            return Ok(TakeBack::No("the cache dropped it"));
+        }
+        let mut m = p.clone();
+        m.spec = spec.clone();
+        m.record.generation = spec.generation;
+        m.record.error = None;
+        let result = async {
+            self.open_disks(&m)
+                .await
+                .map_err(|e| RuntimeError::new(e.code, e.message))?;
+            if asked.arrive == Arrival::Stopped && m.record.state == MachineState::Sleeping {
+                self.runtime.drop_checkpoint(m.machine()).await?;
+            }
+            Ok::<(), RuntimeError>(())
+        }
+        .await;
+        if let Err(e) = result {
+            warn!(machine = %spec.id, error = %e, "taking back a kept copy");
+            return Ok(TakeBack::No("its volumes couldn't be served"));
+        }
+        m.record.state = asked.arrive.state();
+        m.record.last_cause = Some(Cause::Command {
+            command: command.to_string(),
+        });
+        {
+            let mut shared = self.shared();
+            let tx = shared.store.transaction()?;
+            tx.unpark(&spec.id)?;
+            tx.put(&mut m)?;
+            tx.commit()?;
+        }
+        let kept = Kept {
+            seq: self.shared().store.kept(&spec.id)?.seq.max(from.seq),
+            newest: Some(from.seq),
+            generation: spec.generation,
+            resting_seq: Some(m.record.seq),
+        };
+        self.shared().store.set_kept(&spec.id, &kept)?;
+        let (first_cached, first_chunks) = disks.first_warmth();
+        info!(machine = %spec.id, snapshot = from.seq, "taken back in place: its copy was kept here");
+        Ok(TakeBack::Taken(
+            Box::new(m),
+            FetchReport {
+                stored_bytes: disks.stored_bytes(),
+                first_chunks,
+                first_cached,
+                kept: true,
+                ..FetchReport::default()
+            },
+        ))
+    }
+
+    /// A machine back from object storage (or taken back in place), as it rested; with `run`
+    /// woken (asleep) or started (stopped). Once it's here the answer is `ok` whatever running
+    /// it did: its record says.
+    async fn run_arrived(&self, m: Stored, run: bool) -> Done {
+        if !run {
+            return (Change::Put(Box::new(m)), Ok(()));
+        }
+        let (change, result) = match m.record.state {
+            MachineState::Sleeping => self.wake(m).await,
+            _ => self.start(m, None).await,
+        };
+        if let Err(e) = &result {
+            warn!(code = ?e.code, error = %e.message, "a machine back here didn't run");
+        }
+        match change {
+            Change::Put(_) | Change::Unchanged(Some(_)) => (change, Ok(())),
+            _ => (change, result),
+        }
     }
 
     /// A machine received from object storage, left as it rested: its volumes served, and a

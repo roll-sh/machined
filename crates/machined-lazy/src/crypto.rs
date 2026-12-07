@@ -67,6 +67,17 @@ impl DomainKey {
         }
     }
 
+    /// Whether `other` is the same key (compared by what each makes of one fixed label, in
+    /// constant time; neither key is exposed).
+    pub fn same(&self, other: &DomainKey) -> bool {
+        const LABEL: &[u8] = b"roll lazy store v1: same key";
+        let (a, b) = (self.id(LABEL), other.id(LABEL));
+        a.0.iter()
+            .zip(b.0.iter())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+    }
+
     pub fn id(&self, plaintext: &[u8]) -> BlobId {
         let tag = hmac::sign(&self.id, plaintext);
         let mut id = [0u8; 32];

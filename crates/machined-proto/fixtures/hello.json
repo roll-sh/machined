@@ -1,6 +1,6 @@
 {
   "type": "hello",
-  "protocol": 2,
+  "protocol": 3,
   "host_id": "h_1",
   "incarnation": "5f0e3c8a9b7d4e21a6c3f08d2b9e7a14",
   "draining": false,

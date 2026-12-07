@@ -1,0 +1,7 @@
+{
+  "type": "command",
+  "id": "c_12",
+  "op": "forget",
+  "machine": "m_0123456789abcdefghijklmnop",
+  "seq": 43
+}

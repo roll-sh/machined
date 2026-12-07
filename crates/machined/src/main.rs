@@ -175,6 +175,10 @@ struct RunArgs {
     /// Plaintext chunks kept in memory for reads, MiB.
     #[arg(long, default_value_t = 256)]
     plain_cache_mib: u64,
+    /// Copies of released machines kept here at most, so a wake back here takes one in place
+    /// (docs/lazy.md, "A released machine's copy"). 0: a release erases the copy.
+    #[arg(long, default_value_t = machined::config::PARKED_MAX)]
+    parked_max: usize,
     /// Tests only: the initial network namespace (`/proc/1/ns/net`), when machined runs in
     /// another. NBD's netlink family is only there.
     #[arg(long, hide = true)]
@@ -388,6 +392,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         (args.writeback_secs > 0).then(|| std::time::Duration::from_secs(args.writeback_secs));
     config.move_dir = args.move_dir.clone();
     config.imds_url = args.aws.then(|| args.imds_url.clone());
+    config.parked_max = args.parked_max;
     machined::config::set_cgroup_parent(&args.cgroup_parent);
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("creating {}", config.data_dir.display()))?;
