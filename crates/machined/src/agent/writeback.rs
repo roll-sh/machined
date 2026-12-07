@@ -6,8 +6,9 @@
 //! crash or a refusal at any step leaves them where they were, for the next round.
 //!
 //! A machine coming to rest (asleep, stopped) gets a snapshot that says so (`resting_seq`)
-//! even with nothing new in it: that snapshot holds it whole, so the control plane may evict
-//! it here once it verified it (docs/cache.md in the machines repo). Nothing holds a
+//! even with nothing new in it: that snapshot holds it whole, so once the control plane verified
+//! it, it releases the machine from this host to rest in object storage (docs/cache.md in the
+//! machines repo). Nothing holds a
 //! machine's lock: freezing its volumes is instant, and whether it rested is read before and
 //! after (a command that ran in between makes the claim moot).
 //!
@@ -86,7 +87,7 @@ impl<R: Runtime> Agent<R> {
     }
 
     /// Machines with something to write back: changed volumes, or resting without a snapshot
-    /// that says so. Never one being evicted, nor one that isn't this host's to write (arriving
+    /// that says so. Never one being released, nor one that isn't this host's to write (arriving
     /// in a move, or moved away). Skips those backing off, unless the host is leaving.
     fn due(
         &self,
@@ -101,7 +102,7 @@ impl<R: Runtime> Agent<R> {
                 continue;
             };
             if matches!(m.record.state, MachineState::Incoming | MachineState::Moved)
-                || shared.store.evicting(&m.spec.id)?.is_some()
+                || shared.store.releasing(&m.spec.id)?.is_some()
             {
                 continue;
             }
@@ -138,7 +139,7 @@ impl<R: Runtime> Agent<R> {
         if self
             .shared()
             .store
-            .evicting(id)
+            .releasing(id)
             .map_err(|e| e.to_string())?
             .is_some()
         {

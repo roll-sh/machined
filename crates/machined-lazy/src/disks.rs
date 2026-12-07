@@ -47,6 +47,9 @@ const SEAL_AT_ONCE: usize = 8;
 const META_MAX: usize = 64 << 20;
 /// How long a wake's working set is recorded.
 pub const HOT_WINDOW: Duration = Duration::from_secs(60);
+/// Volumes a wake fetches whole in the background after its working set: the memory checkpoint,
+/// which a restore reads all of.
+pub const WAKE_FIRST: &[&str] = &["ckpt"];
 /// Past this many packs a root reaches, a write-back repacks: the live blobs of the packs
 /// holding the least of them are copied into its own pack, so a machine that wrote a little at
 /// a time for days doesn't need thousands of packs (each a `GET` on a cold read, and a row
@@ -497,9 +500,9 @@ impl Disks {
         self.ctx.recorder.finish();
     }
 
-    /// Fetches into the host's cache, in the background lane: the snapshot's working set first
-    /// (in the order it was read), then `volumes` whole (every stored chunk).
-    pub async fn prefetch(&self, volumes: &[&str]) -> Prefetched {
+    /// The snapshot's working set (in the order it was read), then `volumes` whole (every
+    /// stored chunk).
+    fn blobs_first(&self, volumes: &[&str]) -> Vec<BlobRef> {
         let hot = self
             .view
             .lock()
@@ -517,15 +520,30 @@ impl Disks {
                 blobs.extend(v.all_blobs());
             }
         }
+        blobs
+    }
+
+    /// Fetches into the host's cache, in the background lane: the snapshot's working set first
+    /// (in the order it was read), then `volumes` whole (every stored chunk).
+    pub async fn prefetch(&self, volumes: &[&str]) -> Prefetched {
+        let blobs = self.blobs_first(volumes);
         self.store
             .fetcher
             .prefetch(&self.ctx.domain, &self.ctx.machine, &blobs)
             .await
     }
 
-    /// How much of the snapshot is in this host's cache: (blobs here, blobs).
-    pub fn warmth(&self) -> (u64, u64) {
-        let ids = self.volumes.iter().flat_map(|v| v.ids());
+    /// How much of what a wake reads first (its working set and [`WAKE_FIRST`]) is in this
+    /// host's cache already: (chunks here, chunks). Counted when a snapshot is adopted, it says
+    /// whether the wake found its host's cache warm (the host it last rested on) or cold.
+    pub fn first_warmth(&self) -> (u64, u64) {
+        let mut seen = std::collections::HashSet::new();
+        let ids = self
+            .blobs_first(WAKE_FIRST)
+            .into_iter()
+            .map(|b| b.id)
+            .filter(|id| seen.insert(*id))
+            .collect::<Vec<_>>();
         self.store.cache().holds(&self.ctx.domain, ids)
     }
 

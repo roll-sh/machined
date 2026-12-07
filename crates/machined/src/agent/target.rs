@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use machined_proto::{
-    Arrival, Cause, ErrorCode, FetchReport, IncomingMove, MachineSpec, MachineState, Prefetch,
-    Secret, SnapshotRef,
+    Arrival, Cause, ErrorCode, FetchReport, IncomingMove, MachineSpec, MachineState, Secret,
+    SnapshotRef,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -24,6 +24,7 @@ use crate::moves::wire::{self, Control, Frame};
 use crate::moves::{self, Sessions, Stream};
 use crate::runtime::{Runtime, RuntimeError};
 use crate::storage::{BoxFuture, safe_name};
+use machined_lazy::disks::WAKE_FIRST;
 use crate::store::{Kept, Stored};
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
@@ -47,7 +48,6 @@ impl<R: Runtime> Agent<R> {
         from: Option<SnapshotRef>,
         incoming: Option<IncomingMove>,
         arrive: Arrival,
-        prefetch: Prefetch,
     ) -> anyhow::Result<(Done, Option<FetchReport>)> {
         let started = Instant::now();
         let held = self.shared().store.machine(&spec.id)?;
@@ -56,12 +56,12 @@ impl<R: Runtime> Agent<R> {
                 return Ok((stale(m, spec.generation), None));
             }
             if spec.generation == m.spec.generation
-                && self.shared().store.evicting(&m.spec.id)?.is_some()
+                && self.shared().store.releasing(&m.spec.id)?.is_some()
             {
                 return Ok((
                     refuse(
                         ErrorCode::InvalidState,
-                        format!("{} is being evicted here; finish that first", m.spec.id),
+                        format!("{} is being released here; finish that first", m.spec.id),
                     ),
                     None,
                 ));
@@ -90,7 +90,7 @@ impl<R: Runtime> Agent<R> {
             return Ok((
                 refuse(
                     ErrorCode::InvalidSpec,
-                    "a cold machine comes back only from its snapshot, never in a move",
+                    "a resting machine comes back only from its snapshot, never in a move",
                 ),
                 None,
             ));
@@ -123,13 +123,7 @@ impl<R: Runtime> Agent<R> {
         }
         let mut fetched = FetchReport::default();
         let mut result = self
-            .receive_machine(
-                &m,
-                from.as_ref(),
-                incoming.is_some(),
-                prefetch,
-                &mut fetched,
-            )
+            .receive_machine(&m, from.as_ref(), incoming.is_some(), &mut fetched)
             .await;
         if result.is_ok() && !arrive.is_incoming() {
             result = self.rest(&m, arrive).await;
@@ -154,7 +148,7 @@ impl<R: Runtime> Agent<R> {
             return Ok((done, fetched));
         }
         // Back from object storage: the snapshot it came from holds it as it is now, so it can
-        // be evicted again without a write-back.
+        // be released again without a write-back.
         let (super::Change::Put(mut m), result) = done else {
             return Ok((done, fetched));
         };
@@ -199,14 +193,13 @@ impl<R: Runtime> Agent<R> {
 
     /// The machine's volumes from its snapshot (or new, empty ones for a restore of a machine
     /// that has none), and what the runtime needs to start it. Adopting fetches only the
-    /// snapshot's root and index pages; its working set and memory checkpoint (`prefetch: all`:
-    /// everything) follow in the background, while demand reads go first.
+    /// snapshot's root and index pages; its working set and memory checkpoint follow in the
+    /// background, while demand reads go first.
     async fn receive_machine(
         &self,
         m: &Stored,
         from: Option<&SnapshotRef>,
         moving: bool,
-        prefetch: Prefetch,
         fetched: &mut FetchReport,
     ) -> Result<(), RuntimeError> {
         let id = m.spec.id.as_str();
@@ -224,19 +217,17 @@ impl<R: Runtime> Agent<R> {
                 fetched.objects = u32::try_from(adopted.gets).unwrap_or(u32::MAX);
                 fetched.bytes = adopted.bytes;
                 fetched.stored_bytes = adopted.stored_bytes;
+                fetched.first_chunks = adopted.first_chunks;
+                fetched.first_cached = adopted.first_cached;
                 fetched.fetch_ms = adopted.ms;
                 self.shared()
                     .store
                     .seq_at_least(id, at.seq)
                     .map_err(|e| RuntimeError::internal(e.to_string()))?;
                 if let Some(disks) = self.storage.disks(id) {
-                    let volumes: &'static [&'static str] = match prefetch {
-                        Prefetch::WorkingSet => &["ckpt"],
-                        Prefetch::All => &["ckpt", "home", "upper", "swap"],
-                    };
                     let id = id.to_string();
                     tokio::spawn(async move {
-                        let done = disks.prefetch(volumes).await;
+                        let done = disks.prefetch(WAKE_FIRST).await;
                         debug!(machine = %id, ?done, "prefetched");
                     });
                 }

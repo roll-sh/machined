@@ -326,12 +326,11 @@ fn the_wire_matches_the_fixtures() {
                     token_sha256: "ef".repeat(32),
                 }),
                 arrive: Arrival::Incoming,
-                prefetch: Prefetch::WorkingSet,
             },
         }),
     );
     check(
-        "command_prepare_cold",
+        "command_prepare_resting",
         ServerMessage::Command(Command {
             id: "c_9".into(),
             kind: CommandKind::Prepare {
@@ -345,15 +344,14 @@ fn the_wire_matches_the_fixtures() {
                 }),
                 incoming_move: None,
                 arrive: Arrival::Sleeping,
-                prefetch: Prefetch::All,
             },
         }),
     );
     check(
-        "command_evict",
+        "command_release",
         ServerMessage::Command(Command {
             id: "c_10".into(),
-            kind: CommandKind::Evict {
+            kind: CommandKind::Release {
                 machine: "m_0123456789abcdefghijklmnop".into(),
                 seq: 44,
             },
@@ -374,6 +372,8 @@ fn the_wire_matches_the_fixtures() {
                 objects: 3,
                 bytes: 96 << 10,
                 stored_bytes: 6 << 30,
+                first_chunks: 410,
+                first_cached: 388,
                 fetch_ms: 140,
                 total_ms: 610,
             }),

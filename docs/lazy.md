@@ -205,14 +205,16 @@ keyed by account and blob id: one account's machines share chunks, no two accoun
   lane is never fetched twice: a demand read joins the range bringing it. A read that misses
   also fetches the next 8 chunks behind it.
 - **The working set.** For 60 s after a wake (or a boot) the volumes record which chunks were
-  read first, in order. The next snapshot carries them, and the next wake prefetches them first,
-  then the memory checkpoint (`prefetch: working_set`, the default) or the whole snapshot
-  (`prefetch: all`: a host warmed ahead of a wake).
+  read first, in order. The next snapshot carries them, and every adoption fetches them first,
+  then the memory checkpoint, in the background (`disks::WAKE_FIRST`); the rest comes as it's
+  read. Nothing ever downloads a whole snapshot first. The prepare's `fetched` report says how
+  many of those chunks the host's cache already held (`first_chunks`, `first_cached`), counted
+  before anything is fetched.
 - **The control plane's prefetch callers** (machines repo, docs/cache.md, "Prefetching"):
   `POST /v1/machines/{id}/prefetch {at?}` (for whatever sees a wake coming: the dashboard
   opening a machine, an edge holding a request, a scheduler) and daily wake patterns send a
-  cold machine's `prepare {prefetch: all}` to the host it will wake on, ahead of the wake. A
-  warm machine isn't prefetched: a `prepare` at its own generation is a no-op.
+  released machine's `prepare` to the host it will wake on, ahead of the wake. A bound machine
+  isn't prefetched: a `prepare` at its own generation is a no-op.
 
 ## Moves and host loss
 
@@ -223,10 +225,11 @@ keyed by account and blob id: one account's machines share chunks, no two accoun
   measurements are below.
 - **A host lost** is a wake elsewhere from the machine's last kept snapshot: `prepare {from}`
   with `arrive: sleeping | stopped`. What it loses is the write-back window above.
-- **Evicting** a resting machine from a host needs a snapshot taken while it rested
-  (`resting_seq`) that the control plane verified (a `HEAD` of every pack its root reads);
-  machined erases nothing a later write could have changed (it takes the machine's write-back
-  lock and refuses with dirty bytes).
+- **Releasing** a resting machine (`release {machine, seq}`: it then rests in object storage,
+  bound to no host) needs a snapshot taken while it rested (`resting_seq`) that the control
+  plane verified (a `HEAD` of every pack its root reads); machined erases nothing a later write
+  could have changed (it takes the machine's write-back lock and refuses with dirty bytes). Its
+  chunks stay in this host's cache, so a wake adopted back here reads them from disk.
 
 ## Garbage collection (machines repo, docs/cache.md)
 

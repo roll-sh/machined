@@ -675,6 +675,7 @@ async fn a_wake_records_its_working_set_and_the_next_wake_prefetches_it_first() 
     )
     .await
     .unwrap();
+    assert_eq!(f.first_warmth(), (0, 3), "a new host's cache holds none of it");
     let got = f.prefetch(&[]).await;
     assert_eq!(got.blobs, 3);
     let gets = bucket.gets.load(Ordering::Relaxed);
@@ -684,5 +685,19 @@ async fn a_wake_records_its_working_set_and_the_next_wake_prefetches_it_first() 
         gets,
         "prefetched, so no fetch"
     );
-    assert_eq!(f.warmth().0, 3);
+    assert_eq!(f.first_warmth(), (3, 3));
+
+    // Back on the host it last ran on: its cache still holds what it read first.
+    let again = Disks::adopt(
+        b.store.clone(),
+        "m_1",
+        4,
+        "d_one",
+        k.clone(),
+        &b.dir.path().join("again"),
+        at,
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.first_warmth(), (3, 3));
 }

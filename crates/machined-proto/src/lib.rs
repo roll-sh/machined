@@ -469,7 +469,7 @@ pub struct PackObject {
     pub bytes: u64,
     /// SHA-256 (lowercase hex) of its bytes. The presigned `PUT` signs it as
     /// `x-amz-checksum-sha256`, so object storage refuses other bytes and keeps the checksum
-    /// for a later `HEAD` to check (what an eviction's verification reads).
+    /// for a later `HEAD` to check (what a release's verification reads).
     pub sha256: String,
 }
 
@@ -501,7 +501,7 @@ pub struct Snapshot {
     pub stored_bytes: u64,
     /// Set when the machine was asleep or stopped as the snapshot was taken: its record's `seq`
     /// then. While its record still has that `seq`, the snapshot holds the machine whole (its
-    /// disks, and a sleeping one's memory checkpoint): what an [`CommandKind::Evict`] needs.
+    /// disks, and a sleeping one's memory checkpoint): what a [`CommandKind::Release`] needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resting_seq: Option<u64>,
 }
@@ -637,12 +637,12 @@ pub enum CommandKind {
     /// generation it replaces what's held.
     ///
     /// Adopting fetches only the snapshot's root and index pages: chunks come from object
-    /// storage as they're read, the machine's working set (what its last wake read first) and
-    /// its memory checkpoint in the background, and everything else too with `prefetch: all`.
-    /// A cold machine coming back from object storage (a wake, or a prefetch that doesn't start
-    /// it) arrives as it rested (`arrive`): `sleeping`, its memory checkpoint in its volumes so
-    /// a `wake` restores it, or `stopped` (any checkpoint dropped). The reply's `fetched` says
-    /// how it went.
+    /// storage (or this host's chunk cache) as they're read, and the machine's working set (what
+    /// its last wake read first) and its memory checkpoint in the background, ahead of the rest.
+    /// A machine resting in object storage, bound to no host (a wake, or a prefetch ahead of
+    /// one), arrives as it rested (`arrive`): `sleeping`, its memory checkpoint in its volumes
+    /// so a `wake` restores it, or `stopped` (any checkpoint dropped). The reply's `fetched`
+    /// says how it went.
     Prepare {
         spec: Box<MachineSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -651,8 +651,6 @@ pub enum CommandKind {
         incoming_move: Option<IncomingMove>,
         #[serde(default, skip_serializing_if = "Arrival::is_incoming")]
         arrive: Arrival,
-        #[serde(default, skip_serializing_if = "Prefetch::is_working_set")]
-        prefetch: Prefetch,
     },
     /// Move a running, sleeping or stopped machine to `target` (the source's side; the target
     /// got a `prepare` first): send disk increments while it runs, a memory base (shared tier),
@@ -669,17 +667,19 @@ pub enum CommandKind {
     /// Cancel a move. A target discards what it received; a source whose machine is `moved`
     /// resumes it (from the cut-over checkpoint, or a cold boot). Anywhere else it's a no-op.
     Abort { machine: MachineId },
-    /// Drop the host's copy of a sleeping or stopped machine (docs/cache.md in the machines
-    /// repo): its volumes and files go, and it lives on only in object storage ("cold"); its
-    /// chunks stay in the host's cache until the cache needs the room. Only when its newest
+    /// Let go of a sleeping or stopped machine (docs/cache.md in the machines repo): once its
+    /// kept snapshot holds it whole it rests in object storage, bound to no host, and its next
+    /// wake adopts that snapshot wherever there's room (here first). Its volumes and files go;
+    /// its chunks stay in the host's cache until the cache needs the room. Only when its newest
     /// snapshot is `seq` and holds it as it is now (that snapshot's `resting_seq` is its
-    /// record's `seq`); the control plane sends it only after it verified every pack of that
-    /// snapshot in object storage. The host marks the machine as being evicted (durably)
-    /// before it erases anything, and refuses anything but `evict`, `delete` and a newer
-    /// `prepare` for it from then, so a crash at any step leaves it wakeable from that
-    /// snapshot. Answers `ok` without a record; an unknown id succeeds. A machine in any other
-    /// state, or whose snapshot isn't current, is `invalid_state` and nothing is touched.
-    Evict { machine: MachineId, seq: u64 },
+    /// record's `seq`) and nothing is written since; the control plane sends it only after it
+    /// verified every pack of that snapshot in object storage. The host marks the machine as
+    /// being released (durably) before it erases anything, and refuses anything but `release`,
+    /// `delete` and a newer `prepare` for it from then, so a crash at any step leaves it
+    /// wakeable from that snapshot. Answers `ok` without a record; an unknown id succeeds. A
+    /// machine in any other state, or whose snapshot isn't current, is `invalid_state` and
+    /// nothing is touched.
+    Release { machine: MachineId, seq: u64 },
     /// Change the machine's memory. A running machine only grows, and at once: a shared
     /// machine's limit rises; a VM's memory is plugged in live (virtio-mem) up to four times
     /// what it last cold-booted with (past that it's `invalid_state`: stop it, resize, start).
@@ -717,23 +717,6 @@ impl Arrival {
     }
 }
 
-/// What a `prepare` fetches in the background once its volumes are adopted.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Prefetch {
-    /// The working set its last wake read first, and its memory checkpoint.
-    #[default]
-    WorkingSet,
-    /// Those first, then every chunk of the snapshot (a host warmed ahead of a wake).
-    All,
-}
-
-impl Prefetch {
-    pub fn is_working_set(&self) -> bool {
-        *self == Prefetch::WorkingSet
-    }
-}
-
 /// How a `prepare` adopted a snapshot from object storage. The reply comes once the machine
 /// can start: the rest of its chunks come as they're read, or in the background.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -741,9 +724,17 @@ pub struct FetchReport {
     /// `GET`s the adoption made (the root and the index pages).
     pub objects: u32,
     pub bytes: u64,
-    /// Bytes of chunks the snapshot holds; what a whole fetch would have taken.
+    /// Bytes of chunks the snapshot holds.
     #[serde(default)]
     pub stored_bytes: u64,
+    /// Chunks a wake reads first: the working set its last wake read first, and its memory
+    /// checkpoint.
+    #[serde(default)]
+    pub first_chunks: u64,
+    /// Of those, how many this host's chunk cache held when it adopted the snapshot: a wake on
+    /// the host it last rested on finds most of them here.
+    #[serde(default)]
+    pub first_cached: u64,
     /// From the first `GET` to the volumes ready.
     pub fetch_ms: u64,
     /// The whole `prepare`: the image, the adoption, the network.
@@ -781,7 +772,7 @@ impl CommandKind {
             | CommandKind::Delete { machine }
             | CommandKind::SendTo { machine, .. }
             | CommandKind::Abort { machine }
-            | CommandKind::Evict { machine, .. }
+            | CommandKind::Release { machine, .. }
             | CommandKind::Resize { machine, .. } => machine,
             CommandKind::Prepare { spec, .. } => &spec.id,
         }

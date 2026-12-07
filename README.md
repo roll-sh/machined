@@ -280,23 +280,25 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
   count clean; a pack it says is `gone` is forgotten and its chunks written again. Failures
   back off; it never blocks a machine. A sleeping or stopped machine is snapshotted once each
   time its record changes, its checkpoint with it: a *resting* snapshot (`resting_seq`, the
-  record it holds whole), which is what lets the control plane evict it. Usage carries each
+  record it holds whole), which is what lets the control plane release it. Usage carries each
   machine's `snapshot_seq` and `dirty_bytes`.
 - **The disk is a cache** (the control plane's docs/cache.md). The chunk cache drops its least
   recently used chunks past `cache_limits` (70 % of the pool by default, down to 65 %; the
   control plane sends both after every `hello`), counting what isn't cache first; usage carries
-  its bytes, hits and misses. `evict {machine, seq}` erases a sleeping or stopped machine here
-  once its resting snapshot is verified in object storage: only if this host's kept snapshot is
-  still `seq`, at its generation, with the record it was taken of and nothing written since
-  (else `invalid_state`, and it stays). The machine is marked `evicting` durably before
-  anything is erased; from then every command but `evict` and `delete` is refused, and a crash
-  mid-erase is finished by the same command resent. Its keys go with it. A machine comes back
-  with `prepare {from, arrive: sleeping | stopped}`: the host adopts snapshot `from` (its root
-  and index pages, a few KiB) and the machine is ready; chunks come as they're read, its
-  working set (what its last wake read first) and memory checkpoint first in the background,
-  every chunk with `prefetch: all`. gVisor restores while memory loads (`runsc restore
-  --background`). The reply carries a `fetched` report (`GET`s, bytes, the snapshot's stored
-  bytes, fetch and total ms).
+  its bytes, hits and misses. A resting machine is bound to no host: `release {machine, seq}`
+  lets a sleeping or stopped machine go once its resting snapshot is verified in object storage,
+  only if this host's kept snapshot is still `seq`, at its generation, with the record it was
+  taken of and nothing written since (else `invalid_state`, and it stays). The machine is marked
+  `releasing` durably before anything is erased; from then every command but `release`, `delete`
+  and a `prepare` at a newer generation is refused, and a crash mid-erase is finished by the
+  same command resent. Its keys go with it; its chunks stay in the cache. A machine comes back,
+  on this host or any other, with `prepare {from, arrive: sleeping | stopped}`: the host adopts
+  snapshot `from` (its root and index pages, a few KiB) and the machine is ready; chunks come as
+  they're read, from the cache when it holds them, its working set (what its last wake read
+  first) and memory checkpoint first in the background. gVisor restores while memory loads
+  (`runsc restore --background`). The reply carries a `fetched` report (`GET`s, bytes, the
+  snapshot's stored bytes, fetch and total ms, and how many of the chunks its wake reads first
+  the cache held).
 - **Quiet.** Usage says `quiet` when a machine used under 2% of a vCPU and moved no bytes on
   any flow but its long-lived idle ones (conntrack, `nf_conntrack_acct`) over 30 s. A
   cut-over waits for the same test over 100 ms (a gap).

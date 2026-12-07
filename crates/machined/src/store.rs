@@ -87,7 +87,7 @@ impl Store {
                  machine TEXT PRIMARY KEY,
                  was TEXT NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS evicting (
+             CREATE TABLE IF NOT EXISTS releasing (
                  machine TEXT PRIMARY KEY,
                  seq INTEGER NOT NULL
              );
@@ -235,24 +235,24 @@ impl Store {
         Ok(())
     }
 
-    /// Marks the machine as being evicted down to replica `seq`, before anything of it is
+    /// Marks the machine as being released down to snapshot `seq`, before anything of it is
     /// erased: from then it only lives in object storage, and nothing but finishing the
-    /// eviction (or a delete, or a newer placement) touches it here.
-    pub fn set_evicting(&self, machine: &str, seq: u64) -> anyhow::Result<()> {
+    /// release (or a delete, or a newer placement) touches it here.
+    pub fn set_releasing(&self, machine: &str, seq: u64) -> anyhow::Result<()> {
         self.conn.execute(
-            "INSERT INTO evicting (machine, seq) VALUES (?1, ?2)
+            "INSERT INTO releasing (machine, seq) VALUES (?1, ?2)
              ON CONFLICT (machine) DO UPDATE SET seq = excluded.seq",
             params![machine, seq as i64],
         )?;
         Ok(())
     }
 
-    /// The replica `seq` the machine is being evicted down to, when it is.
-    pub fn evicting(&self, machine: &str) -> anyhow::Result<Option<u64>> {
+    /// The snapshot `seq` the machine is being released down to, when it is.
+    pub fn releasing(&self, machine: &str) -> anyhow::Result<Option<u64>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT seq FROM evicting WHERE machine = ?1",
+                "SELECT seq FROM releasing WHERE machine = ?1",
                 [machine],
                 |r| r.get::<_, i64>(0),
             )
@@ -306,7 +306,7 @@ impl Txn<'_> {
         self.tx
             .execute("DELETE FROM moved WHERE machine = ?1", [id])?;
         self.tx
-            .execute("DELETE FROM evicting WHERE machine = ?1", [id])?;
+            .execute("DELETE FROM releasing WHERE machine = ?1", [id])?;
         Ok(())
     }
 

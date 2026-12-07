@@ -156,7 +156,7 @@ struct RunArgs {
     vm_init: PathBuf,
     /// Machines' disks are lazy volumes (docs/lazy.md): served from encrypted chunks in object
     /// storage, fetched as they're read, written back every `--writeback-secs`. The host then
-    /// takes part in moves, cold wakes and evictions.
+    /// takes part in moves, and in wakes and restores from object storage.
     #[arg(long, env = "MACHINED_LAZY_VOLUMES")]
     lazy_volumes: bool,
     /// With lazy volumes: keep each machine's own data here (what it wrote since its last

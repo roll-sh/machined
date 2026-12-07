@@ -3,7 +3,8 @@
 //! (`/dev/nbdN`, served by this process), checkpointed to a second lazy volume, written back
 //! to an S3 bucket, then woken on "another host" (a fresh cache and directory) fetching through
 //! a shaped link (`tc netem` on the bucket's side: bandwidth and latency like OVH to R2), and
-//! asked to answer.
+//! asked to answer. Then released and woken again on the host it last ran on, whose chunk cache
+//! still holds what it read.
 //!
 //! Run by `scripts/e2e-lazy.sh` (Linux, privileged: NBD, ext4, runsc). Arguments: a work dir,
 //! the bucket's direct URL (populating isn't what's measured), its shaped URL, the agent's
@@ -389,7 +390,8 @@ while True:
         fetched_total: u64,
     }
 
-    /// Wakes the machine of `at` on a fresh host: adopt, attach, mount, restore, ask.
+    /// Wakes the machine of `at` on `h` (a fresh host, or the one it was released from): adopt,
+    /// attach, mount, restore, ask. What it fetched counts from here.
     async fn cold_wake(
         h: &Host,
         at: RootAt,
@@ -398,6 +400,7 @@ while True:
         id: &str,
         record: bool,
     ) -> (Wake, Disks, Mounted) {
+        let before = h.store.fetcher.stats();
         let t0 = Instant::now();
         let d = Disks::adopt(
             h.store.clone(),
@@ -483,11 +486,13 @@ while True:
         ask(id);
         let answer_ms = t0.elapsed().as_millis() as u64;
         let stats = h.store.fetcher.stats();
-        let fetched_at_answer = stats.bytes;
-        let gets_at_answer = stats.demand_gets + stats.background_gets;
+        let fetched_at_answer = stats.bytes - before.bytes;
+        let gets_at_answer = stats.demand_gets + stats.background_gets
+            - before.demand_gets
+            - before.background_gets;
         let warm_answer_ms = ask(id).as_millis() as u64;
         let (_, memory_loaded_ms) = prefetch.await.unwrap();
-        let fetched_total = h.store.fetcher.stats().bytes;
+        let fetched_total = h.store.fetcher.stats().bytes - before.bytes;
         let d = Arc::try_unwrap(d).ok().expect("the prefetch is done");
         (
             Wake {
@@ -630,12 +635,22 @@ while True:
             let c = host(&work, "c", &shaped, chunk);
             let (w, d, m) = cold_wake(&c, at2, &key, &rootfs, &id, false).await;
             print_wake("cold+working_set", gb, &w);
+            // It sleeps again and is released: its copy erased, its chunks left in C's cache.
+            checkpoint(&c, &id);
+            c.detach(m).await;
+            let (at3, _, _) = write_back(&c, &d).await;
+            drop(d);
+            let _ = std::fs::remove_dir_all(c.dir.join("m").join(&id));
+
+            // Host C again: its wake adopts it where it last rested.
+            let (w, d, m) = cold_wake(&c, at3, &key, &rootfs, &id, false).await;
+            print_wake("released+last_host", gb, &w);
             let _ = runsc(&["kill", &id, "KILL"]);
             let _ = runsc(&["delete", "-force", &id]);
             c.detach(m).await;
             drop(d);
 
-            // What a whole fetch (today's cold wake) takes through the same link.
+            // What downloading everything first would take through the same link.
             let e = host(&work, "e", &shaped, chunk);
             let t = Instant::now();
             let d = Disks::adopt(

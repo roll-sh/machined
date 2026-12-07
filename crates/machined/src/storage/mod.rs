@@ -41,6 +41,9 @@ pub struct Adopted {
     pub gets: u64,
     pub bytes: u64,
     pub stored_bytes: u64,
+    /// Chunks a wake reads first, and how many of them this host's cache already held.
+    pub first_chunks: u64,
+    pub first_cached: u64,
     pub ms: u64,
 }
 

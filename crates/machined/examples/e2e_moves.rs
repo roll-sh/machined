@@ -843,7 +843,6 @@ impl Fleet {
                     token_sha256: hex::encode(Sha256::digest(token.as_bytes())),
                 }),
                 arrive: Default::default(),
-                prefetch: Default::default(),
             })
             .await?;
         if record.map(|r| r.state) != Some(MachineState::Incoming) {

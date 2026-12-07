@@ -44,7 +44,7 @@ pub(super) fn op_name(kind: &CommandKind) -> &'static str {
         CommandKind::SendTo { .. } => "send_to",
         CommandKind::Abort { .. } => "abort",
         CommandKind::Resize { .. } => "resize",
-        CommandKind::Evict { .. } => "evict",
+        CommandKind::Release { .. } => "release",
     }
 }
 
@@ -78,10 +78,9 @@ impl<R: Runtime> Agent<R> {
                 from,
                 incoming_move,
                 arrive,
-                prefetch,
             } => {
                 let (done, fetched) = self
-                    .prepare(command, *spec, from, incoming_move, arrive, prefetch)
+                    .prepare(command, *spec, from, incoming_move, arrive)
                     .await?;
                 return Ok(Ran {
                     done,
@@ -94,23 +93,23 @@ impl<R: Runtime> Agent<R> {
         let id = kind.machine().to_string();
         let Some(m) = self.shared().store.machine(&id)? else {
             return Ok(match kind {
-                // Gone already: an evicted machine's copy is erased, a deleted one's too.
+                // Gone already: a released machine's copy is erased, a deleted one's too.
                 CommandKind::Delete { .. }
                 | CommandKind::Abort { .. }
-                | CommandKind::Evict { .. } => (Change::Unchanged(None), Ok(())),
+                | CommandKind::Release { .. } => (Change::Unchanged(None), Ok(())),
                 _ => refuse(ErrorCode::NotFound, format!("no machine {id} on this host")),
             }
             .into());
         };
-        let evicting = self.shared().store.evicting(&id)?;
-        if let Some(seq) = evicting
-            && !matches!(kind, CommandKind::Evict { .. } | CommandKind::Delete { .. })
+        let releasing = self.shared().store.releasing(&id)?;
+        if let Some(seq) = releasing
+            && !matches!(kind, CommandKind::Release { .. } | CommandKind::Delete { .. })
         {
             return Ok(refuse(
                 ErrorCode::InvalidState,
                 format!(
-                    "{id} is being evicted: it lives in object storage from snapshot {seq}, and \
-                     only finishing the eviction touches it here"
+                    "{id} is being released: it lives in object storage from snapshot {seq}, and \
+                     only finishing the release touches it here"
                 ),
             )
             .into());
@@ -125,7 +124,7 @@ impl<R: Runtime> Agent<R> {
             CommandKind::Wake { .. } => self.wake(m).await.into(),
             CommandKind::Delete { .. } => self.delete(m).await.into(),
             CommandKind::Abort { .. } => self.abort(m).await.into(),
-            CommandKind::Evict { seq, .. } => self.evict(m, seq, evicting).await?.into(),
+            CommandKind::Release { seq, .. } => self.release(m, seq, releasing).await?.into(),
             CommandKind::Resize { memory_mb, .. } => self.resize(m, memory_mb).await.into(),
             CommandKind::SendTo {
                 target,
@@ -142,11 +141,12 @@ impl<R: Runtime> Agent<R> {
         })
     }
 
-    /// Drops the copy of a resting machine whose newest snapshot holds it as it is now
-    /// ([`CommandKind::Evict`]). The mark goes into the store before anything is erased, so a
-    /// crash part way leaves a machine that only the same eviction (resent by the control
+    /// Lets go of a resting machine whose newest snapshot holds it as it is now
+    /// ([`CommandKind::Release`]): it rests in object storage, bound to no host, and its chunks
+    /// stay in this host's cache. The mark goes into the store before anything is erased, so a
+    /// crash part way leaves a machine that only the same release (resent by the control
     /// plane) finishes; a mark already there skips the checks, which the first try passed.
-    async fn evict(&self, m: Stored, seq: u64, marked: Option<u64>) -> anyhow::Result<Done> {
+    async fn release(&self, m: Stored, seq: u64, marked: Option<u64>) -> anyhow::Result<Done> {
         let id = m.spec.id.clone();
         // A write-back in flight finishes first (its snapshot may be the one named), and none
         // starts while this runs.
@@ -156,7 +156,7 @@ impl<R: Runtime> Agent<R> {
             Some(at) if at != seq => {
                 return Ok(refuse(
                     ErrorCode::InvalidState,
-                    format!("{id} is being evicted down to snapshot {at}, not {seq}"),
+                    format!("{id} is being released down to snapshot {at}, not {seq}"),
                 ));
             }
             Some(_) => {}
@@ -165,7 +165,7 @@ impl<R: Runtime> Agent<R> {
                     m.record.state,
                     MachineState::Sleeping | MachineState::Stopped
                 ) {
-                    return Ok(invalid(&m, "evict"));
+                    return Ok(invalid(&m, "release"));
                 }
                 let kept = self.shared().store.kept(&id)?;
                 let newest = kept.newest.filter(|_| kept.generation == m.spec.generation);
@@ -189,16 +189,16 @@ impl<R: Runtime> Agent<R> {
                         ),
                     ));
                 }
-                self.shared().store.set_evicting(&id, seq)?;
+                self.shared().store.set_releasing(&id, seq)?;
             }
         }
         Ok(match self.erase(&m).await {
             Ok(()) => {
-                info!(machine = %id, snapshot = seq, "evicted: it lives in object storage now");
+                info!(machine = %id, snapshot = seq, "released: it rests in object storage now");
                 self.keys.forget(&id);
                 (Change::Removed(id), Ok(()))
             }
-            // The mark stays: the control plane sends the eviction again.
+            // The mark stays: the control plane sends the release again.
             Err(e) => (Change::Unchanged(Some(m.record)), Err(e.into())),
         })
     }

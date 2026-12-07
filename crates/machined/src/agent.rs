@@ -104,7 +104,7 @@ pub struct Agent<R> {
     watch: Mutex<quiet::Watch>,
     /// The chunk store's requests to the control plane.
     hub: Option<Arc<crate::packs::Hub>>,
-    /// One write-back at a time per machine; an eviction waits for the one in flight.
+    /// One write-back at a time per machine; a release waits for the one in flight.
     writing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Moves this host expects: machine → SHA-256 of the source's one-use token.
     incoming: Mutex<HashMap<String, String>>,
@@ -222,7 +222,7 @@ impl<R: Runtime> Agent<R> {
             if matches!(m.record.state, MachineState::Moved)
                 || self.storage.disks(id).is_some()
                 || self.keys.get(id, m.spec.generation).is_none()
-                || self.shared().store.evicting(id).ok().flatten().is_some()
+                || self.shared().store.releasing(id).ok().flatten().is_some()
                 || !self.storage.exists(id).await
             {
                 continue;
@@ -516,8 +516,9 @@ impl<R: Runtime> Agent<R> {
         if let Some(f) = &fetched {
             info!(
                 command = %command.id, %machine, objects = f.objects, bytes = f.bytes,
-                stored_bytes = f.stored_bytes, fetch_ms = f.fetch_ms, total_ms = f.total_ms,
-                "fetched from object storage"
+                stored_bytes = f.stored_bytes, first_chunks = f.first_chunks,
+                first_cached = f.first_cached, fetch_ms = f.fetch_ms, total_ms = f.total_ms,
+                "adopted a snapshot from object storage"
             );
         }
         if let Err(e) = self.finish(&command.id, change, result, moved, fetched) {

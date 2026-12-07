@@ -87,7 +87,7 @@ pub struct Fake {
     state: Mutex<State>,
     /// Where checkpoints are kept besides memory, when set: the machine's (fake) `ckpt`
     /// dataset, as the real runtimes keep them, so a checkpoint goes wherever the machine's
-    /// replica goes (a move, an eviction and a cold wake on another host).
+    /// volumes go (a move, or a release and a wake on another host).
     disks: Mutex<Option<std::sync::Arc<crate::storage::fake::Fake>>>,
     tiers: Vec<Tier>,
     memory_total: u64,

@@ -1,7 +1,7 @@
 {
   "type": "command",
   "id": "c_10",
-  "op": "evict",
+  "op": "release",
   "machine": "m_0123456789abcdefghijklmnop",
   "seq": 44
 }

@@ -502,12 +502,17 @@ impl<M: Mount> Storage for Lazy<M> {
             .await
             .map_err(lazy_err("adopting the snapshot"))?;
             let after = self.store.fetcher.stats();
+            let ms = started.elapsed().as_millis() as u64;
+            // Before anything is prefetched: what this host's cache held of it already.
+            let (first_cached, first_chunks) = disks.first_warmth();
             let adopted = Adopted {
                 gets: (after.demand_gets + after.background_gets)
                     .saturating_sub(before.demand_gets + before.background_gets),
                 bytes: after.bytes.saturating_sub(before.bytes),
                 stored_bytes: disks.stored_bytes(),
-                ms: started.elapsed().as_millis() as u64,
+                first_chunks,
+                first_cached,
+                ms,
             };
             let disks = Arc::new(disks);
             // What it reads first is its working set: the next wake fetches that first.

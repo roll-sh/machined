@@ -25,6 +25,8 @@
     "objects": 3,
     "bytes": 98304,
     "stored_bytes": 6442450944,
+    "first_chunks": 410,
+    "first_cached": 388,
     "fetch_ms": 140,
     "total_ms": 610
   }

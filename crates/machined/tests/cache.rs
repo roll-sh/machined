@@ -1,7 +1,7 @@
-//! A host's NVMe as a cache (docs/cache.md in the machines repo): a resting machine is written
-//! back whole, is evicted only when that snapshot is current, comes back on another host by
-//! adopting it (nothing fetched but its root and index pages; chunks as they're read), and
-//! wakes with its memory.
+//! A resting machine is bound to no host (docs/cache.md in the machines repo): it's written
+//! back whole, is released by its host only when that snapshot is current, comes back on its
+//! last host or another by adopting it (nothing fetched but its root and index pages; chunks as
+//! they're read, from the host's cache when it has them), and wakes with its memory.
 
 mod common;
 
@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::*;
 use machined_proto::{
-    Arrival, CommandKind, ErrorCode, HostMessage, MachineState, Outcome, Prefetch, Reply,
+    Arrival, CommandKind, ErrorCode, HostMessage, MachineState, Outcome, Reply,
     ServerMessage, Snapshot, Tier, WakeKind,
 };
 
@@ -43,8 +43,8 @@ async fn host(cp: &mut ControlPlane, write_back: bool) -> (Host, Link) {
     (host, link)
 }
 
-fn evict(id: &str, seq: u64) -> CommandKind {
-    CommandKind::Evict {
+fn release(id: &str, seq: u64) -> CommandKind {
+    CommandKind::Release {
         machine: id.into(),
         seq,
     }
@@ -56,7 +56,6 @@ fn come_back(id: &str, at: &Snapshot, arrive: Arrival) -> CommandKind {
         from: Some(from(at)),
         incoming_move: None,
         arrive,
-        prefetch: Prefetch::WorkingSet,
     }
 }
 
@@ -85,10 +84,10 @@ async fn resting(cp: &ControlPlane, link: &mut Link, id: &str, sleep: bool) -> S
 }
 
 #[tokio::test]
-async fn a_sleeping_machine_is_evicted_whole_and_wakes_elsewhere_with_its_memory() {
+async fn a_sleeping_machine_is_released_whole_and_wakes_here_or_elsewhere_with_its_memory() {
     let mut cp = ControlPlane::start().await;
     let (a, mut a_link) = host(&mut cp, true).await;
-    let id = "m_cold";
+    let id = "m_rest";
     a_link.send(ServerMessage::Keys {
         keys: vec![key(id, 1)],
     });
@@ -112,32 +111,58 @@ async fn a_sleeping_machine_is_evicted_whole_and_wakes_elsewhere_with_its_memory
     assert_eq!(slept.state, MachineState::Sleeping);
     let at = cp.bucket.resting(id, slept.seq).await;
 
-    // An eviction for anything but the newest snapshot as it rests now erases nothing.
-    let wrong = a_link.run("c_evict_old", evict(id, at.seq - 1)).await;
+    // A release for anything but the newest snapshot as it rests now erases nothing.
+    let wrong = a_link.run("c_release_old", release(id, at.seq - 1)).await;
     assert_eq!(error_code(&wrong), ErrorCode::InvalidState);
     assert!(a.disks().read(id, "home/notes.txt").await.is_some());
 
-    let evicted = a_link.run("c_evict", evict(id, at.seq)).await;
-    assert_eq!(evicted.outcome, Outcome::Ok { record: None });
+    let released = a_link.run("c_release", release(id, at.seq)).await;
+    assert_eq!(released.outcome, Outcome::Ok { record: None });
     assert!(
         a.disks().read(id, "home/notes.txt").await.is_none(),
         "the local copy is gone"
     );
-    // Again, under a new id: nothing to evict is a success.
-    let again = a_link.run("c_evict_again", evict(id, at.seq)).await;
+    // Again, under a new id: nothing to release is a success.
+    let again = a_link.run("c_release_again", release(id, at.seq)).await;
     assert_eq!(again.outcome, Outcome::Ok { record: None });
 
-    // A cold wake on another host: only the snapshot's root and index pages come at once.
+    // Its wake comes back to this host when it has room: the snapshot adopted again, and the
+    // machine asleep with its memory. Its key went with its copy; the control plane sends it
+    // again with the prepare.
+    a_link.send(ServerMessage::Keys {
+        keys: vec![key(id, 1)],
+    });
+    let back = a_link
+        .run("c_back_here", come_back(id, &at, Arrival::Sleeping))
+        .await;
+    assert_eq!(ok_record(&back).state, MachineState::Sleeping);
+    let woke = a_link
+        .run("c_wake_here", CommandKind::Wake { machine: id.into() })
+        .await;
+    assert_eq!(ok_record(&woke).last_wake, Some(WakeKind::Restored));
+    assert_eq!(a.runtime.memory(id).unwrap(), memory);
+    assert_eq!(
+        a.disks().read(id, "home/notes.txt").await.as_deref(),
+        Some(&b"written before the sleep"[..])
+    );
+    let slept = a_link
+        .run("c_sleep_again", CommandKind::Sleep { machine: id.into() })
+        .await;
+    let at = cp.bucket.resting(id, ok_record(&slept).seq).await;
+    let released = a_link.run("c_release_again", release(id, at.seq)).await;
+    assert_eq!(released.outcome, Outcome::Ok { record: None });
+
+    // Or on another host: only the snapshot's root and index pages come at once.
     let (b, mut b_link) = host(&mut cp, false).await;
     b_link.send(ServerMessage::Keys {
         keys: vec![key(id, 1)],
     });
     let back = b_link
-        .run("c_fetch", come_back(id, &at, Arrival::Sleeping))
+        .run("c_adopt", come_back(id, &at, Arrival::Sleeping))
         .await;
     let record = ok_record(&back).clone();
     assert_eq!(record.state, MachineState::Sleeping);
-    let fetched = back.fetched.clone().expect("a fetch report");
+    let fetched = back.fetched.clone().expect("an adoption report");
     assert!(fetched.objects >= 1, "{fetched:?}");
     assert_eq!(fetched.stored_bytes, at.stored_bytes);
     assert!(
@@ -164,14 +189,15 @@ async fn a_sleeping_machine_is_evicted_whole_and_wakes_elsewhere_with_its_memory
 }
 
 #[tokio::test]
-async fn a_prefetched_machine_is_evicted_again_without_a_write_back() {
+async fn a_prefetched_machine_is_released_again_without_a_write_back() {
     let mut cp = ControlPlane::start().await;
     let (_a, mut a_link) = host(&mut cp, true).await;
     let id = "m_prefetched";
     let at = resting(&cp, &mut a_link, id, true).await;
-    a_link.run("c_evict", evict(id, at.seq)).await;
+    a_link.run("c_release", release(id, at.seq)).await;
 
-    // A prefetch brings it back asleep and doesn't wake it; nobody wakes it, so it goes again.
+    // A prefetch brings it back asleep and doesn't wake it; nobody wakes it, so it's let go
+    // again.
     let (b, mut b_link) = host(&mut cp, true).await;
     b_link.send(ServerMessage::Keys {
         keys: vec![key(id, 1)],
@@ -182,7 +208,7 @@ async fn a_prefetched_machine_is_evicted_again_without_a_write_back() {
     assert_eq!(ok_record(&back).state, MachineState::Sleeping);
     assert!(!b.runtime.running(id));
     let kept = cp.bucket.snapshots.lock().unwrap().len();
-    let gone = b_link.run("c_evict_b", evict(id, at.seq)).await;
+    let gone = b_link.run("c_release_b", release(id, at.seq)).await;
     assert_eq!(gone.outcome, Outcome::Ok { record: None });
     assert_eq!(
         cp.bucket.snapshots.lock().unwrap().len(),
@@ -200,7 +226,7 @@ async fn a_stopped_machine_is_written_back_once_and_comes_back_to_a_cold_boot() 
     // Once: nothing more while it stays stopped.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(cp.bucket.newest(id).map(|s| s.seq), Some(at.seq));
-    a_link.run("c_evict", evict(id, at.seq)).await;
+    a_link.run("c_release", release(id, at.seq)).await;
 
     let (_b, mut b_link) = host(&mut cp, false).await;
     b_link.send(ServerMessage::Keys {
@@ -217,7 +243,7 @@ async fn a_stopped_machine_is_written_back_once_and_comes_back_to_a_cold_boot() 
 }
 
 #[tokio::test]
-async fn nothing_is_evicted_while_it_runs_before_its_write_back_or_with_newer_writes() {
+async fn nothing_is_released_while_it_runs_before_its_write_back_or_with_newer_writes() {
     let mut cp = ControlPlane::start().await;
     // Write-back off: nothing ever goes up.
     let (a, mut a_link) = host(&mut cp, false).await;
@@ -234,12 +260,12 @@ async fn nothing_is_evicted_while_it_runs_before_its_write_back_or_with_newer_wr
         )
         .await;
     a.disks().write(id, "home/keep.txt", b"keep").await;
-    let running = a_link.run("c_evict_running", evict(id, 1)).await;
+    let running = a_link.run("c_release_running", release(id, 1)).await;
     assert_eq!(error_code(&running), ErrorCode::InvalidState);
     a_link
         .run("c_sleep", CommandKind::Sleep { machine: id.into() })
         .await;
-    let unsent = a_link.run("c_evict_unsent", evict(id, 1)).await;
+    let unsent = a_link.run("c_release_unsent", release(id, 1)).await;
     assert_eq!(error_code(&unsent), ErrorCode::InvalidState);
     assert!(a.disks().read(id, "home/keep.txt").await.is_some());
     // Still wakeable, with its memory.
@@ -255,14 +281,14 @@ async fn nothing_is_evicted_while_it_runs_before_its_write_back_or_with_newer_wr
     b.disks()
         .write(id, "home/late.txt", b"after the snapshot")
         .await;
-    let refused = b_link.run("c_evict_newer", evict(id, at.seq)).await;
+    let refused = b_link.run("c_release_newer", release(id, at.seq)).await;
     // Refused for the bytes not up yet, or for a newer snapshot that holds them.
     assert_eq!(error_code(&refused), ErrorCode::InvalidState);
     assert!(b.disks().read(id, "home/late.txt").await.is_some());
 }
 
 #[tokio::test]
-async fn an_eviction_cut_short_is_finished_by_the_same_eviction_after_a_crash() {
+async fn a_release_cut_short_is_finished_by_the_same_release_after_a_crash() {
     let mut cp = ControlPlane::start().await;
     let (mut a, mut a_link) = host(&mut cp, true).await;
     let id = "m_crash";
@@ -274,15 +300,15 @@ async fn an_eviction_cut_short_is_finished_by_the_same_eviction_after_a_crash() 
         ErrorCode::Internal,
         "the disk went away",
     );
-    let cut = a_link.run("c_evict", evict(id, at.seq)).await;
+    let cut = a_link.run("c_release", release(id, at.seq)).await;
     assert_eq!(error_code(&cut), ErrorCode::Internal);
-    // Nothing but the eviction touches it now: it lives in object storage.
+    // Nothing but the release touches it now: it lives in object storage.
     let wake = a_link
         .run("c_wake", CommandKind::Wake { machine: id.into() })
         .await;
     assert_eq!(error_code(&wake), ErrorCode::InvalidState);
 
-    // machined crashes; the control plane sends the eviction again, under a new id.
+    // machined crashes; the control plane sends the release again, under a new id.
     a.kill().await;
     a.start();
     let mut a_link = cp.next_link().await;
@@ -291,7 +317,7 @@ async fn an_eviction_cut_short_is_finished_by_the_same_eviction_after_a_crash() 
         hello.iter().any(|r| r.id == id),
         "still held until finished"
     );
-    let done = a_link.run("c_evict_resent", evict(id, at.seq)).await;
+    let done = a_link.run("c_release_resent", release(id, at.seq)).await;
     assert_eq!(done.outcome, Outcome::Ok { record: None });
 
     // And it comes back whole from its snapshot.
@@ -310,13 +336,13 @@ async fn an_eviction_cut_short_is_finished_by_the_same_eviction_after_a_crash() 
 }
 
 #[tokio::test]
-async fn a_wake_racing_an_eviction_either_wakes_it_here_or_finds_it_gone() {
+async fn a_wake_racing_a_release_either_wakes_it_here_or_finds_it_gone() {
     let mut cp = ControlPlane::start().await;
     let (a, mut a_link) = host(&mut cp, true).await;
     let id = "m_race";
     let at = resting(&cp, &mut a_link, id, true).await;
 
-    a_link.command("c_evict", evict(id, at.seq));
+    a_link.command("c_release", release(id, at.seq));
     a_link.command("c_wake", CommandKind::Wake { machine: id.into() });
     let mut replies = std::collections::HashMap::new();
     while replies.len() < 2 {
@@ -324,9 +350,9 @@ async fn a_wake_racing_an_eviction_either_wakes_it_here_or_finds_it_gone() {
             replies.insert(r.command.clone(), r);
         }
     }
-    let (evicted, woke) = (&replies["c_evict"], &replies["c_wake"]);
-    match &evicted.outcome {
-        // Evicted first: the wake finds no machine here (the control plane wakes it cold).
+    let (released, woke) = (&replies["c_release"], &replies["c_wake"]);
+    match &released.outcome {
+        // Released first: the wake finds no machine here (the control plane adopts it again).
         Outcome::Ok { .. } => {
             assert_eq!(error_code(woke), ErrorCode::NotFound);
             assert!(
@@ -336,7 +362,7 @@ async fn a_wake_racing_an_eviction_either_wakes_it_here_or_finds_it_gone() {
                     .is_none()
             );
         }
-        // Woken first: it runs here and the eviction erased nothing.
+        // Woken first: it runs here and the release erased nothing.
         Outcome::Error { error } => {
             assert_eq!(error.code, ErrorCode::InvalidState);
             assert_eq!(ok_record(woke).state, MachineState::Running);
@@ -368,7 +394,7 @@ async fn a_snapshot_the_control_plane_refuses_stays_here_until_one_is_kept() {
         .await;
     // The refusal costs a round; the next one is kept and holds everything.
     let at = cp.bucket.resting(id, ok_record(&slept).seq).await;
-    a_link.run("c_evict", evict(id, at.seq)).await;
+    a_link.run("c_release", release(id, at.seq)).await;
     let (b, mut b_link) = host(&mut cp, false).await;
     b_link.send(ServerMessage::Keys {
         keys: vec![key(id, 1)],
@@ -388,7 +414,7 @@ async fn a_wake_from_a_snapshot_whose_packs_are_gone_fails_and_keeps_nothing() {
     let (_a, mut a_link) = host(&mut cp, true).await;
     let id = "m_gone";
     let at = resting(&cp, &mut a_link, id, true).await;
-    a_link.run("c_evict", evict(id, at.seq)).await;
+    a_link.run("c_release", release(id, at.seq)).await;
     cp.bucket.objects.stored.lock().unwrap().clear();
 
     let (b, mut b_link) = host(&mut cp, false).await;

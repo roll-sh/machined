@@ -53,7 +53,6 @@ fn prepare(id: &str, tier: Tier, generation: u64) -> CommandKind {
             token_sha256: hex::encode(Sha256::digest(TOKEN.as_bytes())),
         }),
         arrive: Default::default(),
-        prefetch: Default::default(),
     }
 }
 
@@ -353,7 +352,6 @@ async fn snapshots_go_up_as_the_disk_changes_and_a_prepare_restores_from_the_new
                 from: Some(from(&second)),
                 incoming_move: None,
                 arrive: Default::default(),
-                prefetch: Default::default(),
             },
         )
         .await;
