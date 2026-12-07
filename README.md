@@ -328,9 +328,9 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
      target's private address (its `/32` goes `via` the target until `delete`, or until it runs
      here again), so a client's packets in between, ACKs among them, aren't dropped: a restored
      gVisor sandbox doesn't retransmit what was in flight at the checkpoint (docs/lazy.md, "Why
-     a restored sandbox doesn't retransmit"). The
-     forward is stored before the route is set: a machined restart forwards the address to the
-     target again rather than to this host's bridge, until the copy is deleted.
+     a restored sandbox doesn't retransmit"). The forward is stored before the route is set: a
+     machined restart forwards the address to the target again rather than to this host's
+     bridge, until the copy is deleted.
 
   A failure before the target runs it resumes the machine here (from the cut-over image, else
   a cold boot) and answers `move_failed`. Once the target was told to start it, a failure is
