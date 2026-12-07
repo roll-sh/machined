@@ -272,7 +272,10 @@ after a write-back that recorded the first wake's working set (`prefetch: workin
   in coalesced ranges, cut the `GET`s before the answer from about 125 to about 65 and the
   answer by 1–1.8 s.
 - **A second write-back** after the wake moved 2.5–2.9 MiB: only what changed.
-- Warm (the same host, nothing evicted): the agent answers in 51–60 ms.
+- **Released, then woken on its last host** (its copy erased, its chunks still in that host's
+  cache): adopt 27–29 ms, restored 99–119 ms, the agent answers in 358–425 ms, with nothing
+  fetched (one `GET`: the root). 1 and 10 GiB, run on 2026-12-07; a machine that never left its
+  host (no release: a wake before its resting snapshot is kept) answers in 51–60 ms.
 
 **Chunk size** (1 GiB disk, the same run with `CHUNK_KIB`):
 
