@@ -2,6 +2,7 @@
 //! session (it outlives a machined restart, which finds it again by its API socket).
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -480,8 +481,16 @@ impl Runtime for CloudHv {
         vec![Tier::Vm]
     }
 
-    async fn adopt(&self, machines: &[Machine<'_>]) -> Result<()> {
-        self.fabric.adopt(machines).await
+    async fn adopt(
+        &self,
+        machines: &[Machine<'_>],
+        forwards: &HashMap<String, Ipv4Addr>,
+    ) -> Result<()> {
+        self.fabric.adopt(machines, forwards).await
+    }
+
+    async fn forward(&self, machine: Machine<'_>, via: Ipv4Addr) -> Result<()> {
+        self.fabric.forward(machine, via).await
     }
 
     async fn create(&self, machine: Machine<'_>) -> Result<()> {

@@ -303,6 +303,53 @@ async fn an_aborted_move_runs_the_machine_on_its_source_again() {
 }
 
 #[tokio::test]
+async fn a_restarted_source_forwards_a_moved_machine_to_its_target_until_its_copy_goes() {
+    use machined::runtime::fake::Route;
+    let mut cp = ControlPlane::start().await;
+    let (mut a, mut a_link, _, _) = replicating(&mut cp).await;
+    let (_b, mut b_link, addr, cert) = replicating(&mut cp).await;
+    let target = std::net::Ipv4Addr::LOCALHOST;
+    let id = "m_forwarded";
+    let other = "m_stays";
+    placed(&mut a_link, &mut b_link, id, Tier::Shared).await;
+    a_link.send(ServerMessage::Keys {
+        keys: vec![key(other, 1)],
+    });
+    let reply = a_link.run("c_other", create(other)).await;
+    assert_eq!(ok_record(&reply).state, MachineState::Running);
+    let reply = a_link.run("c_send", send_to(id, &addr, &cert, TOKEN)).await;
+    assert_eq!(ok_record(&reply).state, MachineState::Moved);
+    assert_eq!(a.runtime.route(id), Some(Route::Via(target)));
+
+    // machined restarts before the fleet's routes switch: the address still goes to the
+    // target, never back to this host, where nothing runs it. The others route here.
+    a.kill().await;
+    a_link.close();
+    a.start();
+    let mut a_link = cp.next_link().await;
+    let hello = a_link.hello().await;
+    let moved = hello.iter().find(|r| r.id == id).expect("the moved copy");
+    assert_eq!(moved.state, MachineState::Moved);
+    assert_eq!(a.runtime.route(id), Some(Route::Via(target)));
+    assert_eq!(a.runtime.route(other), Some(Route::Here));
+    assert!(!a.runtime.running(id), "never running in two places");
+
+    // Once the routes switched, the copy is deleted here, and its forward with it: another
+    // restart routes nothing for it.
+    let reply = a_link
+        .run("c_delete", CommandKind::Delete { machine: id.into() })
+        .await;
+    assert!(matches!(reply.outcome, Outcome::Ok { record: None }));
+    assert_eq!(a.runtime.route(id), None);
+    a.kill().await;
+    a_link.close();
+    a.start();
+    let mut a_link = cp.next_link().await;
+    assert!(a_link.hello().await.iter().all(|r| r.id != id));
+    assert_eq!(a.runtime.route(id), None);
+}
+
+#[tokio::test]
 async fn snapshots_go_up_as_the_disk_changes_and_a_prepare_restores_from_the_newest() {
     let mut cp = ControlPlane::start().await;
     let mut a = Host::replicating(&cp);

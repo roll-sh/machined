@@ -76,9 +76,21 @@ fn io(context: &str) -> impl Fn(std::io::Error) -> RuntimeError + '_ {
     move |e| RuntimeError::internal(format!("{context}: {e}"))
 }
 
+/// Where the fake routes a machine's fleet address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// To the machine, running here.
+    Here,
+    /// On to a move's target.
+    Via(std::net::Ipv4Addr),
+}
+
 #[derive(Default)]
 struct State {
     machines: BTreeMap<String, FakeMachine>,
+    /// Like the kernel's routes: they outlive machined, and only `adopt` and the machine's own
+    /// operations change them.
+    routes: BTreeMap<String, Route>,
     fail_next: HashMap<Op, RuntimeError>,
     calls: HashMap<Op, usize>,
 }
@@ -179,6 +191,11 @@ impl Fake {
         }
     }
 
+    /// Where the machine's fleet address goes, if anywhere.
+    pub fn route(&self, id: &str) -> Option<Route> {
+        self.lock().routes.get(id).copied()
+    }
+
     pub fn running(&self, id: &str) -> bool {
         self.lock().machines.get(id).is_some_and(|m| m.running)
     }
@@ -229,6 +246,7 @@ impl Fake {
 
     fn boot(&self, op: Op, id: &str) -> Result<()> {
         let mut state = self.enter(op)?;
+        state.routes.insert(id.to_string(), Route::Here);
         let m = state.machines.entry(id.to_string()).or_default();
         m.running = true;
         m.oom = false;
@@ -245,6 +263,7 @@ impl Fake {
 
     fn set(&self, id: &str, f: impl FnOnce(&mut FakeMachine)) {
         let mut state = self.lock();
+        state.routes.insert(id.to_string(), Route::Here);
         let m = state.machines.entry(id.to_string()).or_default();
         if m.memory_bytes == 0 {
             m.memory_bytes = DEFAULT_MACHINE_MEMORY;
@@ -325,7 +344,26 @@ impl Runtime for Fake {
         self.tiers.clone()
     }
 
-    async fn adopt(&self, _machines: &[Machine<'_>]) -> Result<()> {
+    async fn adopt(
+        &self,
+        machines: &[Machine<'_>],
+        forwards: &HashMap<String, std::net::Ipv4Addr>,
+    ) -> Result<()> {
+        let mut state = self.lock();
+        for m in machines {
+            let route = match forwards.get(&m.spec.id) {
+                Some(via) => Route::Via(*via),
+                None => Route::Here,
+            };
+            state.routes.insert(m.spec.id.clone(), route);
+        }
+        Ok(())
+    }
+
+    async fn forward(&self, machine: Machine<'_>, via: std::net::Ipv4Addr) -> Result<()> {
+        self.lock()
+            .routes
+            .insert(machine.spec.id.clone(), Route::Via(via));
         Ok(())
     }
 
@@ -391,6 +429,7 @@ impl Runtime for Fake {
                 Some(m) if m.checkpoint => {
                     m.running = true;
                     m.checkpoint = false;
+                    state.routes.insert(id.to_string(), Route::Here);
                 }
                 // Only on its disks: received from another host.
                 _ => {
@@ -402,6 +441,7 @@ impl Runtime for Fake {
                     m.memory_bytes = DEFAULT_MACHINE_MEMORY;
                     m.running = true;
                     m.checkpoint = false;
+                    state.routes.insert(id.to_string(), Route::Here);
                 }
             }
         }
@@ -423,7 +463,9 @@ impl Runtime for Fake {
     }
 
     async fn delete(&self, machine: Machine<'_>) -> Result<()> {
-        self.enter(Op::Delete)?.machines.remove(&machine.spec.id);
+        let mut state = self.enter(Op::Delete)?;
+        state.machines.remove(&machine.spec.id);
+        state.routes.remove(&machine.spec.id);
         Ok(())
     }
 

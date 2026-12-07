@@ -326,7 +326,9 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
      until `delete`. The target sends the record with cause `moved_in`. Until the fleet's
      routes switch, what still reaches the machine's fleet address here is forwarded to the
      target's private address (its `/32` goes `via` the target until `delete`, or until it runs
-     here again), so a client's packets in between, ACKs among them, aren't dropped.
+     here again), so a client's packets in between, ACKs among them, aren't dropped. The
+     forward is stored before the route is set: a machined restart routes the address `via`
+     the target again rather than to this host's bridge, until the copy is deleted.
 
   A failure before the target runs it resumes the machine here (from the cut-over image, else
   a cold boot) and answers `move_failed`. Once the target was told to start it, a failure is

@@ -4,6 +4,7 @@
 //! ([`Runtime::tiers`]), and refused here again rather than run on the other one.
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use machined_proto::{ErrorCode, RuntimeKind, Tier};
@@ -64,13 +65,21 @@ impl<S: Runtime, V: Runtime> Runtime for Tiered<S, V> {
         tiers
     }
 
-    async fn adopt(&self, machines: &[Machine<'_>]) -> Result<()> {
+    async fn adopt(
+        &self,
+        machines: &[Machine<'_>],
+        forwards: &HashMap<String, Ipv4Addr>,
+    ) -> Result<()> {
         // Both see every machine: the firewall they share is rendered from all of them at once.
-        self.shared.adopt(machines).await?;
+        self.shared.adopt(machines, forwards).await?;
         if let Some(vm) = &self.vm {
-            vm.adopt(machines).await?;
+            vm.adopt(machines, forwards).await?;
         }
         Ok(())
+    }
+
+    async fn forward(&self, machine: Machine<'_>, via: Ipv4Addr) -> Result<()> {
+        on_tier!(self, machine, |rt| rt.forward(machine, via))
     }
 
     async fn create(&self, machine: Machine<'_>) -> Result<()> {

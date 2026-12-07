@@ -19,6 +19,8 @@ struct Net {
     egress: Egress,
     domains: Vec<String>,
     fleet: bool,
+    /// Moved away: its fleet address goes on to its move's target, not to the bridge.
+    via: Option<Ipv4Addr>,
 }
 
 impl Net {
@@ -35,6 +37,7 @@ impl Net {
             egress,
             domains,
             fleet: net.fleet,
+            via: None,
         }
     }
 }
@@ -80,7 +83,11 @@ impl Fabric {
 
     /// At startup, with every stored machine: the bridge, the ruleset for all of them, and the
     /// proxy. Safe to call again (each runtime does).
-    pub async fn adopt(&self, machines: &[Machine<'_>]) -> Result<()> {
+    pub async fn adopt(
+        &self,
+        machines: &[Machine<'_>],
+        forwards: &HashMap<String, Ipv4Addr>,
+    ) -> Result<()> {
         setup::bridge()
             .await
             .map_err(|e| internal("setting up the bridge", e))?;
@@ -90,7 +97,9 @@ impl Fabric {
         {
             let mut nets = self.nets.lock().unwrap_or_else(|e| e.into_inner());
             for m in machines {
-                nets.insert(m.spec.id.clone(), Net::of(*m));
+                let mut net = Net::of(*m);
+                net.via = forwards.get(&m.spec.id).copied();
+                nets.insert(m.spec.id.clone(), net);
             }
         }
         for m in machines {
@@ -104,8 +113,8 @@ impl Fabric {
         Ok(())
     }
 
-    /// Records the machine's policy, routes its fleet address here, and applies the whole
-    /// ruleset.
+    /// Records the machine's policy, routes its fleet address here (it runs here: a forward to a
+    /// move's target ends), and applies the whole ruleset.
     pub async fn track(&self, machine: Machine<'_>) -> Result<()> {
         self.nets
             .lock()
@@ -115,13 +124,36 @@ impl Fabric {
         self.apply().await
     }
 
+    /// Sends what reaches the moved machine's fleet address here on to `via`, its move's target
+    /// (`setup::route_via`), until it runs here again (`track`) or is deleted (`untrack`).
+    pub async fn forward(&self, machine: Machine<'_>, via: Ipv4Addr) -> Result<()> {
+        self.nets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(machine.spec.id.clone())
+            .or_insert_with(|| Net::of(machine))
+            .via = Some(via);
+        self.route(machine).await
+    }
+
     async fn route(&self, machine: Machine<'_>) -> Result<()> {
-        if let Some(addr) = super::fleet_addr(machine) {
-            setup::route_add(addr)
+        let Some(addr) = super::fleet_addr(machine) else {
+            return Ok(());
+        };
+        let via = self
+            .nets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&machine.spec.id)
+            .and_then(|n| n.via);
+        match via {
+            Some(via) => setup::route_via(addr, via)
                 .await
-                .map_err(|e| internal("routing the machine's address", e))?;
+                .map_err(|e| internal("forwarding the machine's address to its target", e)),
+            None => setup::route_add(addr)
+                .await
+                .map_err(|e| internal("routing the machine's address", e)),
         }
-        Ok(())
     }
 
     pub async fn untrack(&self, id: &str) -> Result<()> {

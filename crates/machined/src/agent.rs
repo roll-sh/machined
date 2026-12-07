@@ -426,8 +426,11 @@ impl<R: Runtime> Agent<R> {
     pub async fn reconcile(&self) -> anyhow::Result<()> {
         let stored = self.shared().store.machines()?;
         let machines: Vec<Machine<'_>> = stored.iter().map(Stored::machine).collect();
+        // A machine moved away keeps forwarding to its target until its copy here is deleted:
+        // routed here, a client's packets sent before the fleet's routes switch would be lost.
+        let forwards = self.shared().store.forwards()?;
         self.runtime
-            .adopt(&machines)
+            .adopt(&machines, &forwards)
             .await
             .context("setting up the host")?;
         let observed = self.runtime.list().await?;

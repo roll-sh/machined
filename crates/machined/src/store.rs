@@ -1,7 +1,9 @@
 //! The state database: machines (spec with env, record, slot) and command replies. SQLite in
 //! the state dir, 0600.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
+use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,6 +88,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS moved (
                  machine TEXT PRIMARY KEY,
                  was TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS forwards (
+                 machine TEXT PRIMARY KEY,
+                 via TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS releasing (
                  machine TEXT PRIMARY KEY,
@@ -229,10 +235,36 @@ impl Store {
         Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
     }
 
+    /// Clears what a moved machine was, and its forward: it's back here.
     pub fn clear_moved_from(&self, machine: &str) -> anyhow::Result<()> {
         self.conn
             .execute("DELETE FROM moved WHERE machine = ?1", [machine])?;
+        self.conn
+            .execute("DELETE FROM forwards WHERE machine = ?1", [machine])?;
         Ok(())
+    }
+
+    /// A moved machine's fleet address goes on to `via`, its move's target, until its copy here
+    /// is deleted or it's back: kept, so a restart routes it there again rather than here.
+    pub fn set_forward(&self, machine: &str, via: Ipv4Addr) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO forwards (machine, via) VALUES (?1, ?2)
+             ON CONFLICT (machine) DO UPDATE SET via = excluded.via",
+            params![machine, via.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Every moved machine's forward, by id.
+    pub fn forwards(&self) -> anyhow::Result<HashMap<String, Ipv4Addr>> {
+        let mut stmt = self.conn.prepare("SELECT machine, via FROM forwards")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (machine, via) = row?;
+            out.insert(machine, via.parse()?);
+        }
+        Ok(out)
     }
 
     /// Marks the machine as being released down to snapshot `seq`, before anything of it is
@@ -305,6 +337,8 @@ impl Txn<'_> {
             .execute("DELETE FROM snapshots WHERE machine = ?1", [id])?;
         self.tx
             .execute("DELETE FROM moved WHERE machine = ?1", [id])?;
+        self.tx
+            .execute("DELETE FROM forwards WHERE machine = ?1", [id])?;
         self.tx
             .execute("DELETE FROM releasing WHERE machine = ?1", [id])?;
         Ok(())

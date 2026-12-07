@@ -7,7 +7,9 @@ pub mod fake;
 pub mod gvisor;
 pub mod tiered;
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use machined_proto::{ErrorCode, HostError, MachineSpec, RuntimeKind, Tier};
@@ -94,8 +96,18 @@ pub trait Runtime: Send + Sync + 'static {
     fn tiers(&self) -> Vec<Tier>;
 
     /// Called once at startup with every stored machine, of every tier, before any other call:
-    /// sets up what the host needs (bridge, firewall) for them.
-    fn adopt(&self, machines: &[Machine<'_>]) -> impl Future<Output = Result<()>> + Send;
+    /// sets up what the host needs (bridge, firewall) for them. A machine in `forwards` moved
+    /// away: its fleet address goes on to its move's target (by id), never to this host.
+    fn adopt(
+        &self,
+        machines: &[Machine<'_>],
+        forwards: &HashMap<String, Ipv4Addr>,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Sends what reaches a moved machine's fleet address here on to `via`, its move's target,
+    /// until the machine runs here again or is deleted.
+    fn forward(&self, machine: Machine<'_>, via: Ipv4Addr)
+    -> impl Future<Output = Result<()>> + Send;
 
     /// Pulls the image, makes the disk and network, and boots the machine.
     fn create(&self, machine: Machine<'_>) -> impl Future<Output = Result<()>> + Send;

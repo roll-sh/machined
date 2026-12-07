@@ -39,26 +39,6 @@ enum Failure {
     InDoubt(String),
 }
 
-/// What reaches a moved machine's fleet address here goes on to the target until the fleet's
-/// routes switch: a client's packets sent in between (its ACKs among them) aren't dropped, so
-/// its connections don't stall waiting for retransmits. A cut-over sets it before the target
-/// starts the machine (nothing runs here by then); every move sets it again once it's done.
-async fn forward_to_target(m: &Stored, target: &str) {
-    let Some(addr) = crate::network::fleet_addr(m.machine()) else {
-        return;
-    };
-    let via = match target.parse::<std::net::SocketAddr>() {
-        Ok(std::net::SocketAddr::V4(a)) => *a.ip(),
-        _ => {
-            warn!(machine = %m.spec.id, addr = %target, "a move's target isn't an IPv4 address; not forwarding to it");
-            return;
-        }
-    };
-    if let Err(e) = crate::network::forward(addr, via).await {
-        warn!(machine = %m.spec.id, error = %e, "forwarding a moved machine's address to its target");
-    }
-}
-
 fn ms(d: Duration) -> u64 {
     d.as_millis() as u64
 }
@@ -77,6 +57,31 @@ fn move_snapshot(round: u32) -> String {
 }
 
 impl<R: Runtime> Agent<R> {
+    /// What reaches a moved machine's fleet address here goes on to the target until the
+    /// fleet's routes switch: a client's packets sent in between (its ACKs among them) aren't
+    /// dropped, so its connections don't stall waiting for retransmits. A cut-over sets it
+    /// before the target starts the machine (nothing runs here by then); every move sets it
+    /// again once it's done. It's stored first, so a restart forwards there again
+    /// ([`Agent::reconcile`]) until the copy here is deleted or the move is aborted.
+    async fn forward_to_target(&self, m: &Stored, target: &str) {
+        if crate::network::fleet_addr(m.machine()).is_none() {
+            return;
+        }
+        let via = match target.parse::<std::net::SocketAddr>() {
+            Ok(std::net::SocketAddr::V4(a)) => *a.ip(),
+            _ => {
+                warn!(machine = %m.spec.id, addr = %target, "a move's target isn't an IPv4 address; not forwarding to it");
+                return;
+            }
+        };
+        if let Err(e) = self.shared().store.set_forward(&m.spec.id, via) {
+            warn!(machine = %m.spec.id, error = %e, "storing a moved machine's forward");
+        }
+        if let Err(e) = self.runtime.forward(m.machine(), via).await {
+            warn!(machine = %m.spec.id, error = %e.message, "forwarding a moved machine's address to its target");
+        }
+    }
+
     pub(super) async fn send_to(
         &self,
         mut m: Stored,
@@ -145,7 +150,7 @@ impl<R: Runtime> Agent<R> {
         let failure = match outcome {
             Ok(()) => {
                 info!(machine = %m.spec.id, to = %target.host_id, "moved");
-                forward_to_target(&m, &target.addr).await;
+                self.forward_to_target(&m, &target.addr).await;
                 m.record.state = MachineState::Moved;
                 m.record.error = None;
                 let _ = std::fs::remove_dir_all(dir.join("base"));
@@ -518,7 +523,7 @@ impl<R: Runtime> Agent<R> {
             .await
             .map_err(io_err)?;
         committed.store(true, Ordering::SeqCst);
-        forward_to_target(m, target).await;
+        self.forward_to_target(m, target).await;
         wire::control(wr, &Control::Start).await.map_err(io_err)?;
         expect_started(rd).await?;
         report.pause_ms = ms(pause.elapsed());
