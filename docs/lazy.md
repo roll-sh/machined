@@ -300,10 +300,38 @@ second time keeps its established connections only with `--allow-connected-on-sa
 machined passes.
 
 Before the source forwarded the machine's address to the target (README, "a move"), one busy
-move in about ten stalled for about 15 s: the target's first segment went out before the
-client's route switched, the client's ACK reached the source, which dropped it, and the
-restored sandbox didn't retransmit for about 15 s. Now the source routes the address `via` the
-target before telling it to start, until its copy is deleted.
+move in about ten stalled for about 15 s: the client's ACK reached the source, which dropped it,
+and the restored sandbox didn't retransmit. Now the source forwards the address to the target
+before telling it to start, until its copy is deleted (a machined restart included).
+
+**Why a restored sandbox doesn't retransmit** (gVisor `release-20261116.0`, and master on
+2026-12-06): netstack's TCP timers are not saved. `sender.resendTimer`, `probeTimer`,
+`reorderTimer` and `corkTimer` (`pkg/tcpip/transport/tcp/snd.go`) and the keepalive timer are
+`state:"nosave"`, and `Endpoint.Restore` (`endpoint_state.go`) re-initializes them disabled; for
+a connected endpoint it re-arms only the cork, FIN-WAIT-2 and TIME-WAIT timers (master adds the
+delayed ACK), never the retransmit or tail-loss probe for data still unacknowledged at the
+checkpoint. So when the peer's ACK for that data is lost, nothing in the sandbox sends again
+until it transmits something new (`postXmit` arms a timer then) or the peer sends: a client
+waiting for the rest of a response waits until its own timeout. It isn't a clock jump: the
+stack's monotonic clock resumes where it was saved (`stdClock`, `stdclock_state.go`). No runsc
+flag changes it (`--allow-connected-on-save` keeps the connections, not their timers), and no
+newer gVisor has it. The fix is in gVisor: `Restore` arming `resendTimer` (or a PTO) when
+`SndUna != SndNxt`, as `postXmit` does. machined can't kick a retransmit from outside: it would
+need each connection's sequence numbers, which only the sandbox has.
+
+Until gVisor does, a move keeps the peer's packets from being lost:
+
+- **The source's copy outlives the route switch.** The control plane deletes it only once every
+  gateway of the site took the route to the target (machines repo, docs/moves.md), and a source
+  that restarts mid-handover keeps it; machined stores the forward and routes the address to
+  the target again after a restart, never to its own bridge.
+- **Forwards are encapsulated.** The source sends what reaches the address to the target
+  through IPIP (`roll-fwd`, collect-metadata mode, from its own private address), so a forward
+  isn't dropped by a WireGuard peer's allowed IPs or a cloud's source checks (a plain route
+  would carry the client's source address), and a router between the hosts that still routes
+  the address to the source can't bounce it back (a plain route names only the first hop). The
+  target accepts what comes out of `roll-fwd` for its fleet addresses as it does from the
+  private interface. A kernel without IPIP falls back to a plain route, and says so.
 
 ## Not verified
 
@@ -321,8 +349,8 @@ target before telling it to start, until its copy is deleted.
 - **Days of write-back**: repacking (past 1,024 packs) is unit-tested, not run over a long life.
 - **Upgrades of machined with machines running** on lazy volumes: NBD devices reconfigured
   to a new machined (`nbd::linux::reconfigure`) haven't run with a machine on them.
-- **A restored gVisor sandbox's retransmits.** Forwarding hides it, but the cause is still
-  there: after a cut-over, a lost ACK went about 15 s without a retransmit. A packet the
-  forward can't save (the source deleted before the fleet's routes switch, or the fleet's private
-  network dropping forwarded packets, e.g. by reverse-path filtering) would stall a connection
-  that long. It wasn't traced in gVisor.
+- **A restored gVisor sandbox's retransmits** (above, "Why a restored sandbox doesn't
+  retransmit"). The cause is in gVisor and stays: a packet lost for a reason other than the
+  move (the network itself, in the moments after the restore) still stalls a connection that
+  had data in flight at the checkpoint. Encapsulated forwards ran only in Docker, not through
+  WireGuard to an AWS host or across OVH's vRack.

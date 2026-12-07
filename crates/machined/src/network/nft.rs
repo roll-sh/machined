@@ -4,7 +4,7 @@
 use std::fmt::Write;
 use std::net::Ipv4Addr;
 
-use super::{BLOCKED, BRIDGE, PROXY_PORT, SUBNET, is_blocked};
+use super::{BLOCKED, BRIDGE, FORWARD_DEV, PROXY_PORT, SUBNET, is_blocked};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Egress {
@@ -108,14 +108,16 @@ pub fn render(rules: &Ruleset<'_>) -> String {
     let (inbound, not_private, fleet_out, masq_from) = match rules.private_iface {
         Some(iface) if rules.via_gateway => (
             format!(
-                "        iifname \"{iface}\" oifname \"{BRIDGE}\" ip daddr @fleet ip saddr != @blocked accept\n"
+                "        iifname {{ \"{iface}\", \"{FORWARD_DEV}\" }} oifname \"{BRIDGE}\" ip daddr @fleet ip saddr != @blocked accept\n"
             ),
             format!(" oifname != \"{iface}\""),
             format!("        iifname \"{BRIDGE}\" ip saddr @fleet oifname != \"{iface}\" drop\n"),
             format!("ip saddr {SUBNET}"),
         ),
         Some(iface) => (
-            format!("        iifname \"{iface}\" oifname \"{BRIDGE}\" ip daddr @fleet accept\n"),
+            format!(
+                "        iifname {{ \"{iface}\", \"{FORWARD_DEV}\" }} oifname \"{BRIDGE}\" ip daddr @fleet accept\n"
+            ),
             format!(" oifname != \"{iface}\""),
             String::new(),
             "ip saddr @sources".to_string(),
@@ -353,9 +355,10 @@ mod tests {
             "set sources { type ipv4_addr; flags interval; elements = { 10.200.0.0/16, 10.64.0.7, 10.64.3.9 } }",
         );
         has(r#"iifname "mbr0" ip saddr != @sources drop"#);
-        // The gateways reach fleet machines over the private network; nothing else comes in.
+        // The gateways reach fleet machines over the private network, and a move's source
+        // forwards to them through the IPIP device; nothing else comes in.
         has("set fleet { type ipv4_addr; elements = { 10.64.0.7, 10.64.3.9 } }");
-        let inbound = r#"iifname "vrack0" oifname "mbr0" ip daddr @fleet accept"#;
+        let inbound = r#"iifname { "vrack0", "roll-fwd" } oifname "mbr0" ip daddr @fleet accept"#;
         has(inbound);
         assert!(
             rules.find(inbound).unwrap() < rules.find("        oifname \"mbr0\" drop").unwrap(),
@@ -402,7 +405,9 @@ mod tests {
         assert!(rules.find(out) < rules.find(r#"iifname "mbr0" ip daddr @blocked drop"#));
         // In from the gateways: public sources only, never another private address (another
         // host, or another host's machine).
-        has(r#"iifname "vrack0" oifname "mbr0" ip daddr @fleet ip saddr != @blocked accept"#);
+        has(
+            r#"iifname { "vrack0", "roll-fwd" } oifname "mbr0" ip daddr @fleet ip saddr != @blocked accept"#,
+        );
         // Machines still never reach each other, nor private addresses.
         has(r#"iifname "mbr0" ip daddr @blocked drop"#);
         has(r#"meta ibrname "mbr0" drop"#);
@@ -414,6 +419,10 @@ mod tests {
                 .contains(r#"ip saddr @sources oifname != "mbr0" oifname != "vrack0" masquerade"#)
         );
         assert!(!before.contains("oifname != \"vrack0\" drop"));
-        assert!(before.contains(r#"iifname "vrack0" oifname "mbr0" ip daddr @fleet accept"#));
+        assert!(
+            before.contains(
+                r#"iifname { "vrack0", "roll-fwd" } oifname "mbr0" ip daddr @fleet accept"#
+            )
+        );
     }
 }

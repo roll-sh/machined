@@ -24,8 +24,8 @@ use crate::moves::wire::{self, Control, Frame};
 use crate::moves::{self, Sessions, Stream};
 use crate::runtime::{Runtime, RuntimeError};
 use crate::storage::{BoxFuture, safe_name};
-use machined_lazy::disks::WAKE_FIRST;
 use crate::store::{Kept, Stored};
+use machined_lazy::disks::WAKE_FIRST;
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))

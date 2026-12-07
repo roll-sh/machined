@@ -675,7 +675,11 @@ async fn a_wake_records_its_working_set_and_the_next_wake_prefetches_it_first() 
     )
     .await
     .unwrap();
-    assert_eq!(f.first_warmth(), (0, 3), "a new host's cache holds none of it");
+    assert_eq!(
+        f.first_warmth(),
+        (0, 3),
+        "a new host's cache holds none of it"
+    );
     let got = f.prefetch(&[]).await;
     assert_eq!(got.blobs, 3);
     let gets = bucket.gets.load(Ordering::Relaxed);

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use common::*;
 use machined_proto::{
-    Arrival, CommandKind, ErrorCode, HostMessage, MachineState, Outcome, Reply,
-    ServerMessage, Snapshot, Tier, WakeKind,
+    Arrival, CommandKind, ErrorCode, HostMessage, MachineState, Outcome, Reply, ServerMessage,
+    Snapshot, Tier, WakeKind,
 };
 
 const ADDR: &str = "10.64.0.9";

@@ -103,7 +103,10 @@ impl<R: Runtime> Agent<R> {
         };
         let releasing = self.shared().store.releasing(&id)?;
         if let Some(seq) = releasing
-            && !matches!(kind, CommandKind::Release { .. } | CommandKind::Delete { .. })
+            && !matches!(
+                kind,
+                CommandKind::Release { .. } | CommandKind::Delete { .. }
+            )
         {
             return Ok(refuse(
                 ErrorCode::InvalidState,

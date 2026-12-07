@@ -487,9 +487,8 @@ while True:
         let answer_ms = t0.elapsed().as_millis() as u64;
         let stats = h.store.fetcher.stats();
         let fetched_at_answer = stats.bytes - before.bytes;
-        let gets_at_answer = stats.demand_gets + stats.background_gets
-            - before.demand_gets
-            - before.background_gets;
+        let gets_at_answer =
+            stats.demand_gets + stats.background_gets - before.demand_gets - before.background_gets;
         let warm_answer_ms = ask(id).as_millis() as u64;
         let (_, memory_loaded_ms) = prefetch.await.unwrap();
         let fetched_total = h.store.fetcher.stats().bytes - before.bytes;

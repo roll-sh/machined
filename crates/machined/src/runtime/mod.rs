@@ -106,8 +106,11 @@ pub trait Runtime: Send + Sync + 'static {
 
     /// Sends what reaches a moved machine's fleet address here on to `via`, its move's target,
     /// until the machine runs here again or is deleted.
-    fn forward(&self, machine: Machine<'_>, via: Ipv4Addr)
-    -> impl Future<Output = Result<()>> + Send;
+    fn forward(
+        &self,
+        machine: Machine<'_>,
+        via: Ipv4Addr,
+    ) -> impl Future<Output = Result<()>> + Send;
 
     /// Pulls the image, makes the disk and network, and boots the machine.
     fn create(&self, machine: Machine<'_>) -> impl Future<Output = Result<()>> + Send;
