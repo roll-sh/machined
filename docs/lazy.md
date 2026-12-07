@@ -319,19 +319,23 @@ newer gVisor has it. The fix is in gVisor: `Restore` arming `resendTimer` (or a 
 `SndUna != SndNxt`, as `postXmit` does. machined can't kick a retransmit from outside: it would
 need each connection's sequence numbers, which only the sandbox has.
 
-Until gVisor does, a move keeps the peer's packets from being lost:
+Until gVisor does, a move keeps the peer's packets from being lost where it can:
 
 - **The source's copy outlives the route switch.** The control plane deletes it only once every
   gateway of the site took the route to the target (machines repo, docs/moves.md), and a source
   that restarts mid-handover keeps it; machined stores the forward and routes the address to
   the target again after a restart, never to its own bridge.
-- **Forwards are encapsulated.** The source sends what reaches the address to the target
-  through IPIP (`roll-fwd`, collect-metadata mode, from its own private address), so a forward
-  isn't dropped by a WireGuard peer's allowed IPs or a cloud's source checks (a plain route
-  would carry the client's source address), and a router between the hosts that still routes
-  the address to the source can't bounce it back (a plain route names only the first hop). The
-  target accepts what comes out of `roll-fwd` for its fleet addresses as it does from the
-  private interface. A kernel without IPIP falls back to a plain route, and says so.
+- **A forward is a plain route** (`/32 via` the target's private address): it reaches the
+  target when the two hosts share the private network's link (OVH's vRack). It doesn't when a
+  router sits between them: through an AWS host's WireGuard tunnel, the gateway's peer drops a
+  packet whose source is the client's (allowed IPs are the host's tunnel address and its
+  machines'), and a router that still routes the address to the source sends it back (the route
+  names only the first hop). A move from or to an AWS host is as exposed as before forwarding.
+  Encapsulating forwards (IPIP from the source's own address) would close it, but creating the
+  device (`ip link add … type ipip external`) oopsed Docker Desktop's kernel (linuxkit
+  7.0.14: `rtnl_dev_link_net_capable` from `ipip_newlink`), so it isn't done: a host's kernel
+  must not be one command from a crash. A GRE or WireGuard-native path for forwards is the next
+  step, tried on the hosts' own kernel first.
 
 ## Not verified
 
@@ -351,6 +355,6 @@ Until gVisor does, a move keeps the peer's packets from being lost:
   to a new machined (`nbd::linux::reconfigure`) haven't run with a machine on them.
 - **A restored gVisor sandbox's retransmits** (above, "Why a restored sandbox doesn't
   retransmit"). The cause is in gVisor and stays: a packet lost for a reason other than the
-  move (the network itself, in the moments after the restore) still stalls a connection that
-  had data in flight at the checkpoint. Encapsulated forwards ran only in Docker, not through
-  WireGuard to an AWS host or across OVH's vRack.
+  move (the network itself, in the moments after the restore, or a forward through a router or
+  a WireGuard tunnel, above) still stalls a connection that had data in flight at the
+  checkpoint.

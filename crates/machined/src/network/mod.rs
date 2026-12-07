@@ -28,9 +28,6 @@ pub use machined_proto::{FLEET_GATEWAY, FLEET_NETWORK, FLEET_PREFIX};
 use crate::runtime::Machine;
 
 pub const BRIDGE: &str = "mbr0";
-/// The IPIP device (collect-metadata mode) a moved machine's packets are forwarded through,
-/// and forwarded packets for machines here arrive on (`setup::route_via`).
-pub const FORWARD_DEV: &str = "roll-fwd";
 pub const SUBNET: &str = "10.200.0.0/16";
 pub const PREFIX: u8 = 16;
 pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);

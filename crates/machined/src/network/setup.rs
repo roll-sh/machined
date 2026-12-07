@@ -9,9 +9,7 @@ use anyhow::{Context, bail};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use super::{
-    BRIDGE, BRIDGE_MAC, FLEET_GATEWAY, FORWARD_DEV, GATEWAY, PREFIX, PortNet, host_veth, netns,
-};
+use super::{BRIDGE, BRIDGE_MAC, FLEET_GATEWAY, GATEWAY, PREFIX, PortNet, host_veth, netns};
 
 async fn run(program: &str, args: &[&str]) -> anyhow::Result<String> {
     let out = Command::new(program)
@@ -54,29 +52,6 @@ pub async fn bridge() -> anyhow::Result<()> {
     run(
         "sysctl",
         &["-qw", &format!("net.ipv6.conf.{BRIDGE}.disable_ipv6=1")],
-    )
-    .await?;
-    if let Err(e) = forward_dev().await {
-        tracing::warn!(error = %e, "no IPIP device for moved machines' forwards; they go by plain routes");
-    }
-    Ok(())
-}
-
-/// The IPIP device forwards go out and come in through. Collect-metadata mode: one device
-/// takes every forward, each route naming its target. Loose reverse-path checks: what comes
-/// out of it is a client's packet, from wherever.
-async fn forward_dev() -> anyhow::Result<()> {
-    if run("ip", &["link", "show", FORWARD_DEV]).await.is_err() {
-        run(
-            "ip",
-            &["link", "add", FORWARD_DEV, "type", "ipip", "external"],
-        )
-        .await?;
-    }
-    run("ip", &["link", "set", FORWARD_DEV, "up"]).await?;
-    run(
-        "sysctl",
-        &["-qw", &format!("net.ipv4.conf.{FORWARD_DEV}.rp_filter=2")],
     )
     .await?;
     Ok(())
@@ -163,34 +138,9 @@ pub async fn route_add(addr: Ipv4Addr) -> anyhow::Result<()> {
 /// Sends what still reaches a moved machine's address here on to `via` (the move's target), so
 /// nothing the machine is sent while the fleet's routes switch is lost. `route_del` (its copy
 /// here deleted) or `route_add` (it runs here again) replaces it.
-///
-/// Encapsulated (IPIP to `via`, from this host's own address): a plain route would send a
-/// client's packet on with the client's source address, which a tunnel's allowed IPs or a
-/// cloud's source checks drop, and would name only the first hop, so a router between the two
-/// hosts that still routes the address here would send it straight back. Without the IPIP
-/// device, a plain route.
 pub async fn route_via(addr: Ipv4Addr, via: Ipv4Addr) -> anyhow::Result<()> {
     let to = format!("{addr}/32");
-    let via = via.to_string();
-    let encap = run(
-        "ip",
-        &[
-            "route",
-            "replace",
-            &to,
-            "encap",
-            "ip",
-            "dst",
-            &via,
-            "dev",
-            FORWARD_DEV,
-        ],
-    )
-    .await;
-    if let Err(e) = encap {
-        tracing::warn!(error = %e, %addr, "forwarding by a plain route");
-        run("ip", &["route", "replace", &to, "via", &via]).await?;
-    }
+    run("ip", &["route", "replace", &to, "via", &via.to_string()]).await?;
     Ok(())
 }
 
