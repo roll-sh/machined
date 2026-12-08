@@ -22,6 +22,8 @@ pub struct Config {
     pub pressure_available_bytes: u64,
     /// How long a machine stays stalled on memory before usage says it's thrashing.
     pub thrash_after: Duration,
+    /// How long a machine waits for a CPU (past its own quota) before usage says it's starved.
+    pub starve_after: Duration,
     /// How far back a machine's memory growth is measured, for who goes first under pressure.
     pub growth_window: Duration,
     /// How often usage carries each running machine's disk use and the host's disk size.
@@ -60,6 +62,7 @@ impl Config {
             usage_interval: Duration::from_secs(USAGE_INTERVAL_SECS),
             pressure_available_bytes: 1 << 30,
             thrash_after: crate::memory::THRASH_FOR,
+            starve_after: crate::cpu::STARVED_FOR,
             growth_window: crate::agent::GROWTH_WINDOW,
             disk_every: DISK_EVERY,
             backoff_base: Duration::from_millis(500),

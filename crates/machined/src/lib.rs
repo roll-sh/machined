@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod bundle;
 pub mod config;
+pub mod cpu;
 pub mod disk;
 pub mod enroll;
 pub mod files;

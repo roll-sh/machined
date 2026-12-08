@@ -9,7 +9,11 @@
 #     install.sh [--binary ./machined] [--allow-unencrypted] [--no-vm] \
 #       [--zfs-disks "/dev/nvme1n1 /dev/nvme2n1" [--zfs-wipe]] \
 #       [--private-addr 10.1.0.5/16 [--private-iface eno2]] [--fleet-network 10.0.0.0/8] \
-#       [--gateway 10.1.255.1 [--via-gateway 10.63.0.0/16]] [--aws]
+#       [--gateway 10.1.255.1 [--via-gateway 10.63.0.0/16]] [--aws] [--ksm]
+#
+# --ksm (VM tier only) turns on the kernel's samepage merging and marks VMs' memory mergeable
+# (MACHINED_KSM=1), tuned to scan about 40 MB/s. It's off by default: merging pages across
+# tenants is a side channel (README, "The VM tier"), so it's the fleet owner's call.
 #
 # An egress gateway (README, "Gateways") installs with --role gateway instead: no runsc, VMs or
 # ZFS; nftables, keepalived, conntrackd and WireGuard, `machined gateway config` for the pair's
@@ -86,7 +90,7 @@ KERNEL_SHA512_aarch64=a5228e3cb81aa43476dde597cca76c117ad7ca164c59316008d785b00a
 here=$(cd "$(dirname "$0")" && pwd)
 binary="$here/machined" args="" want_vm=1
 zfs_disks="" zfs_wipe=0 private_addr="" private_iface="" fleet_network="10.0.0.0/8" aws=0
-swap_gb=""
+swap_gb="" ksm=0
 gateway="" via_gateway="" role=machines
 site="" vip="" peer="" router_id="" priority=100 public_iface="" public_addr="" public_gateway=""
 control_plane="${MACHINED_CONTROL_PLANE:-}" enroll_token="${MACHINED_ENROLL_TOKEN:-}"
@@ -115,6 +119,7 @@ while [[ $# -gt 0 ]]; do
     --fleet-network) fleet_network="$2"; shift 2 ;;
     --aws) aws=1; shift ;;
     --swap-gb) swap_gb="$2"; shift 2 ;;
+    --ksm) ksm=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -414,6 +419,20 @@ fi
 [[ -n "$via_gateway" ]] && args="$args --via-gateway $via_gateway"
 [[ $aws -eq 1 ]] && args="$args --aws"
 
+# KSM: on (and tuned) only when asked, for VMs; otherwise left as the kernel has it, and
+# machined marks nothing mergeable.
+if [[ $ksm -eq 1 && $vm -eq 1 ]]; then
+  cat > /etc/tmpfiles.d/machined-ksm.conf <<'KSM'
+w /sys/kernel/mm/ksm/pages_to_scan - - - - 500
+w /sys/kernel/mm/ksm/sleep_millisecs - - - - 50
+w /sys/kernel/mm/ksm/run - - - - 1
+KSM
+  systemd-tmpfiles --create /etc/tmpfiles.d/machined-ksm.conf || echo "warning: KSM not turned on" >&2
+else
+  rm -f /etc/tmpfiles.d/machined-ksm.conf
+  ksm=0
+fi
+
 install -m 0755 "$binary" /usr/local/bin/machined
 install -d -m 0700 /etc/machined /var/lib/machined
 install -d -m 0711 /srv/machined
@@ -422,6 +441,7 @@ cat > /etc/machined/env <<ENV
 MACHINED_CONTROL_PLANE=$control_plane
 MACHINED_ARGS=${args# }
 MACHINED_VM=$vm
+MACHINED_KSM=$ksm
 ENV
 write_enroll_token
 install -m 0644 "$here/machined.service" /etc/systemd/system/machined.service

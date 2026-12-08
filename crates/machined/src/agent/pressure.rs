@@ -6,8 +6,9 @@
 //! room), stops it only when the sleep fails, and checks again.
 //!
 //! Which machine, in order ([`order`]):
-//! 1. Shared machines before VMs: a VM's memory is reserved and counted, so it never caused
-//!    this.
+//! 1. Shared machines before VMs. A VM counts for what it holds (its balloon gives back what
+//!    its guest frees, and the control plane places by that plus a margin), so one that grows
+//!    back can cause this too; it's slept after every shared machine, by the same rules.
 //! 2. A machine within its size is the last touched: one using under half its size goes after
 //!    every other option.
 //! 3. The machine whose use grew most over the last five minutes (`growth_window`) first, then

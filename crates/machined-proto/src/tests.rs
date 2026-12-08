@@ -250,6 +250,13 @@ fn the_wire_matches_the_fixtures() {
                     misses: 92_160,
                 }),
                 draining: false,
+                cpu: Some(HostCpu {
+                    interval_ms: 10_000,
+                    cores: 48.0,
+                    busy: 0.83,
+                    wait: 0.31,
+                    runnable: 52,
+                }),
             },
             machines: vec![MachineUsage {
                 id: "m_0123456789abcdefghijklmnop".into(),
@@ -267,6 +274,11 @@ fn the_wire_matches_the_fixtures() {
                     from_guest: false,
                 }),
                 disk_used_bytes: Some(9 << 30),
+                cpu: Some(CpuHealth {
+                    wait: 0.27,
+                    throttled: 0.05,
+                    starved: true,
+                }),
             }],
         }),
     );
@@ -876,4 +888,30 @@ fn a_vms_disks_count_its_swap() {
     };
     assert_eq!(size.disk_bytes(Tier::Shared), 10 << 30);
     assert_eq!(size.disk_bytes(Tier::Vm), 14 << 30);
+}
+
+#[test]
+fn a_vm_counts_for_what_it_holds_plus_a_margin_between_its_floor_and_its_size() {
+    let r = 8u64 << 30;
+    assert_eq!(vm_counted_bytes(r, None, false), r, "no report yet: whole");
+    assert_eq!(
+        vm_counted_bytes(r, Some(1 << 30), true),
+        r,
+        "reserved: whole"
+    );
+    assert_eq!(
+        vm_counted_bytes(r, Some(1 << 30), false),
+        r / 2,
+        "never under its floor"
+    );
+    let holds = 5u64 << 30;
+    assert_eq!(
+        vm_counted_bytes(r, Some(holds), false),
+        (holds as f64 + 0.15 * r as f64) as u64
+    );
+    assert_eq!(
+        vm_counted_bytes(r, Some(r), false),
+        r,
+        "never over its size"
+    );
 }

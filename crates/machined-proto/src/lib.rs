@@ -1134,6 +1134,27 @@ pub struct HostUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<CacheUsage>,
     pub draining: bool,
+    /// What machines' CPUs did since the previous report, when the host can tell (`None` on
+    /// the first report and from older hosts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<HostCpu>,
+}
+
+/// The CPU machines run on, over one report's interval.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct HostCpu {
+    /// The interval these cover, in milliseconds (each machine's `cpu_ms` too).
+    pub interval_ms: u64,
+    /// CPUs machines may use: the host's threads, or the quota of the cgroup machines run
+    /// under when it has one.
+    pub cores: f64,
+    /// The share of `cores` that was busy (0–1).
+    pub busy: f64,
+    /// The share of the interval some runnable task waited for a CPU (PSI `cpu` `some`,
+    /// 0–1): contention, whoever it hit.
+    pub wait: f64,
+    /// Runnable tasks at the end of it (`procs_running`).
+    pub runnable: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1171,7 +1192,52 @@ pub struct MachineUsage {
     /// is what its guest wrote and didn't discard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_used_bytes: Option<u64>,
+    /// How it fared for CPU since the last report, when the host can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<CpuHealth>,
 }
+
+/// A machine's CPU over one report's interval, from its cgroup on the host (a VM's VMM: the
+/// host's kernel, trusted). Waiting for a CPU because its neighbours have them (`wait`) is kept
+/// apart from being held to its own size by `cpu.max` (`throttled`): the first is the host's
+/// problem, the second is the machine using everything it bought.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CpuHealth {
+    /// The share of the interval it had work waiting for a CPU, past what its own `cpu.max`
+    /// held back (0–1).
+    pub wait: f64,
+    /// The share of the interval its own `cpu.max` held it back (0–1).
+    pub throttled: f64,
+    /// It has waited at least [`STARVED_WAIT`] of the time for [`STARVED_FOR_SECS`] or more:
+    /// starved by its neighbours, not by its size.
+    #[serde(default)]
+    pub starved: bool,
+}
+
+/// A VM's memory isn't held whole: the balloon's free page reports give back what its guest
+/// frees, so the control plane counts what its VMM really holds plus [`VM_MEMORY_MARGIN`] of
+/// its size, never under [`VM_MEMORY_FLOOR`] of it (and a reserved VM whole). A host takes a VM
+/// when its floor share fits; one that grows back is the memory ladder's (moves, then sleep,
+/// VMs last).
+pub const VM_MEMORY_MARGIN: f64 = 0.15;
+pub const VM_MEMORY_FLOOR: f64 = 0.5;
+
+/// What a VM of `reservation` bytes (its memory and the VMM's overhead) counts for, given what
+/// its VMM holds now: `None` (no report yet) or a reserved VM count whole.
+pub fn vm_counted_bytes(reservation: u64, holds: Option<u64>, reserved: bool) -> u64 {
+    let Some(holds) = holds.filter(|_| !reserved) else {
+        return reservation;
+    };
+    let r = reservation as f64;
+    (holds as f64 + VM_MEMORY_MARGIN * r)
+        .max(VM_MEMORY_FLOOR * r)
+        .min(r) as u64
+}
+
+/// The share of the time a machine waits for a CPU, past its own quota, that counts as starved
+/// once it lasts [`STARVED_FOR_SECS`].
+pub const STARVED_WAIT: f64 = 0.20;
+pub const STARVED_FOR_SECS: u64 = 30;
 
 /// A machine near or at its own memory limit: what its owner should be warned about. A shared
 /// machine's comes from its cgroup on the host (the host's kernel: trusted). A VM's comes from

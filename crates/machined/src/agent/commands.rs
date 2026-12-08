@@ -328,10 +328,14 @@ impl<R: Runtime> Agent<R> {
             ));
         }
         let host = self.runtime.host().await;
-        // A VM's memory is reserved: it must fit besides the floor kept for the host.
+        // A VM's floor share must fit besides the floor kept for the host: the balloon gives
+        // back what its guest doesn't use, and one that grows back is the pressure ladder's.
         let reserved = match spec.tier {
             Tier::Shared => 0,
-            Tier::Vm => (spec.size.memory_mb + VM_OVERHEAD_MIB) << 20,
+            Tier::Vm => {
+                let whole = (spec.size.memory_mb + VM_OVERHEAD_MIB) << 20;
+                (whole as f64 * machined_proto::VM_MEMORY_FLOOR) as u64
+            }
         };
         if host.memory_available_bytes < self.config.pressure_available_bytes + reserved {
             return Some(refuse(

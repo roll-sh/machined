@@ -46,6 +46,9 @@ pub struct Options {
     /// Make each VM a sparse swap file in its machine dir (the data dir is encrypted). Off
     /// with lazy volumes, where a VM's swap is a volume of its own.
     pub swap_files: bool,
+    /// Mark guest memory mergeable for the host's KSM (`--ksm`; off by default: page
+    /// deduplication across tenants is a side channel, docs in the README).
+    pub ksm: bool,
 }
 
 pub struct CloudHv {
@@ -312,6 +315,7 @@ impl CloudHv {
             rootfs_image: &rootfs,
             dns: self.fabric.dns(),
             swap,
+            ksm: self.opts.ksm,
         });
         self.reports
             .lock()
@@ -739,11 +743,13 @@ impl Runtime for CloudHv {
                         killed: r.killed.as_deref().map(crate::memory::killed_text),
                         from_guest: true,
                     });
+                let cpu = crate::cpu::cgroup(&crate::memory::cgroup_dir(&layout::cgroup(&o.id)));
                 Some(SandboxUsage {
                     id: o.id,
                     memory_bytes,
                     cpu_total_ms,
                     memory,
+                    cpu,
                 })
             })
             .collect()

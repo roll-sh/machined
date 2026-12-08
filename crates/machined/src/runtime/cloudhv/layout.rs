@@ -145,7 +145,15 @@ pub struct Boot<'a> {
     pub dns: &'a [Ipv4Addr],
     /// Whether the VM has a swap disk ([`Layout::swap_disk`]).
     pub swap: bool,
+    /// Its memory is mergeable by the host's KSM.
+    pub ksm: bool,
 }
+
+/// The balloon: never inflated by machined (`size=0`), it only carries the guest's free page
+/// reports, so memory the guest frees goes back to the host (the VMM's `memory.current`, what
+/// placement counts, falls with it); it deflates on the guest's OOM should it ever be
+/// inflated.
+pub const BALLOON: &str = "size=0,deflate_on_oom=on,free_page_reporting=on";
 
 fn path(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -188,10 +196,13 @@ pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
         format!("boot={}", spec.size.vcpus),
         "--memory".into(),
         format!(
-            "size={}M,hotplug_method=virtio-mem,hotplug_size={}M",
+            "size={}M,hotplug_method=virtio-mem,hotplug_size={}M{}",
             spec.size.memory_mb,
-            spec.size.memory_mb * HOTPLUG_FACTOR
+            spec.size.memory_mb * HOTPLUG_FACTOR,
+            if boot.ksm { ",mergeable=on" } else { "" }
         ),
+        "--balloon".into(),
+        BALLOON.into(),
         "--disk".into(),
         disk(boot.rootfs_image, ROOT_SERIAL, true),
         disk(&layout.scratch_disk(id), SCRATCH_SERIAL, false),
@@ -350,11 +361,17 @@ mod tests {
             rootfs_image: Path::new("/srv/machined/images/ab/rootfs.ext4"),
             dns: &[Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)],
             swap: true,
+            ksm: false,
         });
         assert_eq!(value_after(&args, "--cpus"), "boot=2");
         assert_eq!(
             value_after(&args, "--memory"),
             "size=4096M,hotplug_method=virtio-mem,hotplug_size=12288M"
+        );
+        assert_eq!(
+            value_after(&args, "--balloon"),
+            "size=0,deflate_on_oom=on,free_page_reporting=on",
+            "free memory goes back to the host"
         );
         assert_eq!(
             value_after(&args, "--api-socket"),

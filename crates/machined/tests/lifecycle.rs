@@ -294,6 +294,88 @@ async fn usage_says_when_a_machine_is_throttled_swapping_or_thrashing() {
 }
 
 #[tokio::test]
+async fn usage_says_when_a_machine_is_starved_of_cpu_but_not_when_it_uses_all_it_bought() {
+    let mut cp = ControlPlane::start().await;
+    let mut host = Host::new(&cp);
+    host.config.usage_interval = Duration::from_millis(50);
+    host.config.starve_after = Duration::from_millis(300);
+    host.start();
+    let mut link = cp.next_link().await;
+    link.hello().await;
+    link.run("c_1", create("m_crowded")).await;
+    link.run("c_2", create("m_own")).await;
+    // The kernel's counters run with the clock: the crowded machine waits 35 % of the time
+    // for its neighbours; the other is held to its own size 60 % of it (its pressure is just
+    // that); the host is 90 % busy with some task waiting half the time.
+    let runtime = host.runtime.clone();
+    let t0 = std::time::Instant::now();
+    let ticker = tokio::spawn(async move {
+        loop {
+            let us = t0.elapsed().as_micros() as f64;
+            let at = |share: f64| (us * share) as u64;
+            runtime.set_cpu(
+                "m_crowded",
+                machined::cpu::Counters {
+                    usage_us: at(1.0),
+                    throttled_us: 0,
+                    some_us: at(0.35),
+                },
+            );
+            runtime.set_cpu(
+                "m_own",
+                machined::cpu::Counters {
+                    usage_us: at(2.0),
+                    throttled_us: at(0.6),
+                    some_us: at(0.6),
+                },
+            );
+            runtime.set_host_cpu(machined::cpu::HostCounters {
+                cores: 8.0,
+                busy_us: at(8.0 * 0.9),
+                total_us: None,
+                some_us: at(0.5),
+                runnable: 11,
+            });
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let started = std::time::Instant::now();
+    let u = loop {
+        if let HostMessage::Usage(u) = link.recv_any().await
+            && u.machines
+                .iter()
+                .any(|m| m.id == "m_crowded" && m.cpu.is_some_and(|c| c.starved))
+        {
+            break u;
+        }
+    };
+    ticker.abort();
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "starved only once it lasted"
+    );
+    let cpu = |id: &str| u.machines.iter().find(|m| m.id == id).unwrap().cpu.unwrap();
+    assert!(
+        (cpu("m_crowded").wait - 0.35).abs() < 0.1,
+        "{:?}",
+        cpu("m_crowded")
+    );
+    let own = cpu("m_own");
+    assert!(
+        !own.starved && own.wait < 0.1,
+        "its own quota isn't starving: {own:?}"
+    );
+    assert!((own.throttled - 0.6).abs() < 0.1, "{own:?}");
+    let h = u.host.cpu.expect("the host's CPU");
+    assert_eq!(h.cores, 8.0);
+    assert!(
+        (h.busy - 0.9).abs() < 0.1 && (h.wait - 0.5).abs() < 0.1,
+        "{h:?}"
+    );
+    assert!(h.interval_ms > 0);
+}
+
+#[tokio::test]
 async fn usage_carries_each_machines_disk_and_the_hosts_disk_size_about_once_a_minute() {
     let mut cp = ControlPlane::start().await;
     let mut host = Host::new(&cp);

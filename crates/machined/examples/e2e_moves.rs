@@ -10,7 +10,7 @@
 //!
 //! `e2e_moves <listen addr> <image> <with vm: yes|no>`; `E2E_MOVES` busy moves per row (10),
 //! `E2E_QUIET_MOVES` quiet ones (3), `E2E_RELEASED_WAKES` released wakes (6; `E2E_RELEASED_ONLY`
-//! runs only those).
+//! runs only those). `E2E_CPU=1` runs only the CPU contention row ([`cpu_row`]).
 //!
 //! Then a quiet machine is slept, released and woken again `E2E_RELEASED_WAKES` times, by one
 //! `prepare {run: true}` each, alternately on the host it was released from (which takes back the
@@ -90,7 +90,27 @@ async fn main() {
     let quiet_moves = env_number("E2E_QUIET_MOVES", 3);
     let released_wakes = env_number("E2E_RELEASED_WAKES", 6);
     let released_only = std::env::var("E2E_RELEASED_ONLY").is_ok_and(|v| v == "1");
+    let cpu_only = std::env::var("E2E_CPU").is_ok_and(|v| v == "1");
     let fleet = Fleet::start(listen).await;
+    if cpu_only {
+        let ok = match cpu_row(&fleet, image).await {
+            Ok(ok) => ok,
+            Err(e) => {
+                println!("e2e-moves: FAIL: cpu: {e}");
+                false
+            }
+        };
+        if fleet.leaked() {
+            println!("e2e-moves: FAIL: a key or a presigned URL came up the link where it mustn't");
+            std::process::exit(1);
+        }
+        if !ok {
+            println!("e2e-moves: control plane: FAIL");
+            std::process::exit(1);
+        }
+        println!("e2e-moves: control plane: PASS");
+        return;
+    }
 
     let mut rows = Vec::new();
     let mut failed = false;
@@ -435,6 +455,297 @@ async fn measure(
     }
     fleet.delete(&machine).await?;
     Ok(row)
+}
+
+/// One core's work, forever (boots on 9001).
+const SPIN1: &str = "echo boot >> \"$HOME/boots\"; (while :; do :; done) & \
+    exec nc -lk -p 9001 -e cat \"$HOME/boots\"";
+/// Two cores' work, forever (boots on 9001).
+const SPIN2: &str = "echo boot >> \"$HOME/boots\"; (while :; do :; done) & \
+    (while :; do :; done) & exec nc -lk -p 9001 -e cat \"$HOME/boots\"";
+
+/// The next usage report from `host` after the first `seen` of them, and how many there are now.
+async fn next_report(fleet: &Fleet, host: usize, seen: usize) -> (usize, Instant, Usage) {
+    loop {
+        let notified = fleet.shared.changed.notified();
+        if let Some((at, usage)) = fleet
+            .shared
+            .usage
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(h, _, _)| *h == host)
+            .nth(seen)
+            .map(|(_, at, u)| (*at, u.clone()))
+        {
+            return (seen + 1, at, usage);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+    }
+}
+
+/// CPU contention, end to end: host a's machines may use 2 CPUs (the script caps their parent
+/// cgroup, which machined reads as the host's cores). A 1-vCPU machine spins one core; then two
+/// 2-vCPU neighbours start spinning two each, so it gets well under the core it bought and waits
+/// for a CPU most of the time. machined must say it's `starved` once that lasted
+/// `--starve-after-secs`, and the host hot. This control plane stands in for the machines repo's
+/// CPU mover with its rule (`machines::cpu`): a host busy at or over 80 % for 30 s, or a starved
+/// machine on a host over 65 %, is projected at the larger of what it ran and what its machines
+/// want (each one's cores over the share of the time it got to run, at most its vCPUs), and its
+/// machines with the most demand are live-moved away (up to two at once, a 5 s gap wait) until
+/// it's projected under 70 %; it's judged only on reports wholly after the last moves, and keeps
+/// on while it's over 70 %. The crowded machine itself stays, to be measured. Measured: load
+/// start → `starved` reported → the moves → the first report in which the machine no longer
+/// waits (under 20 %). The machine must never restart.
+async fn cpu_row(fleet: &Fleet, image: &str) -> Result<bool, String> {
+    println!("e2e-moves: == cpu contention");
+    let victim = fleet
+        .create_sized(
+            "m_e2ecpu20",
+            Tier::Shared,
+            1,
+            SPIN1,
+            image,
+            Ipv4Addr::new(10, 64, 0, 20),
+        )
+        .await?;
+    let mut seen = fleet
+        .shared
+        .usage
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(h, _, _)| *h == 0)
+        .count();
+    // Alone, it has its core: two full reports.
+    let mut alone = None;
+    for _ in 0..3 {
+        let (n, _, usage) = next_report(fleet, 0, seen).await;
+        seen = n;
+        alone = usage.machines.iter().find(|m| m.id == victim.id).cloned();
+        let host = usage.host.cpu.unwrap_or_default();
+        println!(
+            "e2e-moves: cpu: alone: host {:.0} % busy of {:.1} cores; machine {:?}",
+            host.busy * 100.0,
+            host.cores,
+            alone.as_ref().map(|m| (m.cpu_ms, m.cpu))
+        );
+    }
+    let alone = alone.ok_or("the machine isn't in host a's reports")?;
+    if alone.cpu.is_some_and(|c| c.starved) {
+        return Err("the machine was starved alone".into());
+    }
+
+    let load = Instant::now();
+    let mut neighbours = Vec::new();
+    for (id, last) in [("m_e2ecpu21", 21), ("m_e2ecpu22", 22)] {
+        neighbours.push(
+            fleet
+                .create_sized(
+                    id,
+                    Tier::Shared,
+                    2,
+                    SPIN2,
+                    image,
+                    Ipv4Addr::new(10, 64, 0, last),
+                )
+                .await?,
+        );
+    }
+    println!(
+        "e2e-moves: cpu: load started (two 2-vCPU neighbours spinning), {} ms to create them",
+        load.elapsed().as_millis()
+    );
+
+    let secs = |t: Instant| t.duration_since(load).as_secs_f64();
+    let mut window: Vec<(Instant, f64)> = Vec::new();
+    let mut detected: Option<Instant> = None;
+    let mut moves: Vec<(String, Instant, Instant, MoveReport)> = Vec::new();
+    let mut relieved: Option<(Instant, f64, CpuHealth)> = None;
+    let mut contended: Option<(f64, CpuHealth)> = None;
+    let mut last_done: Option<Instant> = None;
+    let until = load + Duration::from_secs(300);
+    while Instant::now() < until {
+        let (n, at, usage) = next_report(fleet, 0, seen).await;
+        seen = n;
+        let host = usage.host.cpu.unwrap_or_default();
+        let interval = Duration::from_millis(host.interval_ms.max(1));
+        let Some(me) = usage.machines.iter().find(|m| m.id == victim.id) else {
+            return Err("the machine left host a's reports".into());
+        };
+        let health = me.cpu.unwrap_or_default();
+        let cores = me.cpu_ms as f64 / host.interval_ms.max(1) as f64;
+        let others: Vec<String> = usage
+            .machines
+            .iter()
+            .filter(|m| m.id != victim.id)
+            .map(|m| {
+                format!(
+                    "{} {:.2}",
+                    m.id,
+                    m.cpu_ms as f64 / host.interval_ms.max(1) as f64
+                )
+            })
+            .collect();
+        println!(
+            "e2e-moves: cpu: +{:.1} s: host {:.0} % busy, wait {:.0} %, {} runnable; machine {cores:.2} cores, wait {:.0} %, throttled {:.0} %, starved {}; others [{}]",
+            secs(at),
+            host.busy * 100.0,
+            host.wait * 100.0,
+            host.runnable,
+            health.wait * 100.0,
+            health.throttled * 100.0,
+            health.starved,
+            others.join(", ")
+        );
+        // A report covers the interval before it: only one wholly after the last move counts.
+        let fresh = last_done.is_none_or(|d| at.checked_sub(interval).is_some_and(|s| s >= d));
+        if !fresh {
+            continue;
+        }
+        if health.starved && detected.is_none() {
+            detected = Some(at);
+            contended = Some((cores, health));
+        }
+        if !moves.is_empty() && health.wait < STARVED_WAIT {
+            relieved = Some((at, cores, health));
+            break;
+        }
+        window.push((at, host.busy));
+        let latest = at;
+        window.retain(|(t, _)| latest.duration_since(*t) < Duration::from_secs(30));
+        let spans = window
+            .first()
+            .is_some_and(|(t, _)| latest.duration_since(*t) + interval >= Duration::from_secs(28));
+        let hot = (spans && window.iter().all(|(_, b)| *b >= 0.80))
+            || (health.starved && host.busy >= 0.65);
+        let mean = window.iter().map(|(_, b)| b).sum::<f64>() / window.len().max(1) as f64;
+        let relieving = !moves.is_empty() && mean > 0.70;
+        if !(hot || relieving) {
+            continue;
+        }
+        // Demand: what each machine would use if it had the CPUs.
+        let vcpus = |id: &str| if id == victim.id { 1.0 } else { 2.0 };
+        let mut wants: Vec<(String, f64)> = usage
+            .machines
+            .iter()
+            .map(|m| {
+                let used = m.cpu_ms as f64 / host.interval_ms.max(1) as f64;
+                let wait = m.cpu.map_or(0.0, |c| c.wait).clamp(0.0, 0.75);
+                (
+                    m.id.clone(),
+                    (used / (1.0 - wait)).min(vcpus(&m.id)).max(used),
+                )
+            })
+            .collect();
+        let wanted: f64 = wants.iter().map(|(_, d)| d).sum();
+        let projected = (host.busy * host.cores).max(wanted);
+        let mut needed = projected - 0.70 * host.cores;
+        if needed <= 0.0 {
+            continue;
+        }
+        wants.retain(|(id, _)| *id != victim.id);
+        wants.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut chosen = Vec::new();
+        for (id, d) in wants {
+            if needed <= 0.0 || chosen.len() == 2 {
+                break;
+            }
+            if let Some(i) = neighbours.iter().position(|n| n.id == id) {
+                needed -= d;
+                chosen.push(neighbours.remove(i));
+            }
+        }
+        if chosen.is_empty() {
+            continue;
+        }
+        let started = Instant::now();
+        println!(
+            "e2e-moves: cpu: +{:.1} s: host a is {} (projected {projected:.2} cores, wanted {wanted:.2}); moving {:?} to b",
+            secs(started),
+            if hot { "hot" } else { "still over 70 %" },
+            chosen.iter().map(|m| m.id.as_str()).collect::<Vec<_>>()
+        );
+        let reports = match &mut chosen[..] {
+            [one] => vec![fleet.move_once(one, 5).await?],
+            [one, two] => {
+                let (r1, r2) = tokio::join!(fleet.move_once(one, 5), fleet.move_once(two, 5));
+                vec![r1?, r2?]
+            }
+            _ => unreachable!(),
+        };
+        let done = Instant::now();
+        for (m, report) in chosen.iter().zip(reports) {
+            println!(
+                "e2e-moves: cpu: +{:.1} s: {} moved in {} ms (pause {} ms)",
+                secs(done),
+                m.id,
+                report.total_ms,
+                report.pause_ms
+            );
+            moves.push((m.id.clone(), started, done, report));
+        }
+        last_done = Some(done);
+        window.clear();
+        neighbours.extend(chosen);
+    }
+
+    let booted = boots(victim.addr).await?;
+    let mut ok = true;
+    println!();
+    println!(
+        "| Load → starved | → first move | → relief | Moves | Machine's cores contended → relieved | Its wait contended → relieved | Restarts |"
+    );
+    println!("|---|---|---|---|---|---|---|");
+    let fmt = |t: Option<Instant>| t.map_or("never".to_string(), |t| format!("{:.1} s", secs(t)));
+    println!(
+        "| {} | {} | {} | {} | {} → {} | {} → {} | {} |",
+        fmt(detected),
+        fmt(moves.first().map(|m| m.1)),
+        fmt(relieved.map(|r| r.0)),
+        moves.len(),
+        contended.map_or("?".into(), |c| format!("{:.2}", c.0)),
+        relieved.map_or("?".into(), |r| format!("{:.2}", r.1)),
+        contended.map_or("?".into(), |c| format!("{:.0} %", c.1.wait * 100.0)),
+        relieved.map_or("?".into(), |r| format!("{:.0} %", r.2.wait * 100.0)),
+        booted.saturating_sub(1)
+    );
+    if let (Some(d), Some((r, _, _))) = (detected, relieved) {
+        println!(
+            "e2e-moves: cpu: starved → relieved {:.1} s; load → relieved {:.1} s",
+            r.duration_since(d).as_secs_f64(),
+            secs(r)
+        );
+    }
+    if detected.is_none() {
+        println!("e2e-moves: FAIL: cpu: the machine was never reported starved");
+        ok = false;
+    }
+    match relieved {
+        None => {
+            println!("e2e-moves: FAIL: cpu: the machine was never relieved");
+            ok = false;
+        }
+        Some((_, cores, health)) => {
+            if cores < 0.8 {
+                println!("e2e-moves: FAIL: cpu: relieved, it has {cores:.2} of the core it bought");
+                ok = false;
+            }
+            if health.starved {
+                println!("e2e-moves: FAIL: cpu: relieved, but still marked starved");
+                ok = false;
+            }
+        }
+    }
+    if booted != 1 {
+        println!("e2e-moves: FAIL: cpu: the machine booted {booted} times");
+        ok = false;
+    }
+    for n in &neighbours {
+        fleet.delete(n).await?;
+    }
+    fleet.delete(&victim).await?;
+    Ok(ok)
 }
 
 /// `$E2E_DIAG`, when set: what the script wants to see at a reset or a stall, before anything is
@@ -797,6 +1108,7 @@ impl Echo {
 struct Placed {
     id: String,
     tier: Tier,
+    vcpus: u32,
     command: String,
     image: String,
     addr: Ipv4Addr,
@@ -812,7 +1124,7 @@ impl Placed {
             id: self.id.clone(),
             image: self.image.clone(),
             size: Size {
-                vcpus: 1,
+                vcpus: self.vcpus,
                 memory_mb: 256,
                 disk_gb: 1,
             },
@@ -844,6 +1156,8 @@ struct Shared {
     arrived: Mutex<HashMap<String, u64>>,
     /// Each host's last `quiet` per machine.
     quiet: Mutex<HashMap<(usize, String), bool>>,
+    /// Every usage report: (host, when it came, the report).
+    usage: Mutex<Vec<(usize, Instant, Usage)>>,
     changed: Notify,
     /// Every frame the hosts sent, to check no key or URL came up.
     seen: Mutex<String>,
@@ -953,9 +1267,22 @@ impl Fleet {
         image: &str,
         addr: Ipv4Addr,
     ) -> Result<Placed, String> {
+        self.create_sized(id, tier, 1, command, image, addr).await
+    }
+
+    async fn create_sized(
+        &self,
+        id: &str,
+        tier: Tier,
+        vcpus: u32,
+        command: &str,
+        image: &str,
+        addr: Ipv4Addr,
+    ) -> Result<Placed, String> {
         let machine = Placed {
             id: id.into(),
             tier,
+            vcpus,
             command: command.into(),
             image: image.into(),
             addr,
@@ -1404,10 +1731,15 @@ impl HostLink {
             }
             HostMessage::Usage(usage) => {
                 let mut quiet = shared.quiet.lock().unwrap();
-                for m in usage.machines {
-                    quiet.insert((self.index, m.id), m.quiet);
+                for m in &usage.machines {
+                    quiet.insert((self.index, m.id.clone()), m.quiet);
                 }
                 drop(quiet);
+                shared
+                    .usage
+                    .lock()
+                    .unwrap()
+                    .push((self.index, Instant::now(), usage));
                 shared.changed.notify_waiters();
             }
             HostMessage::Leaving { at } => println!("e2e-moves: host {host}: leaving at {at}"),

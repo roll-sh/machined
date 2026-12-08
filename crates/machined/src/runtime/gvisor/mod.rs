@@ -450,12 +450,14 @@ impl Runtime for Gvisor {
                 Some(stats) => stats,
                 None => self.runsc.stats(&c.id).await.unwrap_or((0, 0)),
             };
-            let memory = crate::memory::signals(&crate::memory::cgroup_dir(&Self::cgroup(&c.id)));
+            let dir = crate::memory::cgroup_dir(&Self::cgroup(&c.id));
+            let memory = crate::memory::signals(&dir);
             out.push(SandboxUsage {
                 id: c.id,
                 memory_bytes,
                 cpu_total_ms,
                 memory,
+                cpu: crate::cpu::cgroup(&dir),
             });
         }
         out

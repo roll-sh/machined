@@ -55,6 +55,7 @@ struct FakeMachine {
     /// The OOM killer ended it (cleared by its next boot).
     oom: bool,
     signals: Option<crate::memory::Signals>,
+    cpu: Option<crate::cpu::Counters>,
 }
 
 /// Distinct, incompressible-ish bytes per machine.
@@ -93,6 +94,7 @@ struct State {
     routes: BTreeMap<String, Route>,
     fail_next: HashMap<Op, RuntimeError>,
     calls: HashMap<Op, usize>,
+    host_cpu: Option<crate::cpu::HostCounters>,
 }
 
 pub struct Fake {
@@ -191,6 +193,18 @@ impl Fake {
         }
     }
 
+    /// What the machine's cgroup says about its CPU from now on (counters since its boot).
+    pub fn set_cpu(&self, id: &str, cpu: crate::cpu::Counters) {
+        if let Some(m) = self.lock().machines.get_mut(id) {
+            m.cpu = Some(cpu);
+        }
+    }
+
+    /// What the host's CPU counters say from now on.
+    pub fn set_host_cpu(&self, cpu: crate::cpu::HostCounters) {
+        self.lock().host_cpu = Some(cpu);
+    }
+
     /// Where the machine's fleet address goes, if anywhere.
     pub fn route(&self, id: &str) -> Option<Route> {
         self.lock().routes.get(id).copied()
@@ -251,6 +265,7 @@ impl Fake {
         m.running = true;
         m.oom = false;
         m.signals = None;
+        m.cpu = None;
         m.memory_mb = None;
         if m.memory_bytes == 0 {
             m.memory_bytes = DEFAULT_MACHINE_MEMORY;
@@ -505,19 +520,23 @@ impl Runtime for Fake {
                     memory_bytes: m.memory_bytes,
                     cpu_total_ms: m.cpu_ms,
                     memory: m.signals.clone(),
+                    cpu: m.cpu,
                 }
             })
             .collect()
     }
 
     async fn host(&self) -> HostStats {
-        let machines: u64 = self
-            .lock()
-            .machines
-            .values()
-            .filter(|m| m.running)
-            .map(|m| m.memory_bytes)
-            .sum();
+        let (machines, cpu) = {
+            let state = self.lock();
+            let used: u64 = state
+                .machines
+                .values()
+                .filter(|m| m.running)
+                .map(|m| m.memory_bytes)
+                .sum();
+            (used, state.host_cpu)
+        };
         HostStats {
             memory_total_bytes: self.memory_total,
             memory_available_bytes: self
@@ -529,6 +548,7 @@ impl Runtime for Fake {
             disk_total_bytes: 500 << 30,
             disk_free_bytes: 400 << 30,
             disk_quota_enforced: false,
+            cpu,
         }
     }
 

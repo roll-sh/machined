@@ -88,6 +88,8 @@ pub struct Agent<R> {
     cpu_seen: Mutex<HashMap<String, u64>>,
     /// Each running machine's `memory.high` count at its last report, for `throttled`.
     high_seen: Mutex<HashMap<String, u64>>,
+    /// CPU counters at the last report, for what each interval says.
+    cpu: Mutex<crate::cpu::Tracker>,
     /// Since when each machine has been stalled on memory, for `thrashing`.
     stalled_since: Mutex<HashMap<String, Instant>>,
     /// Each running machine's recent memory use, for who grew under pressure.
@@ -186,6 +188,7 @@ impl<R: Runtime> Agent<R> {
             cpu_seen: Mutex::default(),
             high_seen: Mutex::default(),
             stalled_since: Mutex::default(),
+            cpu: Mutex::default(),
             memory_history: Mutex::default(),
             disk_sampled: Mutex::default(),
             cache_percent: Mutex::new((70, 65)),
@@ -769,7 +772,9 @@ impl<R: Runtime> Agent<R> {
         let mut seen = self.cpu_seen.lock().unwrap_or_else(|e| e.into_inner());
         let mut high_seen = self.high_seen.lock().unwrap_or_else(|e| e.into_inner());
         let mut stalled = self.stalled_since.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cpu = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
+        let host_cpu = host.cpu.and_then(|c| cpu.host(now, c));
         let machines = sandboxes
             .into_iter()
             .map(|s| {
@@ -797,7 +802,14 @@ impl<R: Runtime> Agent<R> {
                         from_guest: m.from_guest,
                     }
                 });
+                let cpu_health = s
+                    .cpu
+                    .and_then(|c| cpu.machine(&s.id, now, c, self.config.starve_after));
+                if cpu_health.is_some_and(|c| c.starved) {
+                    warn!(machine = %s.id, wait = cpu_health.map(|c| c.wait), "the machine is starved of CPU by its neighbours");
+                }
                 MachineUsage {
+                    cpu: cpu_health,
                     // A restarted sandbox counts from zero again.
                     cpu_ms: s.cpu_total_ms.checked_sub(before).unwrap_or(s.cpu_total_ms),
                     memory_bytes: s.memory_bytes,
@@ -813,6 +825,7 @@ impl<R: Runtime> Agent<R> {
         seen.retain(|id, _| machines.iter().any(|m| &m.id == id));
         high_seen.retain(|id, _| machines.iter().any(|m| &m.id == id));
         stalled.retain(|id, _| machines.iter().any(|m| &m.id == id));
+        cpu.retain(&machines.iter().map(|m| m.id.as_str()).collect::<Vec<_>>());
         self.memory_history
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -833,6 +846,7 @@ impl<R: Runtime> Agent<R> {
                 disk_total_bytes: disk_total,
                 cache: self.storage.cache(),
                 draining: self.draining(),
+                cpu: host_cpu,
             },
             machines,
         }

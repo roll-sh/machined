@@ -155,10 +155,21 @@ user: each one is a machine running `roll agent up`.
     refreservation=none fleet/reserve`).
   - **A VM's swap counts**: its swap disk is the size of its memory, so a create needs
     `disk_gb` plus that free (`Size::disk_bytes`), as placement counts it.
-- **CPU: no machine starves its neighbours.** Every machine's cgroup has `cpu.max` of its vCPUs
-  (a VM's VMM a quarter CPU more, for its I/O threads), so one pegging its vCPUs gets exactly
-  them. `cpu.weight` is 100 per vCPU for a shared machine and 200 for a VM's: under contention
-  VMs' vCPUs win, and shared machines share by size.
+- **CPU: no machine starves its neighbours, and none is throttled below its size.** Every
+  machine's cgroup has `cpu.max` of its vCPUs (a VM's VMM a quarter CPU more, for its I/O
+  threads), so one pegging its vCPUs gets exactly them, all month. `cpu.weight` is 100 per vCPU
+  for a shared machine and 200 for a VM's: under contention VMs' vCPUs win, and shared machines
+  share by size. Contention is measured and reported, and the control plane moves machines
+  away (its docs/moves.md, "CPU"; `cpu.rs`):
+  - **Per host**, each usage report: how busy its cores were (`/proc/stat`; or, when the
+    machines' parent cgroup has a `cpu.max`, CPUs kept back for the host, that cgroup's use
+    against its quota), PSI `cpu` `some` (`wait`) and `procs_running` (`runnable`).
+  - **Per machine**: `wait`, the share of the interval it waited for a CPU because others had
+    them (its cgroup's `cpu.pressure` `some`, less the share its own `cpu.max` throttled it,
+    `cpu.stat`'s `throttled_usec`: a throttled task counts in PSI too, and waiting at its own
+    size is using what it bought); `throttled`; and `starved` once `wait` stayed at 20 % or more
+    for `--starve-after-secs` (30). machined logs it; the control plane tells the machine's
+    owner and moves its busy neighbours.
 - **Isolation, always on:**
   - gVisor (`runsc`, systrap platform), every machine its own sandbox, non-root inside.
   - A network namespace per machine on a bridge where machines can't reach each other, and an
@@ -187,6 +198,22 @@ user: each one is a machine running `roll agent up`.
     restart, which finds it again by its API socket) and in cgroup `/machined/<id>` with
     `memory.max` = memory + 160 MiB, entered before it allocates guest memory. Usage is that
     cgroup's `memory.current` (guest memory the VM touched plus the VMM's own) and `cpu.stat`.
+  - **A VM gives memory back like a shared machine**: `--balloon
+    size=0,deflate_on_oom=on,free_page_reporting=on`. The guest reports pages it frees and the
+    VMM drops them, so `memory.current` follows what the guest really uses; the balloon is never
+    inflated (`size=0`), and deflates if the guest runs out. machined-init drops idle page cache:
+    once the guest has been under 5 % CPU for two minutes, every 30 s it asks its root cgroup's
+    `memory.reclaim` for a quarter of the cache past 64 MiB (or 5 % of memory), at most 256 MiB,
+    with `swappiness=0` (file pages only; anonymous memory is never pushed to swap for this).
+    The control plane places a VM by what it holds plus 15 % of its size, at least half its
+    size (`machined_proto::vm_counted_bytes`); a create here needs that half free above the
+    pressure floor, a resize the whole growth. A VM that grows back is slept by the memory floor
+    after every shared machine, and moved by the control plane's memory mover.
+  - **KSM** (`--ksm`, off by default): `mergeable=on` on the VM's memory, so the kernel's
+    samepage merging can share identical pages across VMs. Off unless the operator turns it
+    on, because merging across tenants is a side channel: a VM can time copy-on-write faults to
+    learn whether another holds a page (and Rowhammer can flip shared pages). It's the fleet
+    owner's call; the installer's `--ksm` also tunes `/sys/kernel/mm/ksm`.
   - **The guest**: the pinned kernel configures eth0 from `ip=` on its command line (address
     from the slot, the gateway, up to two resolvers). `machined-init` mounts the image
     read-only under an overlay whose upper layer is the scratch disk, mounts the home disk at
@@ -454,7 +481,10 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   `/proc/meminfo` shows after a resize wasn't checked.) Then its disk: it writes 20 MiB to its home, and the next disk
   sample in usage (`--disk-every-secs 5` here) says it uses 20 MiB, with the host's disk size.
 - Memory: `--pressure-available-mb` (1024), `--thrash-after-secs` (60). The installer's
-  `--swap-gb` (default half the memory, at most 64; 0 for none).
+  `--swap-gb` (default half the memory, at most 64; 0 for none). `--ksm` (`MACHINED_KSM`; off)
+  marks VMs' memory mergeable: see "The VM tier" for why it's off.
+- CPU: `--starve-after-secs` (30): how long a machine waits for a CPU (20 % of the time or more,
+  past its own quota) before usage says it's starved.
 - Volumes: `--lazy-volumes`, `--zfs-root <pool>/m` (each machine's unwritten-back data),
   `--chunk-cache` (`<data>/lazy/cache`), `--chunk-kib` (1024), `--plain-cache-mib` (256),
   `--writeback-secs` (5).
@@ -512,7 +542,9 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
 
 - Moves:
   - `scripts/e2e-moves.sh` ran with real gVisor and lazy volumes in Docker Desktop (no KVM:
-    the VM row is skipped): docs/lazy.md, "Measured". Unverified: Cloud Hypervisor's
+    the VM row is skipped): docs/lazy.md, "Measured". `E2E_CPU=1` measures CPU contention: a
+    machine crowded on a host capped at 2 CPUs is reported starved and its neighbours are
+    moved away (the numbers are in the pull request that added it). Unverified: Cloud Hypervisor's
     `send-migration`/`receive-migration` over the relay, and a VM's volumes adopted on another
     host.
   - The control plane's half of the gateways (enrolling them, the route table, waiting for
@@ -542,8 +574,11 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
 - The VM tier:
   - `scripts/e2e-vm.sh` hasn't run on a KVM host yet (only the guest, under QEMU, and Cloud
     Hypervisor's parsing of both command lines were checked).
-  - Give idle VM memory back: virtio-balloon with free page reporting (the guest kernel has
-    both), and then have the control plane count a VM's real use instead of its full size.
+  - A VM's balloon, free page reporting and machined-init's page cache trimming haven't run
+    under KVM (no KVM here): the guest kernel's config has `CONFIG_VIRTIO_BALLOON`,
+    `CONFIG_PAGE_REPORTING` and memcg v2, and Cloud Hypervisor's parsing of the boot line was
+    checked, but how much a real idle guest gives back, and how fast, isn't measured. Neither
+    is KSM's saving.
   - A guest kernel of our own with netfilter, bridge and IPv6, so Docker's default network
     works in a VM.
   - The pinned guest kernel has no PSI (`# CONFIG_PSI is not set`), so a VM's `thrashing`

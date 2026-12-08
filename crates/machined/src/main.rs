@@ -131,6 +131,10 @@ struct RunArgs {
     /// How long a machine stays stalled on memory (PSI) before usage says it's thrashing.
     #[arg(long, default_value_t = 60)]
     thrash_after_secs: u64,
+    /// Usage says a machine is `cpu_starved` once it has waited for a CPU (past its own quota)
+    /// a fifth of the time for this long.
+    #[arg(long, default_value_t = machined_proto::STARVED_FOR_SECS)]
+    starve_after_secs: u64,
     /// How often usage carries each running machine's disk use (for its owner's warnings) and
     /// the host's disk size (for its watermarks).
     #[arg(long, default_value_t = 60)]
@@ -154,6 +158,11 @@ struct RunArgs {
     /// The guest's init, a static Linux binary.
     #[arg(long, default_value = "/usr/local/lib/machined/machined-init")]
     vm_init: PathBuf,
+    /// Mark VMs' memory mergeable for the host's KSM (the installer's `--ksm` turns KSM on).
+    /// Off by default: merging identical pages across tenants is a side channel (README,
+    /// "The VM tier").
+    #[arg(long, env = "MACHINED_KSM")]
+    ksm: bool,
     /// Machines' disks are lazy volumes (docs/lazy.md): served from encrypted chunks in object
     /// storage, fetched as they're read, written back every `--writeback-secs`. The host then
     /// takes part in moves, and in wakes and restores from object storage.
@@ -384,6 +393,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     config.enroll_token_file = args.enroll_token_file.clone();
     config.pressure_available_bytes = args.pressure_available_mb << 20;
     config.thrash_after = std::time::Duration::from_secs(args.thrash_after_secs);
+    config.starve_after = std::time::Duration::from_secs(args.starve_after_secs);
     config.disk_every = std::time::Duration::from_secs(args.disk_every_secs.max(1));
     config.private_addr = args.private_addr;
     config.move_port = args.move_port;
@@ -491,6 +501,7 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
             // With lazy volumes a VM's swap is a volume of its own (in its encrypted dataset
             // or on dm-crypt), never a file in the data dir.
             swap_files: !storage.replication(),
+            ksm: args.ksm,
         };
         match CloudHv::unavailable(&opts) {
             None => Some(CloudHv::new(opts, fabric, registry).await?),

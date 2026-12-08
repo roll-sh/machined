@@ -92,6 +92,7 @@ pub fn read_host(data_dir: &Path) -> HostStats {
         disk_total_bytes,
         disk_free_bytes,
         disk_quota_enforced: crate::disk::project_quotas(data_dir).is_some(),
+        cpu: crate::cpu::host(cpus()),
     }
 }
 

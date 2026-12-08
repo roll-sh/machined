@@ -41,6 +41,8 @@ pub struct SandboxUsage {
     pub cpu_total_ms: u64,
     /// How it's doing inside its own memory, when the runtime can tell.
     pub memory: Option<crate::memory::Signals>,
+    /// Its cgroup's CPU counters, when the runtime can read them.
+    pub cpu: Option<crate::cpu::Counters>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,6 +55,8 @@ pub struct HostStats {
     pub disk_free_bytes: u64,
     /// Whether the data dir's filesystem enforces home disk quotas.
     pub disk_quota_enforced: bool,
+    /// The CPU machines run on, when the host can tell.
+    pub cpu: Option<crate::cpu::HostCounters>,
 }
 
 /// A runtime failure. The message is for people and never carries an env value.

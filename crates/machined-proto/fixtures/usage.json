@@ -14,7 +14,14 @@
       "hits": 1200000,
       "misses": 92160
     },
-    "draining": false
+    "draining": false,
+    "cpu": {
+      "interval_ms": 10000,
+      "cores": 48.0,
+      "busy": 0.83,
+      "wait": 0.31,
+      "runnable": 52
+    }
   },
   "machines": [
     {
@@ -31,7 +38,12 @@
         "thrashing": true,
         "from_guest": false
       },
-      "disk_used_bytes": 9663676416
+      "disk_used_bytes": 9663676416,
+      "cpu": {
+        "wait": 0.27,
+        "throttled": 0.05,
+        "starved": true
+      }
     }
   ]
 }

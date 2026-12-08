@@ -20,6 +20,10 @@
 #
 # E2E_MOVES (10) busy moves per row, E2E_QUIET_MOVES (3) quiet ones, E2E_RELEASED_WAKES (6)
 # released wakes (half taking back the copy their host kept); E2E_RELEASED_ONLY=1 runs only those.
+# E2E_CPU=1 runs only CPU contention instead: host a's machines get 2 CPUs (their parent cgroup's
+# cpu.max, which machined reads as the host's cores), a machine is crowded by busy neighbours, and
+# the run measures load → `starved` → moves → relief (e2e_moves.rs, `cpu_row`).
+# E2E_STARVE_AFTER (30) is machined's --starve-after-secs.
 #
 # Docker named volumes keep the Linux target dir, cargo's registry and the pools' loop files
 # apart: machined-e2e-moves-target, machined-e2e-cargo, machined-e2e-moves-data.
@@ -72,6 +76,7 @@ DOCKERFILE
     -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
     -e IMAGE="$IMAGE" -e GARCH="$garch" -e WITH_VM="$with_vm" -e WITH_ZFS="$with_zfs" \
     -e E2E_MOVES -e E2E_QUIET_MOVES -e E2E_RELEASED_WAKES -e E2E_RELEASED_ONLY -e E2E_RELEASED_RUN \
+    -e E2E_CPU -e E2E_STARVE_AFTER \
     -w /src machined-e2e-moves bash scripts/e2e-moves.sh inside
 fi
 
@@ -100,6 +105,12 @@ sed -e 's/ / +/g' -e 's/^/+/' < /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgro
 
 HOSTS=(a b)
 declare -A ADDR=([a]=10.99.0.2 [b]=10.99.0.3)
+if [[ ${E2E_CPU:-} == 1 ]]; then
+  # Host a's machines may use 2 CPUs between them, however many this machine has.
+  mkdir -p /sys/fs/cgroup/e2e-a
+  echo "200000 100000" > /sys/fs/cgroup/e2e-a/cpu.max
+  echo "e2e-moves: host a's machines get 2 CPUs ($(nproc) here)"
+fi
 pids=()
 loops=()
 
@@ -245,6 +256,7 @@ for h in "${HOSTS[@]}"; do
       --writeback-secs 5 \
       --move-dir "/dev/shm/e2e-moves-$h" \
       --cgroup-parent "e2e-$h" \
+      --starve-after-secs "${E2E_STARVE_AFTER:-30}" \
       "${vm_args[@]}" >"/tmp/machined-$h.log" 2>&1 &
   pids+=("$!")
 done

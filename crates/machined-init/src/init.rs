@@ -104,6 +104,7 @@ fn run() -> Result<(String, bool)> {
             let _ = send_report(&memory_report());
         }
     });
+    std::thread::spawn(trim_loop);
     let status = reap_until(child);
     // Killed (SIGKILL) while the OOM killer's count rose: it was the OOM killer.
     let oom = status != -1
@@ -111,6 +112,48 @@ fn run() -> Result<(String, bool)> {
         && libc::WTERMSIG(status) == libc::SIGKILL
         && oom_kills() > kills_before;
     Ok((describe(status), oom))
+}
+
+/// Gives an idle guest's cold file cache back ([`machined_init::trim_bytes`]) through the
+/// root cgroup's `memory.reclaim`, file pages only. A kernel that refuses it (no memory
+/// controller, or no `swappiness=` key) is left alone after it says so once.
+fn trim_loop() {
+    let mut last: Option<(u64, u64)> = None;
+    let mut idle_since: Option<Instant> = None;
+    loop {
+        std::thread::sleep(machined_init::TRIM_EVERY);
+        let ticks = fs::read_to_string("/proc/stat")
+            .ok()
+            .and_then(|s| machined_init::cpu_ticks(&s));
+        let idle = match (last, ticks) {
+            (Some((b0, t0)), Some((b1, t1))) if t1 > t0 => {
+                (b1.saturating_sub(b0) as f64 / (t1 - t0) as f64) < machined_init::TRIM_IDLE_BUSY
+            }
+            _ => false,
+        };
+        last = ticks;
+        if !idle {
+            idle_since = None;
+            continue;
+        }
+        let since = *idle_since.get_or_insert_with(Instant::now);
+        // Idle for a whole sample already before `since` was set.
+        let idle_for = since.elapsed() + machined_init::TRIM_EVERY;
+        let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let Some(bytes) = machined_init::trim_bytes(&meminfo, idle_for) else {
+            continue;
+        };
+        if let Err(e) = fs::write(
+            "/sys/fs/cgroup/memory.reclaim",
+            format!("{bytes} swappiness=0"),
+        ) {
+            // EAGAIN: it couldn't reclaim that much (everything left is hot); try next time.
+            if e.raw_os_error() != Some(libc::EAGAIN) {
+                say(&format!("giving cold cache back: {e}; not trying again"));
+                return;
+            }
+        }
+    }
 }
 
 fn oom_kills() -> u64 {

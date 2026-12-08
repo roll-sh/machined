@@ -189,6 +189,52 @@ pub fn proc_value(text: &str, name: &str) -> Option<u64> {
     })
 }
 
+/// Proactive reclaim: an idle guest gives back its cold file cache, so the free page reports
+/// (the balloon's) return it to the host. Only the inactive file list, only while the guest has
+/// been idle for [`TRIM_IDLE`], a step at a time ([`TRIM_STEP_MAX`] each [`TRIM_EVERY`]), never
+/// under [`trim_keep`], and never anonymous memory (`swappiness=0`): nothing is swapped and
+/// nothing is lost, a page read again comes back from its disk.
+pub const TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+pub const TRIM_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+/// Idle: under this share of the guest's CPUs busy since the last look.
+pub const TRIM_IDLE_BUSY: f64 = 0.05;
+pub const TRIM_STEP_MAX: u64 = 256 << 20;
+
+/// The cold file cache an idle guest keeps: 64 MiB, or 5 % of its memory if more.
+pub fn trim_keep(total_bytes: u64) -> u64 {
+    (64u64 << 20).max(total_bytes / 20)
+}
+
+/// Bytes of cold file cache to reclaim now, from `/proc/meminfo`, once the guest has been idle
+/// for `idle_for`: a quarter of what's past [`trim_keep`], at most [`TRIM_STEP_MAX`], and
+/// nothing under 4 MiB (not worth a pass).
+pub fn trim_bytes(meminfo: &str, idle_for: std::time::Duration) -> Option<u64> {
+    if idle_for < TRIM_IDLE {
+        return None;
+    }
+    let kib = |name| proc_value(meminfo, name).map(|v| v * 1024);
+    let cold = kib("Inactive(file)")?;
+    let past = cold.saturating_sub(trim_keep(kib("MemTotal")?));
+    let step = (past / 4).min(TRIM_STEP_MAX);
+    (step >= 4 << 20).then_some(step)
+}
+
+/// Busy and total CPU time from `/proc/stat`'s first line (ticks).
+pub fn cpu_ticks(stat: &str) -> Option<(u64, u64)> {
+    let line = stat.lines().find(|l| l.starts_with("cpu "))?;
+    let v: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .filter_map(|f| f.parse().ok())
+        .collect();
+    if v.len() < 5 {
+        return None;
+    }
+    let total: u64 = v.iter().sum();
+    Some((total - v[3] - v[4], total))
+}
+
 /// Whether the machine runs Docker: the image has `dockerd`.
 pub const DOCKERD: &[&str] = &[
     "/usr/bin/dockerd",
@@ -286,5 +332,46 @@ mod tests {
         let printed = format!("{:?}", config());
         assert!(printed.contains("TOKEN"));
         assert!(!printed.contains("s3cr3t"), "{printed}");
+    }
+
+    #[test]
+    fn an_idle_guest_gives_back_a_step_of_its_cold_cache_and_keeps_a_floor() {
+        use std::time::Duration;
+        let meminfo = |total_mib: u64, cold_mib: u64| {
+            format!(
+                "MemTotal: {} kB\nMemFree: 1024 kB\nInactive(file): {} kB\n",
+                total_mib * 1024,
+                cold_mib * 1024
+            )
+        };
+        let idle = Duration::from_secs(180);
+        assert_eq!(
+            trim_bytes(&meminfo(4096, 2048), Duration::from_secs(60)),
+            None,
+            "busy lately"
+        );
+        // 4 GiB: keeps 204.8 MiB, gives back a quarter of the rest per step, at most 256 MiB.
+        assert_eq!(trim_bytes(&meminfo(4096, 2048), idle), Some(256 << 20));
+        let keep = trim_keep(4096 << 20);
+        assert_eq!(
+            trim_bytes(&meminfo(4096, 600), idle),
+            Some(((600u64 << 20) - keep) / 4)
+        );
+        assert_eq!(
+            trim_bytes(&meminfo(4096, 210), idle),
+            None,
+            "under the floor and a step"
+        );
+        assert_eq!(
+            trim_bytes(&meminfo(512, 40), idle),
+            None,
+            "64 MiB kept on a small VM"
+        );
+    }
+
+    #[test]
+    fn cpu_ticks_count_idle_and_iowait_as_not_busy() {
+        assert_eq!(cpu_ticks("cpu  10 0 5 80 5 0 0 0 0 0\n"), Some((15, 100)));
+        assert_eq!(cpu_ticks("intr 1\n"), None);
     }
 }
