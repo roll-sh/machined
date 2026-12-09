@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packs the installer bundle a new server fetches (machines' MACHINES_INSTALLER_URL): machined
+# Packs the installer bundle a new server fetches (machines' MACHINES_INSTALLER_OBJECT): machined
 # and machined-init, built for the server (Linux x86_64 on OVH; machined-init static, musl),
 # install.sh, machined.service and machined-disks.service (a ZFS host's LUKS disks at boot), and
 # the gateway's unit and failover script, side by side at the top of a .tar.gz. The control plane's

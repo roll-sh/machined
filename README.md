@@ -487,12 +487,13 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
 - The installer reads `MACHINED_CONTROL_PLANE` and `MACHINED_ENROLL_TOKEN` from its environment
   (never its arguments) and writes the token to `/etc/machined/enroll-token` 0600 without printing
   it. It runs from a bundle: `deploy/bundle.sh <machined> <machined-init> <out.tar.gz>` packs a Linux
-  build with `machined-init` (static, musl), `install.sh` and `machined.service`. The control plane's OVH install fetches that bundle from
-  `MACHINES_INSTALLER_URL`, unpacks it and runs `install.sh`. This repo is private, so the bundle
-  has no public URL: host it where the control plane can reach it (a GitHub release asset's API
-  URL, `https://api.github.com/repos/roll-sh/machined/releases/assets/<id>`, works with a
-  read-only token in `MACHINES_INSTALLER_TOKEN`, sent as a bearer header with
-  `Accept: application/octet-stream`; or a presigned object URL with no token).
+  build with `machined-init` (static, musl), `install.sh`, `machined.service` and
+  `machined-disks.service`. Build it for x86_64 on a glibc no newer than Ubuntu 24.04's (Debian
+  bookworm's `rust` image does). It's an object in the fleet's bucket (`installer/machined-<rev>-x86_64.tar.gz`, uploaded
+  with its SHA-256): the control plane's `MACHINES_INSTALLER_OBJECT` and `MACHINES_INSTALLER_SHA256`
+  name it, and each install gets a GET presigned for a day; the server checks the hash before
+  unpacking it and running `install.sh` (machines' `deploy/aws/README.md`, "Publishing an
+  installer bundle").
 - `scripts/e2e.sh` runs real gVisor in a privileged Docker container: Linux clippy, then one
   machine through create → sleep → wake (restored) → a broken checkpoint (cold boot) → delete,
   and three machines probing the egress policies from inside. Then out of memory: a 128 MiB
