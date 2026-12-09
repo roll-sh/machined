@@ -178,8 +178,13 @@ async fn open_one(
         if !format {
             bail!("isn't LUKS (the installer formats it)");
         }
-        // blkid exits 2 when it finds nothing: never format over a filesystem or a header.
-        let found = Command::new("blkid").args(["-p", &dev]).output().await?;
+        // blkid exits 2 when it finds nothing: never format over a filesystem or a header. On a
+        // partition, -p alone also reports its partition-table entry (and exits 0) whatever it
+        // holds, so --no-part-details: only what's written inside it counts.
+        let found = Command::new("blkid")
+            .args(["-p", "--no-part-details", &dev])
+            .output()
+            .await?;
         if found.status.code() != Some(2) {
             bail!("holds a filesystem or a signature; wipe it first (install.sh --zfs-wipe)");
         }
