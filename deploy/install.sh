@@ -331,6 +331,9 @@ on_zfs=0
 [[ -n "$zfs_disks" || $zfs_free_space -eq 1 ]] && on_zfs=1
 if [[ $on_zfs -eq 1 ]]; then
   apt-get install -y -qq --no-install-recommends zfsutils-linux
+  # `zfs mount -a` (machined-disks.service, at every boot) takes a lock in /etc/exports.d for
+  # NFS shares; without the directory it logs a failure each time. Nothing here is shared.
+  mkdir -p /etc/exports.d
 fi
 # machined and its token first: the ZFS host enrolls before its disks are made.
 install -m 0755 "$binary" /usr/local/bin/machined
