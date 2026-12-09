@@ -12,6 +12,7 @@ use crate::files;
 
 const MAX_RESPONSE: usize = 64 << 10;
 
+/// Where the enrollment is kept unless `Config::host_file` says otherwise.
 pub fn host_file(state_dir: &Path) -> PathBuf {
     state_dir.join("host.json")
 }
@@ -34,9 +35,9 @@ pub fn base_url(control_plane: &str) -> anyhow::Result<reqwest::Url> {
 
 /// The stored enrollment, or a new one.
 pub async fn ensure(config: &Config, facts: HostFacts) -> anyhow::Result<EnrollResponse> {
-    let path = host_file(&config.state_dir);
+    let path = &config.host_file;
     if path.exists() {
-        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         return serde_json::from_slice(&bytes).context("the stored enrollment");
     }
     let token_file = config
@@ -69,7 +70,7 @@ pub async fn ensure(config: &Config, facts: HostFacts) -> anyhow::Result<EnrollR
             }
         }
     };
-    files::write_private(&path, &serde_json::to_vec(&response)?)
+    files::write_private(path, &serde_json::to_vec(&response)?)
         .with_context(|| format!("storing {}", path.display()))?;
     std::fs::remove_file(token_file)
         .with_context(|| format!("removing {}", token_file.display()))?;

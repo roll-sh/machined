@@ -7,7 +7,7 @@
 #
 #   MACHINED_CONTROL_PLANE=https://machines.roll.sh MACHINED_ENROLL_TOKEN=me_… \
 #     install.sh [--binary ./machined] [--allow-unencrypted] [--no-vm] \
-#       [--zfs-disks "/dev/nvme1n1 /dev/nvme2n1" [--zfs-wipe]] \
+#       [--zfs-free-space | --zfs-disks "/dev/nvme1n1 /dev/nvme2n1" [--zfs-wipe]] \
 #       [--private-addr 10.1.0.5/16 [--private-iface eno2]] [--fleet-network 10.0.0.0/8] \
 #       [--gateway 10.1.255.1 [--via-gateway 10.63.0.0/16]] [--aws] [--ksm]
 #
@@ -30,13 +30,25 @@
 # /etc/wireguard/wg-roll.key, 0600, and never printed). The higher --priority starts primary.
 #
 # Lazy volumes and moves (README, "Lazy volumes" and "Moves") need ZFS and the private network:
-# - --zfs-disks: the data disks for the pool `fleet` (a mirror of two, else a stripe), zstd,
-#   ashift 12; machines' disks are lazy volumes (NBD, nbds_max 4096) written back to object
-#   storage, their own data on the host in natively encrypted datasets under fleet/m, each
-#   with its own key from the control plane; the data dir (images, the chunk cache,
-#   mountpoints) is fleet/srv at /srv/machined. Disks that hold partitions or a filesystem are refused unless --zfs-wipe.
-#   ZFS's ARC is capped at 8 GB so it never competes with machines. An existing pool `fleet`
-#   is used as it is. fleet/reserve holds 5 % of the pool back, so it never reaches 100 %.
+# - --zfs-free-space: the pool's devices are a data partition (GPT name machined-data) made in
+#   the largest free region of each disk the system is on: OVH's install (machines' install
+#   route) puts the system on a small RAID1 and leaves the rest of every disk unpartitioned.
+#   --zfs-disks names the devices instead (whole disks or partitions; ones that hold
+#   partitions or a filesystem are refused unless --zfs-wipe).
+# - Each device is LUKS2 (aes-xts, 4 KiB sectors), keyed by the control plane: the installer
+#   enrolls first (machined disk open), and the host's disk key (POST /v1/hosts/disk-key with
+#   its token) goes to cryptsetup on stdin, never to a disk. The pool `fleet` (a mirror of two,
+#   else a stripe; zstd, ashift 12; cachefile=none) sits on the opened devices. At every boot
+#   machined-disks.service fetches the key again, opens them and imports the pool before
+#   machined starts; a revoked host gets no key, so its disks stay closed and machined down.
+# - On it: fleet/srv at /srv/machined (the data dir: images, the chunk cache, mountpoints),
+#   fleet/state at /var/lib/machined (the state dir: machines' env, output and runsc state),
+#   fleet/m (machines' own data, each in a natively encrypted dataset with its own key from
+#   the control plane), and fleet/reserve, holding 5 % back so the pool never reaches 100 %.
+#   The host's token stays in /etc/machined/host.json (0600), outside them: it's what fetches
+#   the key. machines' disks are lazy volumes (NBD, nbds_max 4096) written back to object
+#   storage. ZFS's ARC is capped at 8 GB so it never competes with machines. An existing pool
+#   `fleet` is used as it is (it must be on machined's LUKS devices).
 # - --private-addr: the server's address on the vRack (OVH) or WireGuard (AWS). The move
 #   listener binds there (port 7443), and accepts only --fleet-network addresses. With
 #   --private-iface the address is configured on that interface (netplan) if it isn't yet.
@@ -62,8 +74,8 @@
 # environment, never the command line, and goes to /etc/machined/enroll-token (0600) without
 # being printed; machined deletes it once enrolled.
 #
-# It doesn't set up LUKS on the data volume yet (README, "Next"); until it does, machined
-# refuses to start unless --allow-unencrypted is given here.
+# machined refuses a data or state dir that isn't encrypted at rest: without ZFS they must be
+# on dm-crypt already. --allow-unencrypted lifts that, for development only.
 set -euo pipefail
 
 RUNSC_VERSION=20261116.0
@@ -89,7 +101,7 @@ KERNEL_SHA512_aarch64=a5228e3cb81aa43476dde597cca76c117ad7ca164c59316008d785b00a
 
 here=$(cd "$(dirname "$0")" && pwd)
 binary="$here/machined" args="" want_vm=1
-zfs_disks="" zfs_wipe=0 private_addr="" private_iface="" fleet_network="10.0.0.0/8" aws=0
+zfs_disks="" zfs_free_space=0 zfs_wipe=0 private_addr="" private_iface="" fleet_network="10.0.0.0/8" aws=0
 swap_gb="" ksm=0
 gateway="" via_gateway="" role=machines
 site="" vip="" peer="" router_id="" priority=100 public_iface="" public_addr="" public_gateway=""
@@ -114,6 +126,7 @@ while [[ $# -gt 0 ]]; do
     --no-vm) want_vm=0; shift ;;
     --zfs-disks) zfs_disks="$2"; shift 2 ;;
     --zfs-wipe) zfs_wipe=1; shift ;;
+    --zfs-free-space) zfs_free_space=1; shift ;;
     --private-addr) private_addr="$2"; shift 2 ;;
     --private-iface) private_iface="$2"; shift 2 ;;
     --fleet-network) fleet_network="$2"; shift 2 ;;
@@ -143,6 +156,8 @@ done
 [[ -z "$wireguard_key" || "$wireguard_key" =~ ^[A-Za-z0-9+/]{43}=$ ]] \
   || { echo "MACHINED_WIREGUARD_KEY isn't a WireGuard key" >&2; exit 2; }
 [[ -z "$gateway" || -n "$private_addr" ]] || { echo "--gateway needs --private-addr" >&2; exit 2; }
+[[ -z "$zfs_disks" || $zfs_free_space -eq 0 ]] \
+  || { echo "--zfs-free-space and --zfs-disks are either or" >&2; exit 2; }
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 . /etc/os-release
 [[ "$ID" == ubuntu && "$VERSION_ID" == 24.04 ]] || echo "warning: tested on Ubuntu 24.04 only" >&2
@@ -253,9 +268,14 @@ UNIT
   systemctl restart machined-swap
 }
 
+# The host's enrollment: outside the state dir, which is encrypted with the key it fetches. A
+# gateway holds no machines' data and keeps it in its state dir.
+host_file=/etc/machined/host.json
+[[ $role == gateway ]] && host_file=/var/lib/machined/host.json
+
 # write_enroll_token: the one-use token, 0600, never printed.
 write_enroll_token() {
-  if [[ ! -f /var/lib/machined/host.json ]]; then
+  if [[ ! -f $host_file ]]; then
     [[ -n "$enroll_token" ]] || { echo "MACHINED_ENROLL_TOKEN is required to enroll" >&2; exit 2; }
     install -m 0600 /dev/null /etc/machined/enroll-token
     printf '%s\n' "$enroll_token" > /etc/machined/enroll-token
@@ -305,11 +325,17 @@ sha_var="RUNSC_SHA512_$arch"
 
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends nftables iproute2 xfsprogs e2fsprogs zstd ca-certificates curl \
-  cryptsetup-bin
+  cryptsetup-bin fdisk
 setup_swap
-if [[ -n "$zfs_disks" ]]; then
+on_zfs=0
+[[ -n "$zfs_disks" || $zfs_free_space -eq 1 ]] && on_zfs=1
+if [[ $on_zfs -eq 1 ]]; then
   apt-get install -y -qq --no-install-recommends zfsutils-linux
 fi
+# machined and its token first: the ZFS host enrolls before its disks are made.
+install -m 0755 "$binary" /usr/local/bin/machined
+install -d -m 0700 /etc/machined
+write_enroll_token
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -372,35 +398,118 @@ reserve_pool() {
   fi
 }
 
-# ZFS: the pool, the data dir and the parent of machines' datasets, and the ARC's cap.
-if [[ -n "$zfs_disks" ]]; then
+# data_partition <disk>: prints the disk's data partition (GPT name machined-data, type LUKS),
+# making it once in the disk's largest free region (OVH also puts a config-drive partition at
+# the end of one disk, so it isn't always the tail). A new one is wiped: whatever an earlier
+# install left at that offset goes.
+data_partition() {
+  local disk=$1 part start end size sector
+  part=$(sfdisk --dump "$disk" 2>/dev/null | awk '/name="machined-data"/ { print $1; exit }')
+  if [[ -z "$part" ]]; then
+    read -r start end < <(sfdisk --list-free "$disk" | awk '
+      $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $3 > best { best = $3; s = $1; e = $2 }
+      END { print s + 0, e + 0 }')
+    start=$(( (start + 2047) / 2048 * 2048 ))
+    size=$(( (end + 1 - start) / 2048 * 2048 ))
+    sector=$(blockdev --getss "$disk" 2>/dev/null || echo 512)
+    if (( size <= 0 || size * sector < 64 << 30 )); then
+      echo "$disk has under 64 GiB free for data: the system should take a small RAID1 and leave the rest unpartitioned" >&2
+      return 2
+    fi
+    echo "start=$start, size=$size, type=CA7D7CCB-63ED-4C53-861C-1742536059CC, name=machined-data" \
+      | sfdisk -q --append --no-reread "$disk" >&2
+    # The disk is in use (the system's RAID): add the new partition without a re-read.
+    partx -u "$disk" >&2 || partx -a "$disk" >&2 || :
+    udevadm settle || :
+    part=$(sfdisk --dump "$disk" | awk '/name="machined-data"/ { print $1; exit }')
+    [[ -b "$part" ]] || { echo "the kernel doesn't see the new partition on $disk" >&2; return 1; }
+    wipefs -q -a "$part"
+  fi
+  printf '%s' "$part"
+}
+
+# free_space_partitions: prints, space-separated, the data partition of every disk the root
+# filesystem is on.
+free_space_partitions() {
+  local disk part
+  for disk in $(lsblk -nrso NAME,TYPE "$(findmnt -no SOURCE /)" | awk '$2 == "disk" { print $1 }' | sort -u); do
+    part=$(data_partition "/dev/$disk") || return $?
+    printf '%s ' "$part"
+  done
+}
+
+# make_pool: LUKS on each device (enrolling first: the key is the host's), and the pool on the
+# opened devices.
+make_pool() {
+  local disks d mapped device_args=()
+  read -r -a disks <<< "$zfs_disks"
+  [[ ${#disks[@]} -gt 0 ]] || { echo "no devices for the pool" >&2; exit 2; }
+  for d in "${disks[@]}"; do
+    [[ -b "$d" ]] || { echo "$d isn't a block device" >&2; exit 2; }
+    if ! cryptsetup isLuks "$d" && [[ -n "$(lsblk -nro FSTYPE "$d" | tr -d '[:space:]')" \
+          || $(lsblk -nro NAME "$d" | wc -l) -gt 1 ]]; then
+      [[ $zfs_wipe -eq 1 ]] || { echo "$d holds partitions or a filesystem; --zfs-wipe to use it anyway" >&2; exit 2; }
+      wipefs -q -a "$d"
+    fi
+    device_args+=(--device "$d")
+  done
+  mapfile -t mapped < <(/usr/local/bin/machined disk open --control-plane "$control_plane" \
+    --host-file "$host_file" --enroll-token-file /etc/machined/enroll-token --format "${device_args[@]}")
+  [[ ${#mapped[@]} -eq ${#disks[@]} ]] || { echo "not every data device opened" >&2; exit 1; }
+  local layout=()
+  [[ ${#mapped[@]} -eq 2 ]] && layout=(mirror)
+  zpool create -f -o ashift=12 -o cachefile=none -O compression=zstd -O atime=off -O xattr=sa \
+    -O acltype=posixacl -O mountpoint=none fleet "${layout[@]}" "${mapped[@]}"
+}
+
+# pool_disks: the pool's LUKS devices by their LUKS UUID (stable across boots, unlike nvmeXn1),
+# comma-separated, for machined-disks.service. A pool that isn't on machined's LUKS is refused.
+pool_disks() {
+  local uuids
+  uuids=$(zpool list -v -H -P fleet | grep -o '/dev/mapper/machined-[0-9a-f-]*' | sed 's|.*/machined-||')
+  [[ -n "$uuids" ]] || { echo "the pool fleet isn't on machined's LUKS devices: machines' data must be encrypted at rest" >&2; exit 1; }
+  printf '/dev/disk/by-uuid/%s\n' $uuids | paste -sd, -
+}
+
+# ZFS: the pool on LUKS, the data and state dirs and the parent of machines' datasets, the
+# ARC's cap, and the unit that opens it all at boot.
+luks_disks=""
+if [[ $on_zfs -eq 1 ]]; then
   arc=$((8 << 30))
   echo "options zfs zfs_arc_max=$arc" > /etc/modprobe.d/machined-zfs.conf
   modprobe zfs
   echo "$arc" > /sys/module/zfs/parameters/zfs_arc_max
   if ! zpool list -H fleet >/dev/null 2>&1; then
-    read -r -a disks <<< "$zfs_disks"
-    for d in "${disks[@]}"; do
-      [[ -b "$d" ]] || { echo "$d isn't a block device" >&2; exit 2; }
-      if [[ $zfs_wipe -eq 0 && ( -n "$(lsblk -nro FSTYPE "$d" | tr -d '[:space:]')" \
-            || $(lsblk -nro NAME "$d" | wc -l) -gt 1 ) ]]; then
-        echo "$d holds partitions or a filesystem; --zfs-wipe to use it anyway" >&2; exit 2
-      fi
-    done
-    layout=()
-    [[ ${#disks[@]} -eq 2 ]] && layout=(mirror)
-    zpool create -f -o ashift=12 -O compression=zstd -O atime=off -O xattr=sa \
-      -O acltype=posixacl -O mountpoint=none fleet "${layout[@]}" "${disks[@]}"
+    if [[ $zfs_free_space -eq 1 ]]; then
+      zfs_disks=$(free_space_partitions) || exit $?
+    fi
+    make_pool
   fi
+  luks_disks=$(pool_disks) || exit $?
   zfs list -H fleet/m >/dev/null 2>&1 || zfs create -o mountpoint=none fleet/m
   zfs list -H fleet/srv >/dev/null 2>&1 || zfs create -o mountpoint=/srv/machined fleet/srv
+  if ! zfs list -H fleet/state >/dev/null 2>&1; then
+    if [[ -d /var/lib/machined ]]; then
+      rmdir /var/lib/machined || { echo "/var/lib/machined isn't empty: it would be hidden under fleet/state" >&2; exit 1; }
+    fi
+    zfs create -o mountpoint=/var/lib/machined fleet/state
+  fi
   reserve_pool
+  install -m 0644 "$here/machined-disks.service" /etc/systemd/system/machined-disks.service
+  install -d -m 0755 /etc/systemd/system/machined.service.d
+  cat > /etc/systemd/system/machined.service.d/disks.conf <<'DISKS'
+[Unit]
+Requires=machined-disks.service
+After=machined-disks.service
+DISKS
   # Machines' disks are lazy volumes (docs/lazy.md): NBD devices machined serves, a few per
   # machine, their own data in encrypted datasets under fleet/m.
   echo "options nbd nbds_max=4096 max_part=0" > /etc/modprobe.d/machined-nbd.conf
   echo nbd > /etc/modules-load.d/machined-nbd.conf
   modprobe nbd
   args="$args --lazy-volumes --zfs-root fleet/m"
+else
+  rm -f /etc/systemd/system/machined.service.d/disks.conf
 fi
 
 # The private network: the address the move listener binds, configured if asked. On AWS
@@ -433,20 +542,21 @@ else
   ksm=0
 fi
 
-install -m 0755 "$binary" /usr/local/bin/machined
-install -d -m 0700 /etc/machined /var/lib/machined
+install -d -m 0700 /var/lib/machined
 install -d -m 0711 /srv/machined
 umask 077
 cat > /etc/machined/env <<ENV
 MACHINED_CONTROL_PLANE=$control_plane
+MACHINED_HOST_FILE=$host_file
 MACHINED_ARGS=${args# }
 MACHINED_VM=$vm
 MACHINED_KSM=$ksm
 ENV
-write_enroll_token
+[[ -n "$luks_disks" ]] && echo "MACHINED_DISKS=$luks_disks" >> /etc/machined/env
 install -m 0644 "$here/machined.service" /etc/systemd/system/machined.service
 systemctl daemon-reload
 systemctl enable --now nftables
+[[ $on_zfs -eq 1 ]] && systemctl enable -q machined-disks
 systemctl enable --now machined
 systemctl restart machined
-echo "machined installed (vm tier: $([[ $vm -eq 1 ]] && echo on || echo off), replication and moves: $([[ -n "$zfs_disks" && -n "$private_addr" ]] && echo on || echo off)); journalctl -u machined -f"
+echo "machined installed (vm tier: $([[ $vm -eq 1 ]] && echo on || echo off), data: $([[ $on_zfs -eq 1 ]] && echo "ZFS on LUKS" || echo "the data dir as it is"), replication and moves: $([[ $on_zfs -eq 1 && -n "$private_addr" ]] && echo on || echo off)); journalctl -u machined -f"

@@ -1,0 +1,23 @@
+[Unit]
+Description=machined: open the data disks (LUKS2, keyed by the control plane) and import the pool
+# The key comes from the control plane at every boot (POST /v1/hosts/disk-key with the host's
+# token in /etc/machined/host.json) and goes only to cryptsetup's stdin. A revoked host gets no
+# key: this fails, its disks stay closed, and machined (which requires it) never starts.
+Wants=network-online.target
+After=network-online.target zfs-load-module.service
+Before=machined.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# MACHINED_CONTROL_PLANE, MACHINED_HOST_FILE and MACHINED_DISKS (the LUKS devices by UUID).
+EnvironmentFile=/etc/machined/env
+# Retries network errors and 5xx answers until the key comes.
+ExecStart=/usr/local/bin/machined disk open
+# cachefile=none: no boot-time import tries the pool before its devices are open.
+ExecStart=/bin/sh -c 'zpool list -H fleet >/dev/null 2>&1 || zpool import -d /dev/mapper -o cachefile=none fleet'
+ExecStart=/usr/sbin/zfs mount -a
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

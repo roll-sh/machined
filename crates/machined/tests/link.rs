@@ -124,3 +124,61 @@ async fn a_restart_reconciles_records_with_the_runtime() {
     link.command("c_1", create("m_run"));
     assert!(matches!(link.reply().await.outcome, Outcome::Ok { .. }));
 }
+
+/// The disks' key: a `5xx` is retried, a refused token (revoked) stops at once and opens
+/// nothing.
+#[tokio::test]
+async fn the_disk_key_is_retried_through_errors_and_never_fetched_for_a_refused_token() {
+    use axum::http::{HeaderMap, StatusCode};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    machined::install_crypto();
+    let calls = Arc::new(AtomicU32::new(0));
+    let seen = calls.clone();
+    let app = axum::Router::new().route(
+        machined::luks::DISK_KEY_PATH,
+        axum::routing::post(move |headers: HeaderMap| {
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+                if auth != Some(&format!("Bearer {HOST_TOKEN}")) {
+                    return (StatusCode::UNAUTHORIZED, String::new());
+                }
+                if n == 0 {
+                    return (StatusCode::BAD_GATEWAY, String::new());
+                }
+                // 32 bytes of 0x2a.
+                let key = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=";
+                (StatusCode::OK, format!(r#"{{"key":"{key}"}}"#))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut config = machined::Config::new(url, "/nonexistent".into(), "/nonexistent".into());
+    config.backoff_base = std::time::Duration::from_millis(10);
+    config.backoff_cap = std::time::Duration::from_millis(20);
+    let host = |token: &str| EnrollResponse {
+        host_id: "h_1".into(),
+        host_token: token.into(),
+    };
+
+    let key = machined::luks::fetch_key(&config, &host(HOST_TOKEN))
+        .await
+        .unwrap();
+    assert_eq!(key.bytes(), &[0x2a; 32]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the 502 was retried once");
+
+    let refused = machined::luks::fetch_key(&config, &host("mh_revoked"))
+        .await
+        .err()
+        .expect("a revoked token gets no key");
+    assert!(
+        refused.downcast_ref::<machined::luks::Refused>().is_some(),
+        "{refused}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "a refusal isn't retried");
+}

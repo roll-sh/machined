@@ -12,8 +12,13 @@ pub const DISK_EVERY: Duration = Duration::from_secs(60);
 pub struct Config {
     /// The control plane's base URL (`https://machines.roll.sh`).
     pub control_plane: String,
-    /// Host token, SQLite and runsc state. Small; 0700.
+    /// SQLite (machines' specs with their env), runsc state and logs. Small; 0700. Must be
+    /// encrypted at rest.
     pub state_dir: PathBuf,
+    /// The host's id and token from enrollment (0600): `<state dir>/host.json` unless set. The
+    /// installer keeps it in `/etc/machined`, outside the encrypted state dir, because it's what
+    /// fetches the disks' key at boot.
+    pub host_file: PathBuf,
     /// Machines' disks, checkpoints and the image cache. Must be encrypted at rest.
     pub data_dir: PathBuf,
     pub enroll_token_file: Option<PathBuf>,
@@ -56,6 +61,7 @@ impl Config {
     pub fn new(control_plane: String, state_dir: PathBuf, data_dir: PathBuf) -> Config {
         Config {
             control_plane: control_plane.trim_end_matches('/').to_string(),
+            host_file: crate::enroll::host_file(&state_dir),
             state_dir,
             data_dir,
             enroll_token_file: None,

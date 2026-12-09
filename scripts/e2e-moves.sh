@@ -12,7 +12,8 @@
 # It runs in a privileged container, like e2e.sh, and needs the nbd kernel module where Docker
 # runs (Docker Desktop has it). With the ZFS module too (the host's /dev/zfs; the container
 # brings the userland) each host keeps machines' own data in encrypted datasets of a pool on a
-# loop file, as the installer lays it out; without it, in the data dir (--allow-unencrypted).
+# loop file, as the installer lays it out (without the installer's LUKS under it, so
+# --allow-unencrypted either way); without it, in the data dir.
 # Without NBD it says so and exits 77 (skipped, not passed); without /dev/kvm it skips the VM
 # row only. The container shares the host's PIDs (--pid host) so machined can open NBD's
 # netlink sockets in the initial network namespace (--nbd-netns); it only ever kills what's in
@@ -164,7 +165,7 @@ for h in "${HOSTS[@]}"; do
   zfs create -o mountpoint="/srv/e2e/$h" "$pool/srv"
 done
 if [[ $WITH_ZFS != yes ]]; then
-  echo "e2e-moves: no /dev/zfs: machines' own data stays in the data dir (--allow-unencrypted)"
+  echo "e2e-moves: no /dev/zfs: machines' own data stays in the data dir"
 fi
 
 echo "== network"
@@ -227,10 +228,10 @@ pids+=("$cp_pid")
 sleep 1
 for h in "${HOSTS[@]}"; do
   echo me_e2e > "/tmp/enroll-$h"
+  # The pool is on a loop file, not LUKS: the data and state dirs are in the clear here.
+  storage=(--allow-unencrypted)
   if [[ $WITH_ZFS == yes ]]; then
-    storage=(--zfs-root "e2e-moves-$h/m")
-  else
-    storage=(--allow-unencrypted)
+    storage+=(--zfs-root "e2e-moves-$h/m")
   fi
   mkdir -p "/sys/fs/cgroup/e2e-$h-daemon"
   # machined takes plain HTTP from a loopback control plane only.

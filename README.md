@@ -268,12 +268,31 @@ user: each one is a machine running `roll agent up`.
     API socket, the VMM's pid and the guest's console;
   - `<state>/vm-logs/<id>.log`, and `<data>/vm/initramfs.cpio` (`machined-init`, rewritten at
     every start).
-- **Disks are encrypted at rest.** Chunks are sealed under their account's chunk key before
-  they reach the host's cache or object storage. What a machine wrote since its last snapshot
-  is in its own natively encrypted ZFS dataset with its own key (`--zfs-root`). Without it,
-  LUKS2 on the data volume (key fetched at boot, never on the disk) is the installer's job, and
-  machined refuses to start on a data dir that isn't on an encrypted device unless
-  `--allow-unencrypted` (development).
+- **Disks are encrypted at rest**, in layers:
+  - Chunks are sealed under their account's chunk key before they reach the host's cache or
+    object storage. What a machine wrote since its last snapshot is in its own natively
+    encrypted ZFS dataset with its own key (`--zfs-root`), sent by the control plane and held in
+    memory.
+  - Under everything, the pool `fleet` is on LUKS2 (aes-xts, 4 KiB sectors, one device per data
+    partition), keyed by the control plane: `POST /v1/hosts/disk-key` with the host's token
+    answers the host's 32 random bytes, which go to `cryptsetup` on its stdin and are never on a
+    disk, in an argument, a log or an error (`luks.rs`). `machined disk open` fetches it
+    (retrying network errors and `5xx` with backoff, for as long as it takes) and opens each
+    device as `/dev/mapper/machined-<LUKS UUID>`; the installer runs it with `--format` once,
+    and `deploy/machined-disks.service` at every boot, before the pool is imported and machined
+    starts. A revoked host gets `401`: nothing is retried, the disks stay closed, and machined
+    (which requires the unit) doesn't start. At boot a device that's missing or won't open is
+    skipped with a warning, so a mirror with a dead disk comes up degraded.
+  - So the data dir (`fleet/srv`: images, the chunk cache, mountpoints) and the state dir
+    (`fleet/state`: the state database with machines' env, their output, runsc state, the move
+    listener's key) are both on LUKS. The host's enrollment is the one thing outside, in
+    `/etc/machined/host.json` (`--host-file`, 0600): it's what fetches the key, and revoking the
+    host is what makes it worthless.
+  - machined refuses to start unless the data dir and the state dir are each on dm-crypt (or
+    stacked on it: LVM, a partition), or on a ZFS dataset whose pool's every device (data, log,
+    cache and spare) is (`disk.rs`, `encryption`; a dataset's own device is anonymous, so its
+    pool's devices are what's checked). `--allow-unencrypted` is for development only; the
+    control plane never passes it.
 
 ## Moves
 
@@ -442,11 +461,18 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
 
 ## Running it
 
-- `machined run --control-plane <url> --state-dir <dir> --data-dir <dir> [--enroll-token-file
-  <f>] [--runtime gvisor|fake] [--allow-unencrypted]`. `deploy/install.sh` installs it on Ubuntu
-  24.04 with a pinned, checksum-checked gVisor release (runsc and its `gvisor-bin/` sidecars),
-  and `deploy/machined.service` runs it (`KillMode=process`: sandboxes and VMs outlive a
-  restart, and machined finds them again).
+- `machined run --control-plane <url> --state-dir <dir> --data-dir <dir> [--host-file <f>]
+  [--enroll-token-file <f>] [--runtime gvisor|fake] [--allow-unencrypted]`. `deploy/install.sh`
+  installs it on Ubuntu 24.04 with a pinned, checksum-checked gVisor release (runsc and its
+  `gvisor-bin/` sidecars), and `deploy/machined.service` runs it (`KillMode=process`: sandboxes
+  and VMs outlive a restart, and machined finds them again). Logs go to stderr.
+- `machined disk open --control-plane <url> --host-file <f> [--enroll-token-file <f>] --device
+  <dev>… [--format]` (or `MACHINED_CONTROL_PLANE`, `MACHINED_HOST_FILE`, `MACHINED_DISKS`
+  comma-separated): enrolls if it hasn't (with facts its first hello replaces), fetches the disk
+  key and opens each device, printing the mapped paths on stdout. `--format` makes a device
+  that isn't LUKS yet, and holds no signature (`blkid -p`), LUKS2 first (pbkdf2 at its minimum:
+  the key is 32 random bytes, so stretching it buys nothing); any failure is then an error.
+  Devices open with discards (ZFS's TRIM reaches the NVMe) and without dm-crypt's workqueues.
 - The VM tier: `--vm` (or `MACHINED_VM=1`), with `--cloud-hypervisor`
   (`/usr/local/bin/cloud-hypervisor`), `--vm-kernel` (`/usr/local/lib/machined/vmlinux`) and
   `--vm-init` (`/usr/local/lib/machined/machined-init`). It's on only when `/dev/kvm`, those
@@ -497,7 +523,17 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   partitions or a filesystem are refused unless `--zfs-wipe`; ARC capped at 8 GB; `fleet/m` for
   machines, `fleet/srv` at `/srv/machined` for the data dir, `fleet/reserve` holding 5 % back), `--private-addr <ip/len>` with
   `--private-iface <if>` (the vRack interface, configured through netplan when it isn't yet),
-  `--fleet-network` and `--aws`.
+  `--fleet-network` and `--aws`. `--zfs-free-space` makes the pool's devices instead: a
+  partition (GPT name `machined-data`, type LUKS) in the largest free region of each disk the
+  root filesystem is on, at least 64 GiB, made once and found again by its name. That's how
+  the control plane's OVH install lays a server out: the system on a small RAID1 (`/boot` 1
+  GiB, `/` 100 GiB, OVH's EFI partition), the rest of each NVMe for the pool, a mirror of the
+  two. Either way each device is LUKS2 first (`machined disk open --format`, after enrolling),
+  the pool (`cachefile=none`, so nothing imports it at boot before its devices are open) is on
+  the opened devices, `fleet/state` is mounted at `/var/lib/machined`, and
+  `machined-disks.service` (with a drop-in making `machined.service` require it) opens them
+  by LUKS UUID and imports the pool at every boot. An existing pool must be on machined's
+  LUKS devices.
 - `scripts/e2e-moves.sh` measures every row of the targets table: two machineds on one Linux
   host (each in its own network and mount namespace, with its own lazy volumes over NBD, private
   addresses 10.99.0.2 and .3 on one bridge) and the moves control plane
@@ -562,8 +598,13 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   - The gateway's input chain guards only the public address; its private side is the vRack's.
   - Cloudflare (inbound HTTP) is out of scope here.
 
-- LUKS on the data volume in the installer (key fetched at boot); machined already refuses an
-  unencrypted data dir.
+- The data disks' LUKS ran with real `cryptsetup` on loop devices in a privileged container
+  (format, open, reopen, a revoked token, a device holding a filesystem, the check on both
+  dirs) and the partitioning on an OVH-shaped GPT image; not on real hardware: OVH's
+  layout leaving the rest of each NVMe free, the pool on two LUKS partitions, a reboot through
+  `machined-disks.service`, and machined's check on a real pool (no ZFS module where Docker
+  runs). AWS overflow hosts (`install.sh --aws`, no ZFS) have nothing encrypted under their
+  data dir yet, so machined refuses to start there.
 - Registry credentials (pulls are anonymous), zstd layers, and garbage-collecting unused
   rootfs caches.
 - A cap and rotation for each machine's output file (`<state>/bundles/<id>/output.log`).

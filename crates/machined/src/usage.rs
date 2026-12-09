@@ -52,6 +52,23 @@ pub fn facts(
     }
 }
 
+/// Facts for an enrollment made before machined first runs (the installer's, to fetch the
+/// disks' key): what the host is, no runtime state yet. The first hello replaces them.
+pub fn enroll_facts() -> HostFacts {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let host = HostStats {
+        memory_total_bytes: meminfo_kib(&meminfo, "MemTotal") * 1024,
+        memory_available_bytes: 0,
+        load_one: 0.0,
+        cpus: cpus(),
+        disk_total_bytes: 0,
+        disk_free_bytes: 0,
+        disk_quota_enforced: false,
+        cpu: None,
+    };
+    facts(&host, RuntimeKind::Gvisor, vec![], &MoveFacts::default())
+}
+
 /// Total and free bytes of the filesystem holding `dir`.
 pub fn disk(dir: &Path) -> (u64, u64) {
     match nix::sys::statvfs::statvfs(dir) {

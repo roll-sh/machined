@@ -22,6 +22,45 @@ enum Cmd {
     /// The egress gateway role: route fleet addresses to their hosts, NAT the fleet's traffic.
     #[command(subcommand)]
     Gateway(GatewayCmd),
+    /// The data disks: LUKS2 under the pool, keyed by the control plane.
+    #[command(subcommand)]
+    Disk(DiskCmd),
+}
+
+#[derive(Subcommand)]
+enum DiskCmd {
+    /// Enroll if needed, fetch the host's disk key (`POST /v1/hosts/disk-key`) and open each
+    /// device as /dev/mapper/machined-<LUKS UUID>, printing the mapped paths. With --format, a
+    /// blank device is made LUKS2 first (the installer). The key stays in memory.
+    Open(DiskOpenArgs),
+}
+
+#[derive(clap::Args)]
+struct DiskOpenArgs {
+    /// The control plane's base URL.
+    #[arg(long, env = "MACHINED_CONTROL_PLANE")]
+    control_plane: String,
+    #[arg(long, default_value = "/var/lib/machined")]
+    state_dir: PathBuf,
+    /// The host's enrollment (default `<state dir>/host.json`): outside the encrypted state
+    /// dir, since it's what fetches the key.
+    #[arg(long, env = "MACHINED_HOST_FILE")]
+    host_file: Option<PathBuf>,
+    /// The one-use enrollment token, when not enrolled yet; deleted after enrolling.
+    #[arg(long)]
+    enroll_token_file: Option<PathBuf>,
+    /// The devices (comma-separated in MACHINED_DISKS).
+    #[arg(
+        long = "device",
+        env = "MACHINED_DISKS",
+        value_delimiter = ',',
+        required = true
+    )]
+    devices: Vec<PathBuf>,
+    /// Make a device that isn't LUKS yet (and holds nothing) LUKS2 first; every failure is an
+    /// error. Without it a missing or failing device is skipped, so a mirror comes up degraded.
+    #[arg(long)]
+    format: bool,
 }
 
 #[derive(Subcommand)]
@@ -111,18 +150,22 @@ struct RunArgs {
     /// The control plane's base URL.
     #[arg(long)]
     control_plane: String,
-    /// Host token, state database and runsc state.
+    /// The state database (machines' specs with their env), runsc state and logs. Must be
+    /// encrypted at rest.
     #[arg(long, default_value = "/var/lib/machined")]
     state_dir: PathBuf,
-    /// Machines' disks, checkpoints and images. Must be on an encrypted device.
+    /// Machines' disks, checkpoints and images. Must be encrypted at rest.
     #[arg(long, default_value = "/srv/machined")]
     data_dir: PathBuf,
+    /// The host's enrollment, its id and token (default `<state dir>/host.json`).
+    #[arg(long, env = "MACHINED_HOST_FILE")]
+    host_file: Option<PathBuf>,
     /// The one-use enrollment token; deleted after enrolling.
     #[arg(long)]
     enroll_token_file: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = RuntimeArg::Gvisor)]
     runtime: RuntimeArg,
-    /// Run on a data dir that isn't on an encrypted device (development only).
+    /// Run on a data or state dir that isn't encrypted at rest (development only).
     #[arg(long)]
     allow_unencrypted: bool,
     /// Stop the heaviest machines when available memory drops under this.
@@ -243,7 +286,9 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        // Logs on stderr: stdout is for what a command answers (`disk open`'s mapped devices).
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
     machined::install_crypto();
     match Cli::parse().command {
@@ -252,6 +297,7 @@ fn main() -> anyhow::Result<()> {
             tokio::runtime::Runtime::new()?.block_on(gateway(args))
         }
         Cmd::Gateway(GatewayCmd::Config(args)) => gateway_config(args),
+        Cmd::Disk(DiskCmd::Open(args)) => tokio::runtime::Runtime::new()?.block_on(disk_open(args)),
     }
 }
 
@@ -384,12 +430,30 @@ async fn gateway(_: GatewayRunArgs) -> anyhow::Result<()> {
     anyhow::bail!("the gateway runs on Linux only")
 }
 
+async fn disk_open(args: DiskOpenArgs) -> anyhow::Result<()> {
+    let mut config = Config::new(args.control_plane, args.state_dir, PathBuf::new());
+    if let Some(file) = args.host_file {
+        config.host_file = file;
+    }
+    config.enroll_token_file = args.enroll_token_file;
+    // Enrolled before machined first runs: its facts are replaced by its first hello's.
+    let host = machined::enroll::ensure(&config, machined::usage::enroll_facts()).await?;
+    let key = machined::luks::fetch_key(&config, &host).await?;
+    for mapped in machined::luks::open(&args.devices, &key, args.format).await? {
+        println!("{}", mapped.display());
+    }
+    Ok(())
+}
+
 async fn run(args: RunArgs) -> anyhow::Result<()> {
     let mut config = Config::new(
         args.control_plane.clone(),
         args.state_dir.clone(),
         args.data_dir.clone(),
     );
+    if let Some(file) = &args.host_file {
+        config.host_file = file.clone();
+    }
     config.enroll_token_file = args.enroll_token_file.clone();
     config.pressure_available_bytes = args.pressure_available_mb << 20;
     config.thrash_after = std::time::Duration::from_secs(args.thrash_after_secs);
@@ -426,10 +490,12 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
     use machined::storage::Storage;
 
     let overlay_bytes = args.overlay_mb << 20;
-    if args.zfs_root.is_none() {
-        // Without a dataset per machine, what machines write since their snapshot (and every
-        // disk, without lazy volumes) is in the data dir in the clear.
-        machined::disk::require_encrypted(&config.data_dir, args.allow_unencrypted)?;
+    // The data dir holds images, the chunk cache and (without lazy volumes) every disk; the
+    // state dir machines' env, their output and the move listener's key. Machines' own
+    // datasets under --zfs-root are encrypted again with their own keys.
+    machined::files::private_dir(&config.state_dir)?;
+    for dir in [&config.data_dir, &config.state_dir] {
+        machined::disk::require_encrypted(dir, args.allow_unencrypted)?;
     }
     let (storage, hub): (Arc<dyn Storage>, _) = if args.lazy_volumes {
         if let Some(ns) = &args.nbd_netns {
