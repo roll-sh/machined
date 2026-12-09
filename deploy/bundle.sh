@@ -13,7 +13,7 @@ set -euo pipefail
 
 [[ $# -eq 3 ]] || { echo "usage: bundle.sh <machined> <machined-init> <out.tar.gz>" >&2; exit 2; }
 binary=$1 init=$2 out=$3
-if command -v file >/dev/null && ! file "$init" | grep -q "statically linked"; then
+if command -v file >/dev/null && ! file "$init" | grep -Eq "statically linked|static-pie linked"; then
   echo "$init must be a static Linux binary (build it for the musl target)" >&2
   exit 2
 fi
