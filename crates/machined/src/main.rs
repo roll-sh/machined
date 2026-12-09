@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
+use clap::builder::BoolishValueParser;
 use clap::{Parser, Subcommand, ValueEnum};
 use machined::{Config, runtime};
 
@@ -191,7 +192,7 @@ struct RunArgs {
     /// Run `vm` machines too (Cloud Hypervisor microVMs), when the host has /dev/kvm,
     /// cloud-hypervisor, the guest kernel and machined-init; otherwise it says why and runs
     /// `shared` machines only.
-    #[arg(long, env = "MACHINED_VM")]
+    #[arg(long, env = "MACHINED_VM", value_parser = BoolishValueParser::new())]
     vm: bool,
     #[arg(long, default_value = "/usr/local/bin/cloud-hypervisor")]
     cloud_hypervisor: PathBuf,
@@ -204,12 +205,12 @@ struct RunArgs {
     /// Mark VMs' memory mergeable for the host's KSM (the installer's `--ksm` turns KSM on).
     /// Off by default: merging identical pages across tenants is a side channel (README,
     /// "The VM tier").
-    #[arg(long, env = "MACHINED_KSM")]
+    #[arg(long, env = "MACHINED_KSM", value_parser = BoolishValueParser::new())]
     ksm: bool,
     /// Machines' disks are lazy volumes (docs/lazy.md): served from encrypted chunks in object
     /// storage, fetched as they're read, written back every `--writeback-secs`. The host then
     /// takes part in moves, and in wakes and restores from object storage.
-    #[arg(long, env = "MACHINED_LAZY_VOLUMES")]
+    #[arg(long, env = "MACHINED_LAZY_VOLUMES", value_parser = BoolishValueParser::new())]
     lazy_volumes: bool,
     /// With lazy volumes: keep each machine's own data here (what it wrote since its last
     /// snapshot) in a natively encrypted ZFS dataset of its own under this one (made by the
@@ -271,7 +272,7 @@ struct RunArgs {
     via_gateway: Vec<machined::moves::Net>,
     /// The private address is on a WireGuard interface (an AWS host's tunnel to the
     /// gateways): its public key goes in the facts and its peers come from the control plane.
-    #[arg(long, env = "MACHINED_WIREGUARD")]
+    #[arg(long, env = "MACHINED_WIREGUARD", value_parser = BoolishValueParser::new())]
     wireguard: bool,
 }
 
