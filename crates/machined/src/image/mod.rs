@@ -1,6 +1,5 @@
 //! OCI images: references, the parts of an image's config a machine runs with, and unpacking.
 
-#[cfg(target_os = "linux")]
 pub mod registry;
 pub mod unpack;
 

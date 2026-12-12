@@ -121,6 +121,26 @@ pub struct HostFacts {
     /// gateway pair's end of those tunnels. The private key never leaves the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard: Option<WireguardFacts>,
+    /// The images ready to run here (pulled and unpacked), by digest (`sha256:<hex>`), when the
+    /// host keeps images warm: `Some` (even empty) says it takes [`ServerMessage::Warm`]. Older
+    /// hosts say nothing, and are never sent one. [`Usage::warm_images`] keeps it current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_images: Option<Vec<String>>,
+}
+
+/// The most images a host keeps warm from one [`ServerMessage::Warm`] (the first ones), and the
+/// most digests it lists in [`HostFacts::warm_images`] and [`Usage::warm_images`].
+pub const MAX_WARM: usize = 8;
+
+/// The digest (`sha256:<64 lowercase hex>`) of an image reference pinned by one
+/// (`registry/repo@sha256:…`), or `None` when it isn't.
+pub fn image_digest(image: &str) -> Option<&str> {
+    let (name, digest) = image.split_once('@')?;
+    let hex = digest.strip_prefix("sha256:")?;
+    (!name.is_empty()
+        && hex.len() == 64
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(digest)
 }
 
 /// What a server enrolled with the control plane is for.
@@ -346,6 +366,20 @@ pub enum ServerMessage {
     /// a new peer.
     Peers {
         peers: Vec<WireguardPeer>,
+    },
+    /// Images to keep ready on the host before any machine asks for them (image references
+    /// pinned by digest, most wanted first): pulled and unpacked, and on a host that runs the VM
+    /// tier its root disk built, so a create, a start, a wake or a move's arrival there doesn't
+    /// wait for a pull. Sent after every `hello` and whenever the list changes, only to hosts
+    /// whose facts carry [`HostFacts::warm_images`]. The host takes the first [`MAX_WARM`],
+    /// pulls them only while its disk has room, and may evict, least recently used first,
+    /// images no machine there uses that this doesn't name.
+    Warm {
+        images: Vec<String>,
+        /// Of `images`, those `vm` machines run: a host that runs the VM tier builds their root
+        /// disks too.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        vm_images: Vec<String>,
     },
 }
 
@@ -946,13 +980,7 @@ impl MachineSpec {
         if !id_ok {
             return Err("the machine id may hold only a-z, 0-9 and _, up to 64".into());
         }
-        let pinned = self.image.split_once('@').is_some_and(|(name, digest)| {
-            !name.is_empty()
-                && digest.strip_prefix("sha256:").is_some_and(|hex| {
-                    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                })
-        });
-        if !pinned {
+        if image_digest(&self.image).is_none() {
             return Err(format!(
                 "{} isn't pinned by a sha256 digest (registry/repo@sha256:<64 hex>)",
                 self.image
@@ -1115,6 +1143,10 @@ pub struct Usage {
     pub at: String,
     pub host: HostUsage,
     pub machines: Vec<MachineUsage>,
+    /// The images ready to run here now (as [`HostFacts::warm_images`]); `None` from older
+    /// hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_images: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]

@@ -187,6 +187,7 @@ impl Gateway {
             move_cert_sha256: None,
             replication: false,
             role: HostRole::Gateway,
+            warm_images: None,
             gateway: Some(GatewayFacts {
                 site: self.config.site.clone(),
                 public_addr: self.config.interfaces.public_addr.to_string(),
@@ -444,7 +445,8 @@ impl Peer for Gateway {
                 | ServerMessage::PackUrl { .. }
                 | ServerMessage::PackUrls { .. }
                 | ServerMessage::SnapshotAck(_)
-                | ServerMessage::CacheLimits { .. } => {
+                | ServerMessage::CacheLimits { .. }
+                | ServerMessage::Warm { .. } => {
                     warn!("gateway: ignoring a message meant for a host that runs machines")
                 }
             }

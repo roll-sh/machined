@@ -3,7 +3,7 @@
 //! machine's tier; a tier without a runtime is refused by the agent before it gets here
 //! ([`Runtime::tiers`]), and refused here again rather than run on the other one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
@@ -220,6 +220,35 @@ impl<S: Runtime, V: Runtime> Runtime for Tiered<S, V> {
             (Tier::Vm, None) => 0,
             (Tier::Shared, _) => self.shared.disk_used(machine).await,
         }
+    }
+
+    async fn warm(&self, image: &str, tier: Option<Tier>) -> Result<()> {
+        match tier {
+            Some(Tier::Vm) => self.vm_or_refuse()?.warm(image, tier).await,
+            Some(Tier::Shared) | None => self.shared.warm(image, Some(Tier::Shared)).await,
+        }
+    }
+
+    fn warm_images(&self) -> Vec<String> {
+        // The runtimes may share one image cache: each image once.
+        let mut images = self.shared.warm_images();
+        if let Some(vm) = &self.vm {
+            for image in vm.warm_images() {
+                if !images.contains(&image) {
+                    images.push(image);
+                }
+            }
+        }
+        images.truncate(machined_proto::MAX_WARM);
+        images
+    }
+
+    async fn evict_images(&self, keep: HashSet<String>, pressed: bool) -> usize {
+        let mut evicted = 0;
+        if let Some(vm) = &self.vm {
+            evicted += vm.evict_images(keep.clone(), pressed).await;
+        }
+        evicted + self.shared.evict_images(keep, pressed).await
     }
 }
 

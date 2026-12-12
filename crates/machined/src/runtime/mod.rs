@@ -7,7 +7,7 @@ pub mod fake;
 pub mod gvisor;
 pub mod tiered;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -233,7 +233,37 @@ pub trait Runtime: Send + Sync + 'static {
         let _ = machine;
         async { None }
     }
+
+    // Warm images: what a create needs from its image, made before the create asks.
+
+    /// Gets `image` ready for a machine of `tier` (any tier this runtime runs when `None`): pulled
+    /// and unpacked, and for a VM its root disk built. A create does the same first, so a warm
+    /// image only saves it the time.
+    fn warm(&self, image: &str, tier: Option<Tier>) -> impl Future<Output = Result<()>> + Send {
+        let _ = (image, tier);
+        async { Ok(()) }
+    }
+
+    /// The images ready here (`sha256:<hex>`), most recently used first, at most
+    /// [`machined_proto::MAX_WARM`].
+    fn warm_images(&self) -> Vec<String> {
+        vec![]
+    }
+
+    /// Evicts images least recently used first, never one `keep` names (`sha256:<hex>`) or one
+    /// just used: all others when `pressed`, else all but a few. Answers how many went.
+    fn evict_images(
+        &self,
+        keep: HashSet<String>,
+        pressed: bool,
+    ) -> impl Future<Output = usize> + Send {
+        let _ = (keep, pressed);
+        async { 0 }
+    }
 }
+
+/// Cold images kept while the disk has room, besides those machines here need.
+pub const KEEP_COLD: usize = 4;
 
 fn unsupported(what: &str) -> RuntimeError {
     RuntimeError::internal(format!("this runtime has no {what}"))

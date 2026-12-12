@@ -250,7 +250,28 @@ user: each one is a machine running `roll agent up`.
   on 10.200.0.1:15443, which reads the ClientHello's name, matches it against the list, resolves
   it itself and splices to a public address; DNS to the configured resolvers (`--dns`) is the
   only other traffic `allow` machines have.
-- **Disk layout.** `<data>/images/<digest>/{rootfs,config.json}`, `<data>/machines/<id>/{home,
+- **Images.** A pull reads the manifest, then downloads the layers it doesn't have, up to four
+  at once in the manifest's order, each streamed to a file under its digest, hashed as it comes
+  and never past its declared size. The layers unpack in order as their bytes arrive (a layer
+  unpacks while it downloads), and the tree counts only once every layer matched its digest; any
+  failure throws the tree away. Layers are kept by digest (`<data>/images/blobs/<digest>`), so a
+  new version of an image downloads only the layers that changed; a kept layer is checked
+  against its digest again as it's read, and dropped if it no longer matches. A create, a start
+  and a wake serve the machine's volumes while its image gets ready (pulled, and a VM's root
+  disk built), and log how long each part took (`disks_ms`, `image_ms`, `boot_ms`,
+  `restore_ms`).
+- **Warm images.** The control plane sends `warm` (only to hosts whose facts carry
+  `warm_images`): the images machines are likely to run here next, most wanted first, those VMs
+  run marked. machined takes the first eight and gets each ready before any machine asks,
+  while the disk has room: what it holds besides the chunk cache (which gives way to everything
+  else) under 55 %, and 48 GiB free. Images no machine here (or a copy kept here) runs, and that
+  `warm` doesn't name, go least recently used first: all but four while there's room, every one
+  past 65 % or under 24 GiB free; never one used in the last 15 minutes, and never while a pull
+  runs. Layers no remaining image is made of go with them. Facts and usage report the images
+  ready (`warm_images`, most recently used first), so placement can prefer a host that has a
+  machine's image.
+- **Disk layout.** `<data>/images/<digest>/{rootfs,config.json,layers.json,used}`,
+  `<data>/images/blobs/<digest>`, `<data>/machines/<id>/{home,
   overlay}`, `<data>/checkpoints/<id>` (a `complete` marker makes it usable),
   `<state>/bundles/<id>/config.json` (it holds env values: state dir, 0600). Home quotas are XFS
   project quotas when the data dir's filesystem has them (`prjquota`); otherwise machined logs,
@@ -606,8 +627,7 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
   `machined-disks.service`, and machined's check on a real pool (no ZFS module where Docker
   runs). AWS overflow hosts (`install.sh --aws`, no ZFS) have nothing encrypted under their
   data dir yet, so machined refuses to start there.
-- Registry credentials (pulls are anonymous), zstd layers, and garbage-collecting unused
-  rootfs caches.
+- Registry credentials (pulls are anonymous) and zstd layers.
 - A cap and rotation for each machine's output file (`<state>/bundles/<id>/output.log`).
 - Setuid and setgid bits are dropped when unpacking: nothing in a machine runs as root.
 - The SNI proxy doesn't exclude the host's own public addresses when a name resolves to them,

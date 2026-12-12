@@ -1,6 +1,7 @@
 //! One function per command: what it does to the runtime and to the machine's record.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use machined_proto::{
     CommandKind, Env, ErrorCode, FetchReport, HostError, MachineRecord, MachineSpec, MachineState,
@@ -309,6 +310,29 @@ impl<R: Runtime> Agent<R> {
         result.map_err(HostError::from)
     }
 
+    /// Serves the machine's volumes while its image gets ready (pulled, and a VM's root disk
+    /// built): neither waits on the other, and the boot that follows finds both. Both run to
+    /// the end even when one fails, so neither is left half made.
+    pub(super) async fn prepare_boot(&self, m: &Stored) -> Result<Prepared, HostError> {
+        let disks = async {
+            let t = Instant::now();
+            self.open_disks(m).await.map(|()| ms(t))
+        };
+        let image = async {
+            let t = Instant::now();
+            self.runtime
+                .warm(&m.spec.image, Some(m.spec.tier))
+                .await
+                .map(|()| ms(t))
+                .map_err(HostError::from)
+        };
+        let (disks, image) = tokio::join!(disks, image);
+        Ok(Prepared {
+            disks_ms: disks?,
+            image_ms: image?,
+        })
+    }
+
     /// The capacity checks a new machine passes here. `Some` is the refusal.
     pub(super) async fn admit(&self, spec: &MachineSpec) -> Option<Done> {
         if self.draining() {
@@ -375,8 +399,23 @@ impl<R: Runtime> Agent<R> {
         if !self.store_new(&mut m, command)? {
             return Ok(refuse(ErrorCode::NoCapacity, "the host has no free slots"));
         }
-        let result = match self.open_disks(&m).await {
-            Ok(()) => self.runtime.create(m.machine()).await,
+        let started = Instant::now();
+        let result = match self.prepare_boot(&m).await {
+            Ok(prepared) => {
+                let t = Instant::now();
+                let result = self.runtime.create(m.machine()).await;
+                info!(
+                    machine = %m.spec.id,
+                    tier = m.spec.tier.as_str(),
+                    disks_ms = prepared.disks_ms,
+                    image_ms = prepared.image_ms,
+                    boot_ms = ms(t),
+                    ms = ms(started),
+                    ok = result.is_ok(),
+                    "create"
+                );
+                result
+            }
             Err(e) => Err(RuntimeError::new(e.code, e.message)),
         };
         if result.is_err() {
@@ -421,10 +460,22 @@ impl<R: Runtime> Agent<R> {
         if let Some(env) = env {
             m.spec.env = env;
         }
-        if let Err(e) = self.open_disks(&m).await {
-            return (Change::Unchanged(Some(m.record)), Err(e));
-        }
+        let started = Instant::now();
+        let prepared = match self.prepare_boot(&m).await {
+            Ok(p) => p,
+            Err(e) => return (Change::Unchanged(Some(m.record)), Err(e)),
+        };
+        let t = Instant::now();
         let result = self.runtime.start(m.machine()).await;
+        info!(
+            machine = %m.spec.id,
+            disks_ms = prepared.disks_ms,
+            image_ms = prepared.image_ms,
+            boot_ms = ms(t),
+            ms = ms(started),
+            ok = result.is_ok(),
+            "start"
+        );
         self.finish_op(m, result, MachineState::Running, None).await
     }
 
@@ -462,19 +513,32 @@ impl<R: Runtime> Agent<R> {
     }
 
     pub(super) async fn wake(&self, m: Stored) -> Done {
+        let started = Instant::now();
         match m.record.state {
             MachineState::Running => return unchanged(m),
             MachineState::Creating | MachineState::Incoming | MachineState::Moved => {
                 return invalid(&m, "wake");
             }
             MachineState::Sleeping => {
-                if let Err(e) = self.open_disks(&m).await {
-                    return (Change::Unchanged(Some(m.record)), Err(e));
-                }
+                let prepared = match self.prepare_boot(&m).await {
+                    Ok(p) => p,
+                    Err(e) => return (Change::Unchanged(Some(m.record)), Err(e)),
+                };
                 if let Some(d) = self.storage.disks(&m.spec.id) {
                     d.record_hot();
                 }
-                match self.runtime.restore(m.machine()).await {
+                let t = Instant::now();
+                let restored = self.runtime.restore(m.machine()).await;
+                info!(
+                    machine = %m.spec.id,
+                    disks_ms = prepared.disks_ms,
+                    image_ms = prepared.image_ms,
+                    restore_ms = ms(t),
+                    ms = ms(started),
+                    ok = restored.is_ok(),
+                    "wake: restore"
+                );
+                match restored {
                     Ok(()) => {
                         return self
                             .finish_op(m, Ok(()), MachineState::Running, Some(WakeKind::Restored))
@@ -490,12 +554,20 @@ impl<R: Runtime> Agent<R> {
             }
             // Stopped, or failed: there's no checkpoint, so waking is a cold boot.
             MachineState::Stopped | MachineState::Failed => {
-                if let Err(e) = self.open_disks(&m).await {
+                if let Err(e) = self.prepare_boot(&m).await {
                     return (Change::Unchanged(Some(m.record)), Err(e));
                 }
             }
         }
+        let t = Instant::now();
         let result = self.runtime.start(m.machine()).await;
+        info!(
+            machine = %m.spec.id,
+            boot_ms = ms(t),
+            ms = ms(started),
+            ok = result.is_ok(),
+            "wake: cold boot"
+        );
         self.finish_op(m, result, MachineState::Running, Some(WakeKind::ColdBoot))
             .await
     }
@@ -598,6 +670,16 @@ impl<R: Runtime> Agent<R> {
         m.record.disk_used_bytes = self.disk_used(&m).await;
         (Change::Put(Box::new(m)), result)
     }
+}
+
+/// How long a boot's preparation took, for the log.
+pub(super) struct Prepared {
+    disks_ms: u64,
+    image_ms: u64,
+}
+
+fn ms(since: Instant) -> u64 {
+    since.elapsed().as_millis() as u64
 }
 
 /// A record for a machine new to this host.

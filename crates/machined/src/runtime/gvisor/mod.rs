@@ -119,14 +119,20 @@ impl Gvisor {
     /// Writes the bundle and a fresh netns for a boot or a restore.
     async fn bundle(&self, machine: Machine<'_>) -> Result<PathBuf> {
         let id = &machine.spec.id;
-        let pulled = self.registry.pull(&machine.spec.image).await?;
-        let home = self.home(machine).await?;
+        // The image, the home and the network don't wait on each other.
+        let net = async {
+            self.fabric.track(machine).await?;
+            setup::attach(id, machine.slot, &network::port_net(machine))
+                .await
+                .map_err(|e| RuntimeError::internal(format!("setting up the network: {e:#}")))
+        };
+        let (pulled, home, ()) = tokio::try_join!(
+            self.registry.pull(&machine.spec.image),
+            self.home(machine),
+            net
+        )?;
         std::fs::create_dir_all(self.machine_dir(id).join("overlay"))
             .map_err(internal("making the overlay dir"))?;
-        self.fabric.track(machine).await?;
-        setup::attach(id, machine.slot, &network::port_net(machine))
-            .await
-            .map_err(|e| RuntimeError::internal(format!("setting up the network: {e:#}")))?;
         let bundle = self.bundle_dir(id);
         files::private_dir(&bundle).map_err(internal("making the bundle"))?;
         let resolv_conf = bundle.join("resolv.conf");
@@ -472,6 +478,20 @@ impl Runtime for Gvisor {
         tokio::task::spawn_blocking(move || disk::used(&home))
             .await
             .unwrap_or(0)
+    }
+
+    async fn warm(&self, image: &str, _tier: Option<Tier>) -> Result<()> {
+        self.registry.pull(image).await.map(drop)
+    }
+
+    fn warm_images(&self) -> Vec<String> {
+        self.registry.ready()
+    }
+
+    async fn evict_images(&self, keep: std::collections::HashSet<String>, pressed: bool) -> usize {
+        self.registry
+            .evict(|| keep, super::KEEP_COLD, pressed)
+            .await
     }
 
     async fn prepare(&self, machine: Machine<'_>) -> Result<()> {

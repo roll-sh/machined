@@ -182,3 +182,48 @@ async fn the_disk_key_is_retried_through_errors_and_never_fetched_for_a_refused_
     );
     assert_eq!(calls.load(Ordering::SeqCst), 3, "a refusal isn't retried");
 }
+
+/// Polls until `ok`, for what machined does in the background.
+async fn eventually(what: &str, ok: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+#[tokio::test]
+async fn warm_images_are_made_ready_while_the_disk_has_room_and_go_when_it_fills() {
+    let mut cp = ControlPlane::start().await;
+    let mut host = Host::new(&cp);
+    host.start();
+    let mut link = cp.next_link().await;
+    // The hello says this host takes `warm`.
+    assert_eq!(link.hello_full().await.facts.warm_images, Some(vec![]));
+    let image = |n: char| format!("ghcr.io/roll-sh/agent@sha256:{}", n.to_string().repeat(64));
+    let digest = |n: char| format!("sha256:{}", n.to_string().repeat(64));
+    let warmed = || host.runtime.warmed();
+    link.send(machined_proto::ServerMessage::Warm {
+        images: vec![image('a'), image('b'), "not-pinned:latest".into()],
+        vm_images: vec![image('b')],
+    });
+    eventually("both images warm, b with a VM's root disk", || {
+        let w = warmed();
+        w.contains(&(digest('a'), Some(machined_proto::Tier::Shared)))
+            && w.contains(&(digest('b'), Some(machined_proto::Tier::Vm)))
+    })
+    .await;
+    assert_eq!(warmed().len(), 2);
+
+    // The disk fills: nothing new is pulled, and images no machine here uses go.
+    host.runtime.set_disk_free(10 << 30);
+    link.send(machined_proto::ServerMessage::Warm {
+        images: vec![image('c')],
+        vm_images: vec![],
+    });
+    eventually("the cold images evicted", || warmed().is_empty()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(warmed().is_empty());
+}

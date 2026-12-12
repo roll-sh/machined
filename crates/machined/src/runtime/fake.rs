@@ -27,6 +27,7 @@ pub enum Op {
     MigrateSend,
     MigrateReceive,
     Resize,
+    Warm,
 }
 
 /// A checkpoint's memory on the machine's (fake) `ckpt` dataset.
@@ -95,6 +96,9 @@ struct State {
     fail_next: HashMap<Op, RuntimeError>,
     calls: HashMap<Op, usize>,
     host_cpu: Option<crate::cpu::HostCounters>,
+    /// Images warmed (digests), most recently used first, and for which tier.
+    warm: Vec<(String, Option<Tier>)>,
+    disk_free: Option<u64>,
 }
 
 pub struct Fake {
@@ -143,6 +147,16 @@ impl Fake {
     }
 
     /// The next call of `op` fails with `code`.
+    /// The images warmed here (digests) and for which tier, most recently used first.
+    pub fn warmed(&self) -> Vec<(String, Option<Tier>)> {
+        self.lock().warm.clone()
+    }
+
+    /// What the host's disk has free from now on.
+    pub fn set_disk_free(&self, bytes: u64) {
+        self.lock().disk_free = Some(bytes);
+    }
+
     pub fn fail_next(&self, op: Op, code: ErrorCode, message: &str) {
         self.lock()
             .fail_next
@@ -546,7 +560,7 @@ impl Runtime for Fake {
             load_one: 0.5,
             cpus: 8,
             disk_total_bytes: 500 << 30,
-            disk_free_bytes: 400 << 30,
+            disk_free_bytes: self.lock().disk_free.unwrap_or(400 << 30),
             disk_quota_enforced: false,
             cpu,
         }
@@ -554,6 +568,44 @@ impl Runtime for Fake {
 
     async fn disk_used(&self, _machine: Machine<'_>) -> u64 {
         4096
+    }
+
+    async fn warm(&self, image: &str, tier: Option<Tier>) -> Result<()> {
+        let digest = machined_proto::image_digest(image)
+            .ok_or_else(|| RuntimeError::new(ErrorCode::Image, "not pinned"))?
+            .to_string();
+        let mut state = self.enter(Op::Warm)?;
+        state
+            .warm
+            .retain(|(d, t)| !(d == &digest && (t == &tier || tier.is_none())));
+        state.warm.insert(0, (digest, tier));
+        Ok(())
+    }
+
+    fn warm_images(&self) -> Vec<String> {
+        let mut seen = Vec::new();
+        for (d, _) in &self.lock().warm {
+            if !seen.contains(d) {
+                seen.push(d.clone());
+            }
+        }
+        seen.truncate(machined_proto::MAX_WARM);
+        seen
+    }
+
+    async fn evict_images(&self, keep: std::collections::HashSet<String>, pressed: bool) -> usize {
+        let mut state = self.lock();
+        let spare = if pressed { 0 } else { super::KEEP_COLD };
+        let mut cold = 0;
+        let before = state.warm.len();
+        state.warm.retain(|(d, _)| {
+            if keep.contains(d) {
+                return true;
+            }
+            cold += 1;
+            cold <= spare
+        });
+        before - state.warm.len()
     }
 
     async fn prepare(&self, _machine: Machine<'_>) -> Result<()> {

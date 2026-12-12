@@ -71,6 +71,9 @@ impl<R: Runtime> Peer for Machines<R> {
                     low_percent,
                 } => self.agent.cache_limits(high_percent, low_percent).await,
                 ServerMessage::Peers { peers } => self.agent.set_peers(peers).await,
+                ServerMessage::Warm { images, vm_images } => {
+                    self.agent.receive_warm(images, vm_images)
+                }
                 ServerMessage::Routes(update) => {
                     warn!(id = %update.id, "ignoring routes: this host isn't a gateway")
                 }

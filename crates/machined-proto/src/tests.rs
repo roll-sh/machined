@@ -69,6 +69,7 @@ fn facts() -> HostFacts {
         role: HostRole::Machines,
         gateway: None,
         wireguard: None,
+        warm_images: None,
     }
 }
 
@@ -99,6 +100,7 @@ fn gateway_facts() -> HostFacts {
             public_key: "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=".into(),
             endpoint: Some("203.0.113.10:51820".into()),
         }),
+        warm_images: None,
     }
 }
 
@@ -280,6 +282,7 @@ fn the_wire_matches_the_fixtures() {
                     starved: true,
                 }),
             }],
+            warm_images: None,
         }),
     );
     check(
@@ -626,6 +629,20 @@ fn the_wire_matches_the_fixtures() {
         },
     );
     check(
+        "facts_warm",
+        HostFacts {
+            warm_images: Some(vec![image_digest(IMAGE).unwrap().into()]),
+            ..facts()
+        },
+    );
+    check(
+        "warm",
+        ServerMessage::Warm {
+            images: vec![IMAGE.into()],
+            vm_images: vec![IMAGE.into()],
+        },
+    );
+    check(
         "routes_full",
         ServerMessage::Routes(RouteUpdate {
             id: "r_1".into(),
@@ -767,6 +784,63 @@ fn older_peers_parse_with_defaults() {
         !json.contains("role") && !json.contains("wireguard"),
         "a machines host's facts are as before: {json}"
     );
+}
+
+#[test]
+fn warm_images_pass_between_old_and_new_peers() {
+    // An older host's facts and usage say nothing: it doesn't take `warm`.
+    let old: HostFacts = serde_json::from_str(include_str!("../fixtures/hello.json"))
+        .map(|h: HostMessage| match h {
+            HostMessage::Hello(h) => h.facts,
+            _ => unreachable!(),
+        })
+        .unwrap();
+    assert_eq!(old.warm_images, None);
+    let usage: HostMessage = serde_json::from_str(include_str!("../fixtures/usage.json")).unwrap();
+    let HostMessage::Usage(usage) = usage else {
+        unreachable!()
+    };
+    assert_eq!(usage.warm_images, None);
+    // A host that doesn't keep images warm sends facts exactly as before.
+    let json = serde_json::to_string(&facts()).unwrap();
+    assert!(!json.contains("warm_images"), "{json}");
+    // An older control plane reads a newer host's facts and usage: the field is one it
+    // ignores, as serde ignores every field it doesn't know.
+    let mut v = serde_json::to_value(HostFacts {
+        warm_images: Some(vec![image_digest(IMAGE).unwrap().into()]),
+        ..facts()
+    })
+    .unwrap();
+    v.as_object_mut()
+        .unwrap()
+        .insert("a_field_from_the_future".into(), serde_json::json!([1, 2]));
+    let f: HostFacts = serde_json::from_value(v).unwrap();
+    assert_eq!(f.warm_images.as_deref().map(<[String]>::len), Some(1));
+    // An older host reads `warm` as a message it doesn't know: it ignores it (the link stays
+    // up), which is why it's only sent to hosts that say they take it.
+    let warm = serde_json::to_string(&ServerMessage::Warm {
+        images: vec![IMAGE.into()],
+        vm_images: vec![],
+    })
+    .unwrap();
+    assert!(warm.contains(r#""type":"warm""#), "{warm}");
+}
+
+#[test]
+fn only_a_pinned_image_has_a_digest() {
+    assert_eq!(
+        image_digest(IMAGE),
+        Some("sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")
+    );
+    for bad in [
+        "ghcr.io/roll-sh/agent:latest",
+        "@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "agent@sha256:9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08",
+        "agent@sha256:9f86",
+        "agent@sha512:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    ] {
+        assert_eq!(image_digest(bad), None, "{bad}");
+    }
 }
 
 #[test]

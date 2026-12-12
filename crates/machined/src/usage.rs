@@ -49,6 +49,7 @@ pub fn facts(
                 public_key,
                 endpoint: None,
             }),
+        warm_images: None,
     }
 }
 

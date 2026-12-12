@@ -295,11 +295,19 @@ impl CloudHv {
     async fn boot(&self, machine: Machine<'_>) -> Result<()> {
         let id = machine.spec.id.as_str();
         self.end_vmm(id).await;
-        let pulled = self.registry.pull(&machine.spec.image).await?;
-        let rootfs = self.rootfs_image(&pulled).await?;
-        self.home_disk(machine).await?;
-        self.scratch_disk(id).await?;
-        let swap = self.swap_disk(machine)?;
+        std::fs::create_dir_all(self.layout.machine_dir(id))
+            .map_err(internal("making the machine's dir"))?;
+        // The image and the machine's own disks don't wait on each other.
+        let image = async {
+            let pulled = self.registry.pull(&machine.spec.image).await?;
+            let rootfs = self.rootfs_image(&pulled).await?;
+            Ok::<_, RuntimeError>((pulled, rootfs))
+        };
+        let disks = async {
+            tokio::try_join!(self.home_disk(machine), self.scratch_disk(id))?;
+            self.swap_disk(machine)
+        };
+        let ((pulled, rootfs), swap) = tokio::try_join!(image, disks)?;
         let config = layout::guest_config(machine, &pulled.config)
             .map_err(|e| RuntimeError::new(ErrorCode::Image, e))?;
         layout::write_config_disk(&self.layout, id, &config)
@@ -764,6 +772,21 @@ impl Runtime for CloudHv {
         std::fs::metadata(self.layout.home_disk(&machine.spec.id))
             .map(|m| m.blocks().saturating_mul(512))
             .unwrap_or(0)
+    }
+
+    async fn warm(&self, image: &str, _tier: Option<Tier>) -> Result<()> {
+        let pulled = self.registry.pull(image).await?;
+        self.rootfs_image(&pulled).await.map(drop)
+    }
+
+    fn warm_images(&self) -> Vec<String> {
+        self.registry.ready()
+    }
+
+    async fn evict_images(&self, keep: std::collections::HashSet<String>, pressed: bool) -> usize {
+        self.registry
+            .evict(|| keep, crate::runtime::KEEP_COLD, pressed)
+            .await
     }
 
     /// The rootfs disk and the config disk, so a migration's VM finds them where its config

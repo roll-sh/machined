@@ -18,7 +18,8 @@ base64 = "0.22.1"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 fastrand = "2.5.0"
-flate2 = "1.1.11"
+# zlib-rs inflates about 30% faster than the default miniz_oxide (image layers).
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 hex = "0.4.3"
 humantime = "2.4.0"

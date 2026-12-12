@@ -6,6 +6,8 @@ mod moves;
 mod pressure;
 pub use pressure::GROWTH_WINDOW;
 mod target;
+mod warm;
+pub use warm::Wanted;
 mod writeback;
 
 use std::collections::HashMap;
@@ -116,6 +118,8 @@ pub struct Agent<R> {
     writeback_now: tokio::sync::Notify,
     leaving: AtomicBool,
     http: reqwest::Client,
+    /// The images the control plane asked to keep warm (`warm_loop` follows it).
+    warm: watch::Sender<Wanted>,
 }
 
 /// The store and the link's outbox sit under one lock, so records reach the link in the order
@@ -202,6 +206,7 @@ impl<R: Runtime> Agent<R> {
             writeback_now: tokio::sync::Notify::new(),
             leaving: AtomicBool::new(false),
             http,
+            warm: watch::Sender::new(Wanted::default()),
         })
     }
 
@@ -373,12 +378,16 @@ impl<R: Runtime> Agent<R> {
     }
 
     pub async fn facts(&self) -> HostFacts {
-        usage::facts(
-            &self.runtime.host().await,
-            self.runtime.kind(),
-            self.runtime.tiers(),
-            &self.move_facts,
-        )
+        HostFacts {
+            // Says this host takes `warm`.
+            warm_images: Some(self.runtime.warm_images()),
+            ..usage::facts(
+                &self.runtime.host().await,
+                self.runtime.kind(),
+                self.runtime.tiers(),
+                &self.move_facts,
+            )
+        }
     }
 
     /// A new link: queues `hello` with every record, then routes changes to it.
@@ -849,6 +858,7 @@ impl<R: Runtime> Agent<R> {
                 cpu: host_cpu,
             },
             machines,
+            warm_images: Some(self.runtime.warm_images()),
         }
     }
 

@@ -407,9 +407,18 @@ mod linux {
                     )
                     .map_err(|e| internal(e.to_string()))?;
                     if fresh {
-                        for name in self.layout.formatted(machine) {
-                            mkfs(&device(name)?, name == "home").await?;
-                        }
+                        // Each its own device: made at once, each run to its end.
+                        let made = futures_util::future::join_all(
+                            self.layout
+                                .formatted(machine)
+                                .into_iter()
+                                .map(|name| (name, device(name)))
+                                .map(
+                                    |(name, dev)| async move { mkfs(&dev?, name == "home").await },
+                                ),
+                        )
+                        .await;
+                        made.into_iter().collect::<Result<Vec<()>>>()?;
                     }
                     for (name, path) in self.layout.mounts(machine) {
                         if mounted(&path) {
