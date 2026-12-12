@@ -1743,6 +1743,9 @@ impl HostLink {
                 shared.changed.notify_waiters();
             }
             HostMessage::Leaving { at } => println!("e2e-moves: host {host}: leaving at {at}"),
+            HostMessage::UpdateFailed { id, error } => {
+                println!("e2e-moves: host {host}: update {id} failed: {error}")
+            }
             HostMessage::Hello(_) => println!("e2e-moves: host {host}: hello again"),
             HostMessage::RoutesApplied(_) => println!("e2e-moves: host {host}: routes?"),
         }

@@ -180,7 +180,7 @@ impl Gateway {
                 .unwrap_or_default(),
             runtime: RuntimeKind::None,
             tiers: vec![],
-            machined_version: env!("CARGO_PKG_VERSION").to_string(),
+            machined_version: crate::VERSION.to_string(),
             disk_quota_enforced: false,
             private_addr: None,
             move_port: None,
@@ -188,6 +188,7 @@ impl Gateway {
             replication: false,
             role: HostRole::Gateway,
             warm_images: None,
+            features: Default::default(),
             gateway: Some(GatewayFacts {
                 site: self.config.site.clone(),
                 public_addr: self.config.interfaces.public_addr.to_string(),
@@ -446,7 +447,8 @@ impl Peer for Gateway {
                 | ServerMessage::PackUrls { .. }
                 | ServerMessage::SnapshotAck(_)
                 | ServerMessage::CacheLimits { .. }
-                | ServerMessage::Warm { .. } => {
+                | ServerMessage::Warm { .. }
+                | ServerMessage::Update(_) => {
                     warn!("gateway: ignoring a message meant for a host that runs machines")
                 }
             }

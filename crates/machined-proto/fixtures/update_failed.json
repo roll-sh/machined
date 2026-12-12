@@ -1,0 +1,5 @@
+{
+  "type": "update_failed",
+  "id": "u_1",
+  "error": "the bundle's SHA-256 is 00…, not 5e…"
+}

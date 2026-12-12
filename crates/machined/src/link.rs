@@ -74,6 +74,10 @@ impl<R: Runtime> Peer for Machines<R> {
                 ServerMessage::Warm { images, vm_images } => {
                     self.agent.receive_warm(images, vm_images)
                 }
+                ServerMessage::Update(update) => {
+                    // Off the link: the download takes a while, and waits for a quiet host.
+                    tokio::spawn(self.agent.clone().update(update));
+                }
                 ServerMessage::Routes(update) => {
                     warn!(id = %update.id, "ignoring routes: this host isn't a gateway")
                 }

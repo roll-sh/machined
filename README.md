@@ -42,7 +42,8 @@ user: each one is a machine running `roll agent up`.
   - `storage/` (machines' volumes: `lazy.rs` over the chunk store, `host.rs` mounting them on
     Linux, `fake.rs` for tests, `Plain` elsewhere), `keys.rs` (machine and chunk keys, in
     memory only), `packs.rs` (pack URLs and snapshot answers from the control plane),
-    `quiet.rs` (cgroup CPU and conntrack);
+    `quiet.rs` (cgroup CPU and conntrack), `update.rs` and `agent/update.rs` (replacing
+    itself with a build the control plane sends);
   - `moves/` (the move listener's TLS, bounded frames, memory diffs, Cloud Hypervisor's
     migration protocol and its relay) and `agent/{moves,target,writeback}.rs` (a move's source,
     its target, write-back and the spot interruption watch);
@@ -138,6 +139,19 @@ user: each one is a machine running `roll agent up`.
   - A stopped or failed machine takes any valid size (smaller too) at its next start; a
     sleeping one is `invalid_state` (its checkpoint has its old memory). The same size is a
     no-op. The record's `size` is the new one.
+- **A machine can boot another image and keep its disks** (`start` with `image`,
+  `agent/commands.rs`): the image (pinned by digest, else `invalid_spec`) is pulled first, and a
+  VM's root disk built (`prepare_boot`), so a pull that fails leaves the machine as it was. Then
+  the spec and the record take the new image, and the machine boots it cold, with the same id,
+  home, size, env and network. Its home volume is kept as it is; everything else of the old
+  image is gone: a sandbox's rootfs and overlay are rebuilt from the new image's (per digest,
+  `<data>/images/<digest>/`), and a VM gets the new image's `rootfs.ext4` and a fresh scratch
+  disk.
+  - A stopped or failed machine boots it now. A sleeping one has its checkpoint dropped first
+    (its memory is the old image's) and boots cold: it never restores (whatever image the start
+    names). A running one is `invalid_state`: the control plane stops it first.
+  - The same image is an ordinary start. A host says it takes `image` in its facts
+    (`features.start_image`); the control plane never sends it to one that doesn't.
 - **A full disk is a warning first, never a dead host** (the control plane decides; machined
   measures):
   - **Each machine's disk**: about once a minute (`--disk-every-secs`, 60) usage carries each
@@ -479,6 +493,41 @@ NAT it to one public address (an OVH Additional IP), and only the route to the m
 - Keys, tokens and presigned URLs are never logged, never in a `Debug` or an error, and kept in
   memory only (`Secret`, `keys.rs`).
 - Run `cargo clippy --all-targets -- -D warnings` and `cargo test` before you finish.
+
+## Updates
+
+There's no SSH to a host for an upgrade: the control plane sends `update` (a presigned GET of
+the installer bundle, its SHA-256 and the build's version) to a host whose facts say
+`features.update`, and machined replaces itself (`update.rs`, `agent/update.rs`):
+
+1. The bundle is downloaded into `<state>/update/` (at most 512 MiB, hashed as it comes). Its
+   SHA-256 must be the one named before anything else happens; otherwise it's deleted and
+   nothing is replaced.
+2. Only `machined` and `machined-init` are unpacked from it (plain files, at most 256 MiB each;
+   a link, a device or a repeated name is refused), beside the files they replace:
+   `/usr/local/bin/machined` (the binary that's running, `current_exe`) and `--vm-init`
+   (`/usr/local/lib/machined/machined-init`, put there on a server without KVM too).
+3. The new `machined --version` must run and name the version asked for (the git revision,
+   by its first 7 or more characters).
+4. machined waits for a quiet host: no command running (every command holds a gate shared; the
+   update takes it alone, and commands that arrive meanwhile wait and are resent by the control
+   plane after the restart), no move in flight on either side, no write-back running. Not
+   quiet within 5 minutes: the update fails and nothing is replaced.
+5. Each old file is kept as `<name>.prev` (a hard link), then the new one is renamed over it, so
+   whoever opens the path gets the old file or the new one. machined-init goes first; if
+   machined can't follow, machined-init is put back.
+6. machined exits 0 and systemd starts the new one (`Restart=always`, `RestartSec=2`).
+   `KillMode=process`: sandboxes and VMs keep running and the new machined finds them again,
+   as after any restart. Its hello's `machined_version` is the new revision.
+
+Any failure sends `update_failed` with why (never the URL, which is a credential). Rolling back
+is another update to the old bundle, or by hand: `mv /usr/local/bin/machined.prev
+/usr/local/bin/machined && systemctl restart machined`. The version is the git revision the
+build is from (`build.rs`: `MACHINED_GIT_REV`, else `git rev-parse --short=12 HEAD`); a release
+build in Docker without `.git` sets `MACHINED_GIT_REV`.
+
+Not verified: an update with machines running on lazy volumes (NBD devices handed to the new
+machined; docs/lazy.md, "Not verified").
 
 ## Running it
 

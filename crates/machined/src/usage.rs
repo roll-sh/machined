@@ -34,7 +34,7 @@ pub fn facts(
             .unwrap_or_default(),
         runtime,
         tiers,
-        machined_version: env!("CARGO_PKG_VERSION").to_string(),
+        machined_version: crate::VERSION.to_string(),
         disk_quota_enforced: host.disk_quota_enforced || moves.quota_enforced,
         private_addr: moves.private_addr.clone(),
         move_port: moves.move_port,
@@ -50,6 +50,7 @@ pub fn facts(
                 endpoint: None,
             }),
         warm_images: None,
+        features: Default::default(),
     }
 }
 

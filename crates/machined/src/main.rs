@@ -8,7 +8,7 @@ use machined::{Config, runtime};
 
 #[derive(Parser)]
 #[command(
-    version,
+    version = machined::VERSION,
     about = "Runs machines (gVisor sandboxes and Cloud Hypervisor VMs) for the machines control plane"
 )]
 struct Cli {
@@ -293,7 +293,12 @@ fn main() -> anyhow::Result<()> {
         .init();
     machined::install_crypto();
     match Cli::parse().command {
-        Cmd::Run(args) => runtime()?.block_on(run(*args)),
+        Cmd::Run(args) => {
+            runtime()?.block_on(run(*args))?;
+            // A new machined is in place (an update): exit now, without waiting for the
+            // runtime's blocking threads, and systemd starts it (`Restart=always`).
+            std::process::exit(0)
+        }
         Cmd::Gateway(GatewayCmd::Run(args)) => {
             tokio::runtime::Runtime::new()?.block_on(gateway(args))
         }
@@ -468,6 +473,11 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     config.move_dir = args.move_dir.clone();
     config.imds_url = args.aws.then(|| args.imds_url.clone());
     config.parked_max = args.parked_max;
+    // Updates replace this binary and the VMs' init (`--vm-init`), wherever they are.
+    config.update = Some(machined::update::Paths {
+        binary: std::env::current_exe().context("finding machined's own binary")?,
+        init: args.vm_init.clone(),
+    });
     machined::config::set_cgroup_parent(&args.cgroup_parent);
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("creating {}", config.data_dir.display()))?;

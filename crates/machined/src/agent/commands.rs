@@ -137,7 +137,7 @@ impl<R: Runtime> Agent<R> {
             | CommandKind::Forget { .. } => {
                 unreachable!("handled above")
             }
-            CommandKind::Start { env, .. } => self.start(m, env).await.into(),
+            CommandKind::Start { env, image, .. } => self.start(m, env, image).await.into(),
             CommandKind::Stop { .. } => self.stop(m).await.into(),
             CommandKind::Sleep { .. } => self.sleep(m).await.into(),
             CommandKind::Wake { .. } => self.wake(m).await.into(),
@@ -439,8 +439,36 @@ impl<R: Runtime> Agent<R> {
         Ok(())
     }
 
-    pub(super) async fn start(&self, mut m: Stored, env: Option<Env>) -> Done {
+    /// A cold boot, on the image `image` names when it's given ([`CommandKind::Start`]): from
+    /// then on the machine runs that image, its home (and a VM's swap) kept. Its root
+    /// filesystem is the new image's; a gVisor sandbox's writes outside home and a VM's scratch
+    /// disk start fresh at every cold boot anyway, and a checkpoint (which holds the old image's
+    /// memory) never survives it.
+    pub(super) async fn start(
+        &self,
+        mut m: Stored,
+        env: Option<Env>,
+        image: Option<String>,
+    ) -> Done {
+        // A sleeping machine told which image to boot boots cold, whichever it is.
+        let named = image.is_some();
+        let image = image.filter(|i| *i != m.spec.image);
+        if let Some(image) = &image
+            && machined_proto::image_digest(image).is_none()
+        {
+            return refuse(
+                ErrorCode::InvalidSpec,
+                format!("{image} isn't pinned by a sha256 digest (registry/repo@sha256:<64 hex>)"),
+            );
+        }
         match m.record.state {
+            // A running machine changes its image only through a stop and a cold boot.
+            MachineState::Running if image.is_some() => {
+                return refuse(
+                    ErrorCode::InvalidState,
+                    "a running machine boots another image only after a stop",
+                );
+            }
             // Already running: a new env is kept for the next boot.
             MachineState::Running => {
                 return match env {
@@ -453,6 +481,9 @@ impl<R: Runtime> Agent<R> {
             }
             // A prepared machine starts from what it received (a restore is a cold boot).
             MachineState::Stopped | MachineState::Failed | MachineState::Incoming => {}
+            // A sleeping machine's memory is the old image's: it's dropped, and the machine
+            // boots the new one cold (below).
+            MachineState::Sleeping if named => {}
             MachineState::Sleeping | MachineState::Creating | MachineState::Moved => {
                 return invalid(&m, "start");
             }
@@ -460,11 +491,30 @@ impl<R: Runtime> Agent<R> {
         if let Some(env) = env {
             m.spec.env = env;
         }
+        let cold = image.is_some() || m.record.state == MachineState::Sleeping;
+        let was = m.spec.image.clone();
+        if let Some(image) = &image {
+            m.spec.image = image.clone();
+            m.record.image = image.clone();
+        }
         let started = Instant::now();
+        // The new image is ready (pulled, a VM's root disk built) before anything of the old
+        // one is let go: a pull that fails leaves the machine as it was.
         let prepared = match self.prepare_boot(&m).await {
             Ok(p) => p,
-            Err(e) => return (Change::Unchanged(Some(m.record)), Err(e)),
+            Err(e) => {
+                m.spec.image = was;
+                m.record.image = m.spec.image.clone();
+                return (Change::Unchanged(Some(m.record)), Err(e));
+            }
         };
+        if cold {
+            // Nothing of the old image's memory may come back.
+            if let Err(e) = self.runtime.drop_checkpoint(m.machine()).await {
+                warn!(machine = %m.spec.id, error = %e, "dropping a checkpoint before an image change");
+            }
+            info!(machine = %m.spec.id, from = %was, to = %m.spec.image, "booting an image cold");
+        }
         let t = Instant::now();
         let result = self.runtime.start(m.machine()).await;
         info!(

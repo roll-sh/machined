@@ -1,0 +1,22 @@
+{
+  "cpus": 32,
+  "memory_bytes": 274877906944,
+  "disk_bytes": 1073741824000,
+  "arch": "x86_64",
+  "kernel": "6.8.0",
+  "runtime": "gvisor",
+  "tiers": [
+    "shared",
+    "vm"
+  ],
+  "machined_version": "718e771a40a4",
+  "disk_quota_enforced": true,
+  "private_addr": "10.0.3.7",
+  "move_port": 7443,
+  "move_cert_sha256": "abababababababababababababababababababababababababababababababab",
+  "replication": true,
+  "features": {
+    "start_image": true,
+    "update": true
+  }
+}

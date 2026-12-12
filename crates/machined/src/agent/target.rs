@@ -343,7 +343,7 @@ impl<R: Runtime> Agent<R> {
         }
         let (change, result) = match m.record.state {
             MachineState::Sleeping => self.wake(m).await,
-            _ => self.start(m, None).await,
+            _ => self.start(m, None, None).await,
         };
         if let Err(e) = &result {
             warn!(code = ?e.code, error = %e.message, "a machine back here didn't run");

@@ -57,6 +57,8 @@ struct FakeMachine {
     oom: bool,
     signals: Option<crate::memory::Signals>,
     cpu: Option<crate::cpu::Counters>,
+    /// The image its last cold boot ran.
+    image: String,
 }
 
 /// Distinct, incompressible-ish bytes per machine.
@@ -224,6 +226,11 @@ impl Fake {
         self.lock().routes.get(id).copied()
     }
 
+    /// The image the machine's last create or start booted.
+    pub fn booted_image(&self, id: &str) -> Option<String> {
+        self.lock().machines.get(id).map(|m| m.image.clone())
+    }
+
     pub fn running(&self, id: &str) -> bool {
         self.lock().machines.get(id).is_some_and(|m| m.running)
     }
@@ -272,10 +279,12 @@ impl Fake {
         }
     }
 
-    fn boot(&self, op: Op, id: &str) -> Result<()> {
+    fn boot(&self, op: Op, machine: Machine<'_>) -> Result<()> {
+        let id = machine.spec.id.as_str();
         let mut state = self.enter(op)?;
         state.routes.insert(id.to_string(), Route::Here);
         let m = state.machines.entry(id.to_string()).or_default();
+        m.image = machine.spec.image.clone();
         m.running = true;
         m.oom = false;
         m.signals = None;
@@ -397,11 +406,11 @@ impl Runtime for Fake {
     }
 
     async fn create(&self, machine: Machine<'_>) -> Result<()> {
-        self.boot(Op::Create, &machine.spec.id)
+        self.boot(Op::Create, machine)
     }
 
     async fn start(&self, machine: Machine<'_>) -> Result<()> {
-        self.boot(Op::Start, &machine.spec.id)
+        self.boot(Op::Start, machine)
     }
 
     async fn stop(&self, machine: Machine<'_>) -> Result<()> {

@@ -51,6 +51,9 @@ pub struct Config {
     /// Copies of released machines kept here at most (each holds its volumes' NBD devices and
     /// mounts); past it the least recently kept goes. 0: none are kept.
     pub parked_max: usize,
+    /// The files an update from the control plane replaces. `None`: this machined doesn't update
+    /// itself (and its facts don't say it does).
+    pub update: Option<crate::update::Paths>,
 }
 
 /// Copies of released machines a host keeps by default: 4 NBD devices each at most, well
@@ -80,6 +83,7 @@ impl Config {
             move_dir: PathBuf::from("/dev/shm/machined-moves"),
             imds_url: None,
             parked_max: PARKED_MAX,
+            update: None,
         }
     }
 }

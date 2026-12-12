@@ -210,6 +210,7 @@ async fn a_machine_the_oom_killer_ended_stops_with_cause_oom() {
             CommandKind::Start {
                 machine: "m_full".into(),
                 env: None,
+                image: None,
             },
         )
         .await;
@@ -470,6 +471,7 @@ async fn a_running_machine_grows_its_memory_live_and_a_stopped_one_takes_any_siz
             CommandKind::Start {
                 machine: "m_a".into(),
                 env: None,
+                image: None,
             },
         )
         .await;
@@ -479,4 +481,92 @@ async fn a_running_machine_grows_its_memory_live_and_a_stopped_one_takes_any_siz
         None,
         "a cold boot at its new size"
     );
+}
+
+#[tokio::test]
+async fn a_start_that_names_another_image_boots_it_cold_and_keeps_home() {
+    const NEW: &str = "ghcr.io/roll-sh/agent@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const NEWER: &str = "ghcr.io/roll-sh/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    let mut cp = ControlPlane::start().await;
+    let mut host = Host::replicating(&cp);
+    host.start();
+    let mut link = cp.next_link().await;
+    let facts = link.hello_full().await.facts;
+    assert!(facts.features.start_image);
+    assert!(!facts.features.update, "set up without update paths");
+    link.send(ServerMessage::Keys {
+        keys: vec![key("m_a", 1)],
+    });
+    link.run("c_1", create("m_a")).await;
+    host.disks().write("m_a", "home/notes.txt", b"kept").await;
+    let start = |image: &str| CommandKind::Start {
+        machine: "m_a".into(),
+        env: None,
+        image: Some(image.into()),
+    };
+    let refused = |reply: machined_proto::Reply| match reply.outcome {
+        Outcome::Error { error } => error.code,
+        o => panic!("expected a refusal, got {o:?}"),
+    };
+
+    // Running: only after a stop. Unpinned: never.
+    assert_eq!(
+        refused(link.run("c_2", start(NEW)).await),
+        ErrorCode::InvalidState
+    );
+    link.run(
+        "c_3",
+        CommandKind::Stop {
+            machine: "m_a".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        refused(link.run("c_4", start("ghcr.io/roll-sh/agent:latest")).await),
+        ErrorCode::InvalidSpec
+    );
+
+    // Stopped: boots the new image, on the same disks.
+    let started = link.run("c_5", start(NEW)).await;
+    assert_eq!(ok_record(&started).image, NEW);
+    assert_eq!(ok_record(&started).state, MachineState::Running);
+    assert_eq!(host.runtime.booted_image("m_a").as_deref(), Some(NEW));
+    assert_eq!(
+        host.disks().read("m_a", "home/notes.txt").await.as_deref(),
+        Some(&b"kept"[..])
+    );
+
+    // Sleeping: its memory is the old image's, so it's dropped and the machine boots cold.
+    let slept = link
+        .run(
+            "c_6",
+            CommandKind::Sleep {
+                machine: "m_a".into(),
+            },
+        )
+        .await;
+    assert_eq!(ok_record(&slept).state, MachineState::Sleeping);
+    let restores = host.runtime.calls(Op::Restore);
+    let woke = link.run("c_7", start(NEWER)).await;
+    assert_eq!(ok_record(&woke).image, NEWER);
+    assert_eq!(ok_record(&woke).state, MachineState::Running);
+    assert_eq!(host.runtime.calls(Op::Restore), restores, "never restored");
+    assert_eq!(host.runtime.booted_image("m_a").as_deref(), Some(NEWER));
+    assert!(
+        host.disks()
+            .read("m_a", machined::runtime::fake::CHECKPOINT_FILE)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        host.disks().read("m_a", "home/notes.txt").await.as_deref(),
+        Some(&b"kept"[..])
+    );
+
+    // The machine's own record says the new image after a restart of machined, too.
+    host.kill().await;
+    host.start();
+    let mut link = cp.next_link().await;
+    let records = link.hello().await;
+    assert_eq!(records[0].image, NEWER);
 }

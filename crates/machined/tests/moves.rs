@@ -124,6 +124,7 @@ async fn disks_need_their_key_and_older_generations_are_refused() {
             CommandKind::Start {
                 machine: id.into(),
                 env: None,
+                image: None,
             },
         )
         .await;
@@ -411,6 +412,7 @@ async fn snapshots_go_up_as_the_disk_changes_and_a_prepare_restores_from_the_new
             CommandKind::Start {
                 machine: id.into(),
                 env: None,
+                image: None,
             },
         )
         .await;

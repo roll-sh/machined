@@ -20,6 +20,7 @@ pub mod quiet;
 pub mod runtime;
 pub mod storage;
 pub mod store;
+pub mod update;
 pub mod usage;
 pub mod wireguard;
 
@@ -29,6 +30,9 @@ use anyhow::Context;
 use tokio::task::JoinSet;
 
 pub use agent::Parts;
+
+/// The git revision this build is from (`build.rs`): `--version`, and facts' `machined_version`.
+pub const VERSION: &str = env!("MACHINED_VERSION");
 pub use config::Config;
 use runtime::Runtime;
 
@@ -37,8 +41,9 @@ pub fn install_crypto() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-/// Enrolls if needed, then runs the link, the usage loop and the commands until an error.
-/// Dropping the future stops everything it started.
+/// Enrolls if needed, then runs the link, the usage loop and the commands until an error, or
+/// until an update put a new machined in place (`Ok`: the process should exit for systemd to
+/// start the new one). Dropping the future stops everything it started.
 pub async fn run<R: Runtime>(config: Config, runtime: Arc<R>) -> anyhow::Result<()> {
     run_with(config, runtime, Parts::plain()).await
 }
@@ -143,6 +148,10 @@ pub async fn run_with<R: Runtime>(
                 commands.spawn(async move { agent.handle(cmd).await });
             }
             Some(_) = commands.join_next(), if !commands.is_empty() => {}
+            () = agent.restarting() => {
+                tracing::info!("exiting for the new machined to start");
+                return Ok(());
+            }
             Some(done) = tasks.join_next() => {
                 return match done {
                     Ok(result) => result,

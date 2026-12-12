@@ -54,6 +54,7 @@ async fn env_values_never_leave_the_host() {
             CommandKind::Start {
                 machine: "m_a".into(),
                 env: Some(spec("m_a").env),
+                image: None,
             },
         ),
         (
@@ -61,6 +62,7 @@ async fn env_values_never_leave_the_host() {
             CommandKind::Start {
                 machine: "m_a".into(),
                 env: Some(spec("m_a").env),
+                image: None,
             },
         ),
         (

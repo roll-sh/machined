@@ -126,6 +126,43 @@ pub struct HostFacts {
     /// hosts say nothing, and are never sent one. [`Usage::warm_images`] keeps it current.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_images: Option<Vec<String>>,
+    /// What this machined can do past what every host does. Older hosts say nothing: none of it,
+    /// so the control plane never asks them.
+    #[serde(default, skip_serializing_if = "Features::is_empty")]
+    pub features: Features,
+}
+
+/// What a host's machined can do that older ones can't ([`HostFacts::features`]).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Features {
+    /// A `start` boots the image it names ([`CommandKind::Start::image`]), its disks kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_image: bool,
+    /// It replaces itself with the build an [`ServerMessage::Update`] names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update: bool,
+}
+
+impl Features {
+    /// Everything this version of the crate knows.
+    pub fn all() -> Features {
+        Features {
+            start_image: true,
+            update: true,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Features::default()
+    }
+}
+
+/// Whether two machined versions (git revisions, as [`HostFacts::machined_version`] and an
+/// [`Update`] carry them) name the same build: equal, or one a prefix of the other with at least
+/// 7 characters of it (a short and a longer form of one revision).
+pub fn same_version(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    a == b || (short.len() >= 7 && long.starts_with(short))
 }
 
 /// The most images a host keeps warm from one [`ServerMessage::Warm`] (the first ones), and the
@@ -278,6 +315,14 @@ pub enum HostMessage {
     /// named. Sent only once the kernel has the routes (and forwards), so a move's handover
     /// waits for this from every gateway of the machine's site.
     RoutesApplied(RoutesApplied),
+    /// An [`ServerMessage::Update`] the host didn't apply: it runs the build it had, untouched.
+    /// (One that worked shows as the version in the next `hello`.)
+    UpdateFailed {
+        /// The update's `id`.
+        id: String,
+        /// For people; never carries the URL.
+        error: String,
+    },
 }
 
 /// A gateway's answer to one [`RouteUpdate`].
@@ -381,6 +426,29 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         vm_images: Vec<String>,
     },
+    /// Replace machined with another build, only to hosts whose facts say
+    /// [`Features::update`]. The host downloads the installer bundle, checks its SHA-256 before
+    /// anything else, checks the new `machined` runs and is `version`, waits until no command
+    /// or move is in flight, swaps `machined` and `machined-init` in (keeping each old one as
+    /// `.prev`) and exits for systemd to start the new one, whose `hello` says `version`. A
+    /// failure before the swap leaves everything as it was and answers
+    /// [`HostMessage::UpdateFailed`].
+    Update(Update),
+}
+
+/// [`ServerMessage::Update`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Update {
+    /// Names this update in the host's logs and its [`HostMessage::UpdateFailed`].
+    pub id: String,
+    /// A presigned `GET` of the installer bundle (`.tar.gz`), valid for an hour: a credential,
+    /// never logged.
+    pub url: Secret,
+    /// SHA-256 of the bundle, lowercase hex.
+    pub sha256: String,
+    /// The build's version: what its `machined --version` says and its facts' `machined_version`
+    /// will be ([`same_version`]).
+    pub version: String,
 }
 
 /// Routes for a gateway.
@@ -649,6 +717,14 @@ pub enum CommandKind {
         machine: MachineId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env: Option<Env>,
+        /// When set (only to hosts whose facts say [`Features::start_image`]; older ones ignore
+        /// it), the machine boots this image from now on: its root filesystem and writes outside
+        /// home start fresh from it; its home (and a VM's swap), env, size and network are
+        /// kept, and the record's `image` says it once it booted. Pinned by digest. On a
+        /// running machine with another image it's `invalid_state` (stop it first): a sleep's
+        /// checkpoint never restores onto another image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<String>,
     },
     /// Stop the machine's processes (a sleeping machine's checkpoint is dropped); its disk
     /// stays. On a stopped machine it's a no-op success.

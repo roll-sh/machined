@@ -6,6 +6,7 @@ mod moves;
 mod pressure;
 pub use pressure::GROWTH_WINDOW;
 mod target;
+mod update;
 mod warm;
 pub use warm::Wanted;
 mod writeback;
@@ -120,6 +121,13 @@ pub struct Agent<R> {
     http: reqwest::Client,
     /// The images the control plane asked to keep warm (`warm_loop` follows it).
     warm: watch::Sender<Wanted>,
+    /// Every command holds this shared while it runs; an update takes it alone, so it never
+    /// replaces machined mid-command (`agent/update.rs`).
+    gate: Arc<tokio::sync::RwLock<()>>,
+    /// An update is under way.
+    updating: AtomicBool,
+    /// A new machined is in place: `run_with` returns, for systemd to start it.
+    restart: tokio::sync::Notify,
 }
 
 /// The store and the link's outbox sit under one lock, so records reach the link in the order
@@ -207,6 +215,9 @@ impl<R: Runtime> Agent<R> {
             leaving: AtomicBool::new(false),
             http,
             warm: watch::Sender::new(Wanted::default()),
+            gate: Arc::default(),
+            updating: AtomicBool::new(false),
+            restart: tokio::sync::Notify::new(),
         })
     }
 
@@ -381,6 +392,11 @@ impl<R: Runtime> Agent<R> {
         HostFacts {
             // Says this host takes `warm`.
             warm_images: Some(self.runtime.warm_images()),
+            // Says it boots the image a start names, and (when set up to) updates itself.
+            features: machined_proto::Features {
+                start_image: true,
+                update: self.config.update.is_some(),
+            },
             ..usage::facts(
                 &self.runtime.host().await,
                 self.runtime.kind(),
@@ -529,6 +545,9 @@ impl<R: Runtime> Agent<R> {
 
     /// Runs one command, at most once per id, and replies after its record is stored.
     pub async fn handle(&self, command: Command) {
+        // Never while an update replaces machined (a command that waits here runs again after
+        // the restart: the control plane resends what has no reply).
+        let _open = self.gate.read().await;
         // An abort reaches a move in flight, which holds the machine's lock until it ends.
         if let CommandKind::Abort { machine } = &command.kind {
             self.cancel(machine);

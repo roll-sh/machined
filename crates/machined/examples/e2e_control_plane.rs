@@ -412,6 +412,7 @@ impl Run {
                 CommandKind::Start {
                     machine: OOM.into(),
                     env: None,
+                    image: None,
                 },
             )
             .await?
@@ -1069,6 +1070,7 @@ impl Run {
                 CommandKind::Start {
                     machine: OOM.into(),
                     env: None,
+                    image: None,
                 },
             )
             .await?

@@ -1,0 +1,7 @@
+{
+  "type": "update",
+  "id": "u_1",
+  "url": "https://bucket.example/installer/machined-718e771a40a4-x86_64.tar.gz?X-Amz-Signature=…",
+  "sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+  "version": "718e771a40a4"
+}

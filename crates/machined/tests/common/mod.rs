@@ -489,6 +489,15 @@ impl Host {
         self.task = Some(tokio::spawn(machined::run_with(config, runtime, parts)));
     }
 
+    /// What `run_with` returned, once it does (an update's restart).
+    pub async fn exited(&mut self) -> anyhow::Result<()> {
+        let task = self.task.take().expect("machined running");
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("machined didn't exit")
+            .expect("machined panicked")
+    }
+
     /// Kills machined, as a crash or a host restart would.
     pub async fn kill(&mut self) {
         if let Some(task) = self.task.take() {

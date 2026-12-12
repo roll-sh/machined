@@ -1,0 +1,7 @@
+{
+  "type": "command",
+  "id": "c_5",
+  "op": "start",
+  "machine": "m_0123456789abcdefghijklmnop",
+  "image": "ghcr.io/roll-sh/agent@sha256:60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
+}

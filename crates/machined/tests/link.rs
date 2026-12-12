@@ -227,3 +227,101 @@ async fn warm_images_are_made_ready_while_the_disk_has_room_and_go_when_it_fills
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(warmed().is_empty());
 }
+
+/// A bundle as `deploy/bundle.sh` packs one, its machined saying it's `version`.
+fn bundle(version: &str) -> Vec<u8> {
+    let machined = format!("#!/bin/sh\necho machined {version}\n");
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    for (name, bytes) in [
+        ("machined", machined.as_bytes()),
+        ("machined-init", b"new init" as &[u8]),
+    ] {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(bytes.len() as u64);
+        h.set_mode(0o755);
+        h.set_cksum();
+        tar.append_data(&mut h, name, bytes).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+#[tokio::test]
+async fn an_update_replaces_machined_and_exits_and_a_wrong_bundle_replaces_nothing() {
+    use machined_proto::{HostMessage, Secret, ServerMessage, Update};
+    use sha2::{Digest, Sha256};
+
+    let bytes = bundle("0123456789ab");
+    let body = bytes.clone();
+    let app = axum::Router::new().route(
+        "/machined.tar.gz",
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { body }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/machined.tar.gz?X-Amz-Signature=sekrit",
+        listener.local_addr().unwrap()
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut cp = ControlPlane::start().await;
+    let mut host = Host::new(&cp);
+    let paths = machined::update::Paths {
+        binary: host.dir.path().join("bin/machined"),
+        init: host.dir.path().join("lib/machined-init"),
+    };
+    for (f, old) in [(&paths.binary, "old machined"), (&paths.init, "old init")] {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, old).unwrap();
+    }
+    host.config.update = Some(paths.clone());
+    host.start();
+    let mut link = cp.next_link().await;
+    assert!(link.hello_full().await.facts.features.update);
+    let update = |id: &str, sha256: String| {
+        ServerMessage::Update(Update {
+            id: id.into(),
+            url: Secret(url.clone()),
+            sha256,
+            version: "0123456789ab".into(),
+        })
+    };
+
+    link.send(update("u_1", hex::encode(Sha256::digest(b"another bundle"))));
+    match link.recv().await {
+        HostMessage::UpdateFailed { id, error } => {
+            assert_eq!(id, "u_1");
+            assert!(error.contains("nothing was replaced"), "{error}");
+            assert!(!error.contains("sekrit"), "{error}");
+        }
+        m => panic!("expected update_failed, got {m:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(&paths.binary).unwrap(), "old machined");
+    assert_eq!(std::fs::read_to_string(&paths.init).unwrap(), "old init");
+    // Still running commands.
+    let created = link.run("c_1", create("m_a")).await;
+    assert_eq!(ok_record(&created).state, MachineState::Running);
+
+    link.send(update("u_2", hex::encode(Sha256::digest(&bytes))));
+    host.exited().await.unwrap();
+    assert!(
+        std::fs::read_to_string(&paths.binary)
+            .unwrap()
+            .contains("0123456789ab")
+    );
+    assert_eq!(std::fs::read_to_string(&paths.init).unwrap(), "new init");
+    let prev = |f: &std::path::Path| {
+        std::fs::read_to_string(f.with_file_name(format!(
+            "{}.prev",
+            f.file_name().unwrap().to_string_lossy()
+        )))
+        .unwrap()
+    };
+    assert_eq!(prev(&paths.binary), "old machined");
+    assert_eq!(prev(&paths.init), "old init");
+    // The machine kept running through it (KillMode=process).
+    assert!(host.runtime.running("m_a"));
+}

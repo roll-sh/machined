@@ -6,6 +6,8 @@ use super::*;
 
 const IMAGE: &str =
     "ghcr.io/roll-sh/agent@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+const NEW_IMAGE: &str =
+    "ghcr.io/roll-sh/agent@sha256:60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752";
 
 fn spec() -> MachineSpec {
     MachineSpec {
@@ -70,6 +72,7 @@ fn facts() -> HostFacts {
         gateway: None,
         wireguard: None,
         warm_images: None,
+        features: Features::default(),
     }
 }
 
@@ -101,6 +104,7 @@ fn gateway_facts() -> HostFacts {
             endpoint: Some("203.0.113.10:51820".into()),
         }),
         warm_images: None,
+        features: Features::default(),
     }
 }
 
@@ -597,8 +601,44 @@ fn the_wire_matches_the_fixtures() {
             kind: CommandKind::Start {
                 machine: "m_0123456789abcdefghijklmnop".into(),
                 env: None,
+                image: None,
             },
         }),
+    );
+    check(
+        "command_start_image",
+        ServerMessage::Command(Command {
+            id: "c_5".into(),
+            kind: CommandKind::Start {
+                machine: "m_0123456789abcdefghijklmnop".into(),
+                env: None,
+                image: Some(NEW_IMAGE.into()),
+            },
+        }),
+    );
+    check(
+        "facts_features",
+        HostFacts {
+            machined_version: "718e771a40a4".into(),
+            features: Features::all(),
+            ..facts()
+        },
+    );
+    check(
+        "update",
+        ServerMessage::Update(Update {
+            id: "u_1".into(),
+            url: Secret("https://bucket.example/installer/machined-718e771a40a4-x86_64.tar.gz?X-Amz-Signature=…".into()),
+            sha256: "5e".repeat(32),
+            version: "718e771a40a4".into(),
+        }),
+    );
+    check(
+        "update_failed",
+        HostMessage::UpdateFailed {
+            id: "u_1".into(),
+            error: "the bundle's SHA-256 is 00…, not 5e…".into(),
+        },
     );
     check(
         "command_wake",
@@ -824,6 +864,48 @@ fn warm_images_pass_between_old_and_new_peers() {
     })
     .unwrap();
     assert!(warm.contains(r#""type":"warm""#), "{warm}");
+}
+
+#[test]
+fn image_changes_and_updates_pass_between_old_and_new_peers() {
+    // An older host's facts say no features: it's never sent `update` or a start with an image.
+    let old: HostFacts = serde_json::from_str(include_str!("../fixtures/facts_warm.json")).unwrap();
+    assert!(old.features.is_empty());
+    let json = serde_json::to_string(&facts()).unwrap();
+    assert!(!json.contains("features"), "{json}");
+    // An older host reads a start with an image as a start (serde ignores the field it doesn't
+    // know): why it's only sent to hosts that say they take it.
+    let start = serde_json::to_value(ServerMessage::Command(Command {
+        id: "c_5".into(),
+        kind: CommandKind::Start {
+            machine: "m_1".into(),
+            env: None,
+            image: Some(NEW_IMAGE.into()),
+        },
+    }))
+    .unwrap();
+    assert_eq!(start["image"], NEW_IMAGE);
+    // A start from an older control plane has no image.
+    let start: Command =
+        serde_json::from_str(r#"{"id":"c_1","op":"start","machine":"m_1"}"#).unwrap();
+    assert!(matches!(start.kind, CommandKind::Start { image: None, .. }));
+    // `update` and `update_failed` are new message types: an older peer logs and ignores them.
+    let update = include_str!("../fixtures/update.json");
+    assert!(update.contains(r#""type": "update""#), "{update}");
+    // The presigned URL never shows in a log.
+    let u: ServerMessage = serde_json::from_str(update).unwrap();
+    assert!(!format!("{u:?}").contains("X-Amz"));
+}
+
+#[test]
+fn versions_match_by_revision_prefix() {
+    assert!(same_version("718e771", "718e771a40a43d70cf6abc2a1950756109a3185f"));
+    assert!(same_version("718e771a40a4", "718e771"));
+    assert!(same_version("0.1.0", "0.1.0"));
+    assert!(!same_version("718e771", "718e772"));
+    // Too short to name a revision: only equal counts.
+    assert!(!same_version("718e", "718e771"));
+    assert!(!same_version("0.1.0", "718e771"));
 }
 
 #[test]

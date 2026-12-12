@@ -5,7 +5,8 @@
 # the gateway's unit and failover script, side by side at the top of a .tar.gz. The control plane's
 # post-install script unpacks it and runs install.sh.
 #
-#   cargo build --release --target x86_64-unknown-linux-gnu -p machined
+#   MACHINED_GIT_REV=$(git rev-parse --short=12 HEAD) \
+#     cargo build --release --target x86_64-unknown-linux-gnu -p machined
 #   cargo build --release --target x86_64-unknown-linux-musl -p machined-init
 #   deploy/bundle.sh target/x86_64-unknown-linux-gnu/release/machined \
 #     target/x86_64-unknown-linux-musl/release/machined-init machined-x86_64.tar.gz
