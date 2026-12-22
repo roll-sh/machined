@@ -1,7 +1,7 @@
 //! One function per command: what it does to the runtime and to the machine's record.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use machined_proto::{
     CommandKind, Env, ErrorCode, FetchReport, HostError, MachineRecord, MachineSpec, MachineState,
@@ -695,6 +695,18 @@ impl<R: Runtime> Agent<R> {
         state: MachineState,
         wake: Option<WakeKind>,
     ) -> Done {
+        // A runtime only sees "I/O error": the volume knows why.
+        let result = result.map_err(|mut e| {
+            let why = self.storage.disks(&m.spec.id).and_then(|d| {
+                d.volumes
+                    .iter()
+                    .find_map(|v| v.trouble(Duration::from_secs(600)))
+            });
+            if let Some(why) = why {
+                e.message = format!("{} (its disk: {why})", e.message);
+            }
+            e
+        });
         let result = match result {
             Ok(()) => {
                 m.record.state = state;

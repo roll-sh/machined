@@ -211,7 +211,11 @@ pub struct Volume {
     capture: File,
     meta: Mutex<Meta>,
     stripes: Vec<RwLock<()>>,
+    /// A failed write left bytes this can't account for: nothing more is served until the volume
+    /// is opened again, which puts its files right.
     broken: AtomicBool,
+    /// Why the last request that failed did, for whoever has to say why the machine didn't start.
+    trouble: Mutex<Option<(Instant, String)>>,
 }
 
 /// This boot's id (Linux), so a live map is trusted only on the boot that wrote it.
@@ -426,11 +430,49 @@ impl Volume {
             }),
             stripes: (0..STRIPES).map(|_| RwLock::new(())).collect(),
             broken: AtomicBool::new(false),
+            trouble: Mutex::default(),
         })
     }
 
     pub fn chunks(&self) -> u32 {
         self.n
+    }
+
+    /// Whether it stopped serving (a failed write it couldn't undo): open it again.
+    pub fn broken(&self) -> bool {
+        self.broken.load(Ordering::Relaxed)
+    }
+
+    /// Notes why a request failed.
+    pub(crate) fn failed(&self, error: &Error) {
+        *self.trouble.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), error.to_string()));
+    }
+
+    /// Why the last request that failed in the last `within` did.
+    pub fn trouble(&self, within: Duration) -> Option<String> {
+        let trouble = self.trouble.lock().unwrap_or_else(|e| e.into_inner());
+        trouble
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < within)
+            .map(|(_, why)| format!("{}: {why}", self.name))
+    }
+
+    /// Chunk `c`'s bytes in the data file after a write to them failed part way, under its write
+    /// lock: a chunk that wasn't there yet is a hole again (its state still says where to read
+    /// it), one that was may be half new, as on any disk, and counts as written since the last
+    /// snapshot. Only when even that fails does the volume stop.
+    fn undo(&self, c: u32) {
+        let chunk = u64::from(self.chunk);
+        let mut meta = self.meta();
+        let undone = if meta.state[c as usize] == DATA {
+            self.set_state(&mut meta, c, DATA)
+        } else {
+            zero_range(&self.data, u64::from(c) * chunk, chunk)
+        };
+        if undone.is_err() {
+            self.broken.store(true, Ordering::Relaxed);
+        }
     }
 
     fn meta(&self) -> std::sync::MutexGuard<'_, Meta> {
@@ -639,15 +681,16 @@ impl Volume {
             if state == CLEAN && n < self.chunk as usize {
                 // The rest of the chunk comes from its base (a hole is already zeros here).
                 if let Some(p) = self.base_plain(c).await? {
-                    self.data
-                        .write_all_at(&p, start)
-                        .map_err(io("writing a volume"))?;
+                    self.data.write_all_at(&p, start).map_err(|e| {
+                        self.undo(c);
+                        io("writing a volume")(e)
+                    })?;
                 }
             }
             self.data
                 .write_all_at(&bytes[done..done + n], at)
                 .map_err(|e| {
-                    self.broken.store(true, Ordering::Relaxed);
+                    self.undo(c);
                     io("writing a volume")(e)
                 })?;
             let mut meta = self.meta();
@@ -679,10 +722,10 @@ impl Volume {
                 let state = self.meta().state[c as usize];
                 if state == CLEAN {
                     match self.base_plain(c).await? {
-                        Some(p) => self
-                            .data
-                            .write_all_at(&p, start)
-                            .map_err(io("writing a volume"))?,
+                        Some(p) => self.data.write_all_at(&p, start).map_err(|e| {
+                            self.undo(c);
+                            io("writing a volume")(e)
+                        })?,
                         None => {
                             // Zeros over a hole change nothing.
                             done += n;

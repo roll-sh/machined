@@ -70,6 +70,12 @@ by machined (`machined_lazy::nbd`).
     host, not a redesign. NBD's netlink interface has what we need meanwhile: a dead-connection
     timeout so the kernel holds I/O while machined restarts (`DEAD_CONN_SECS`, 300 s) and
     `NBD_CMD_RECONFIGURE` to hand the same device a new socket.
+  - A volume heals, because one that errors once would otherwise error until machined restarts
+    (a build VM was dead for six days of it, 2026-12-16): a read waits up to four minutes for
+    object storage or the control plane to answer again (`fetch::PATIENCE`), a connection the
+    kernel gives up on is replaced while it still holds the device's I/O, a failed write is
+    undone, and a start opens a volume that stopped, or whose device died, again. A start that
+    still fails says what the volume said, not only "I/O error".
 - **Cloud Hypervisor: the same NBD devices as raw disks.** `home.ext4`, `scratch.ext4` and
   `swap.img` in the machine's dir are links to its devices; the guest formats scratch and
   swap at each cold boot. A vhost-user-blk backend inside machined would cut out the host

@@ -362,6 +362,8 @@ pub struct Memory {
     pub put_bytes: AtomicU64,
     /// Fail every put (an outage), for tests.
     pub fail_puts: std::sync::atomic::AtomicBool,
+    /// Fail this many gets, then answer (an outage that ends), for tests.
+    pub fail_gets: AtomicU64,
 }
 
 impl Memory {
@@ -391,6 +393,13 @@ impl Memory {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&pack);
+    }
+
+    pub fn restore(&self, pack: PackId, object: Bytes) {
+        self.packs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pack, object);
     }
 
     pub fn object(&self, pack: PackId) -> Option<Bytes> {
@@ -433,6 +442,12 @@ impl Objects for Memory {
                     Error::Remote(format!("a range past the end of pack {}", pack.hex()))
                 })?;
             self.transfer(len).await;
+            let failing = self
+                .fail_gets
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            if failing.is_ok() {
+                return Err(Error::Remote("object storage is down (test)".into()));
+            }
             self.gets.fetch_add(1, Ordering::Relaxed);
             self.got_bytes.fetch_add(len, Ordering::Relaxed);
             Ok(object.slice(offset as usize..end as usize))

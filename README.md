@@ -564,6 +564,8 @@ machined; docs/lazy.md, "Not verified").
   name it, and each install gets a GET presigned for a day; the server checks the hash before
   unpacking it and running `install.sh` (machines' `deploy/aws/README.md`, "Publishing an
   installer bundle").
+- `scripts/e2e-nbd.sh` serves a volume to the kernel's own NBD and cuts its connection: the device
+  must go on. Seconds.
 - `scripts/e2e.sh` runs real gVisor in a privileged Docker container: Linux clippy, then one
   machine through create → sleep → wake (restored) → a broken checkpoint (cold boot) → delete,
   and three machines probing the egress policies from inside. Then out of memory: a 128 MiB

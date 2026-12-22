@@ -337,7 +337,16 @@ mod linux {
                 if let Some(ds) = self.layout.dataset(id)
                     && zfs_get("type", &ds).await.is_ok()
                 {
-                    run("zfs", &["destroy", "-r", "-f", &ds], None).await?;
+                    // Whatever last read a volume here may still be closing its files, and a delete
+                    // that fails once waits for somebody to ask again.
+                    let mut tries = 0;
+                    while let Err(e) = run("zfs", &["destroy", "-r", "-f", &ds], None).await {
+                        tries += 1;
+                        if tries == 10 || !e.message.contains("busy") {
+                            return Err(e);
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                 }
                 match std::fs::remove_dir_all(&dir) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -357,13 +366,24 @@ mod linux {
             Box::pin(async move {
                 let id = machine.spec.id.as_str();
                 check(id)?;
-                if self
+                let alive = self
                     .attached
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(id)
-                {
-                    return Ok(());
+                    .get(id)
+                    .map(|served| served.iter().all(|a| !a.serving.is_finished()));
+                match alive {
+                    Some(true) => return Ok(()),
+                    // A device nobody serves answers every request with an error, for good: made
+                    // again, from the same volumes.
+                    Some(false) => {
+                        warn!(
+                            machine = id,
+                            "a volume's device died: serving the volumes anew"
+                        );
+                        self.abandon(id).await?;
+                    }
+                    None => {}
                 }
                 let previous = self.previous(id);
                 let mut served = Vec::new();
@@ -594,6 +614,13 @@ mod linux {
         if let Err(e) = nbd::linux::disconnect(a.index) {
             warn!(device = a.index, error = %e, "disconnecting a device");
         }
-        let _ = tokio::time::timeout(Duration::from_secs(10), a.serving).await;
+        let mut serving = a.serving;
+        if tokio::time::timeout(Duration::from_secs(10), &mut serving)
+            .await
+            .is_err()
+        {
+            // Never left behind to serve a device that's someone else's by now.
+            serving.abort();
+        }
     }
 }

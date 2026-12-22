@@ -435,6 +435,78 @@ async fn a_failed_upload_keeps_everything_dirty_and_out_of_the_cache() {
 }
 
 #[tokio::test]
+async fn an_outage_of_object_storage_is_a_slow_disk_not_a_broken_one() {
+    let bucket = Arc::new(Memory::new());
+    let k = key(1);
+    let a = host(&bucket, "a");
+    let d = a.create("m_1", "d_one", &k).await;
+    let bytes = pattern(3, MIB as usize);
+    d.volume("home").unwrap().write(0, &bytes).await.unwrap();
+    let at = a.write_back(&d).await;
+
+    let b = host(&bucket, "b");
+    let dir = b.machine_dir("m_1");
+    let woken = Disks::adopt(b.store.clone(), "m_1", 2, "d_one", k.clone(), &dir, at)
+        .await
+        .unwrap();
+    // Three failures in a row, then it answers: the read only took longer.
+    bucket.fail_gets.store(3, Ordering::SeqCst);
+    assert_eq!(read(&woken, "home", 0, 4096).await, bytes[..4096]);
+
+    // An outage longer than a read waits is an error, and only while it lasts.
+    let c = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::open(&c.path().join("cache"), u64::MAX, u64::MAX).unwrap());
+    let store = Arc::new(Store {
+        fetcher: Arc::new(
+            Fetcher::new(bucket.clone(), cache).with_patience(std::time::Duration::ZERO),
+        ),
+        plain: Arc::new(Plain::new(4 * MIB)),
+        chunk: CHUNK,
+        packs_soft: machined_lazy::disks::PACKS_SOFT,
+        boot: Arc::from("c"),
+    });
+    let woken = Disks::adopt(store, "m_1", 3, "d_one", k, &c.path().join("m"), at)
+        .await
+        .unwrap();
+    let home = woken.volume("home").unwrap();
+    let mut buf = vec![0u8; 4096];
+    bucket.fail_gets.store(u64::MAX, Ordering::SeqCst);
+    assert!(home.read(0, &mut buf).await.is_err());
+    bucket.fail_gets.store(0, Ordering::SeqCst);
+    home.read(0, &mut buf).await.unwrap();
+    assert_eq!(buf, bytes[..4096]);
+}
+
+#[tokio::test]
+async fn a_read_dropped_halfway_never_answers_the_next_one() {
+    let bucket = Arc::new(Memory::shaped(std::time::Duration::from_millis(50), 0));
+    let k = key(1);
+    let a = host(&bucket, "a");
+    let d = a.create("m_1", "d_one", &k).await;
+    let bytes = pattern(4, CHUNK as usize);
+    d.volume("home").unwrap().write(0, &bytes).await.unwrap();
+    let at = a.write_back(&d).await;
+    let b = host(&bucket, "b");
+    let dir = b.machine_dir("m_1");
+    let woken = Disks::adopt(b.store.clone(), "m_1", 2, "d_one", k, &dir, at)
+        .await
+        .unwrap();
+    let home = woken.volume("home").unwrap().clone();
+    // The pack is gone while a read of it is under way and dropped, then back.
+    let blob = home.base(0).unwrap();
+    let object = bucket.object(blob.pack).unwrap();
+    let mut buf = vec![0u8; 4096];
+    let dropped =
+        tokio::time::timeout(std::time::Duration::from_millis(10), home.read(0, &mut buf)).await;
+    assert!(dropped.is_err());
+    bucket.delete(blob.pack);
+    let _ = home.read(0, &mut buf).await;
+    bucket.restore(blob.pack, object);
+    home.read(0, &mut buf).await.unwrap();
+    assert_eq!(buf, bytes[..4096]);
+}
+
+#[tokio::test]
 async fn a_root_names_every_pack_it_needs_so_collecting_the_rest_breaks_nothing() {
     let bucket = Arc::new(Memory::new());
     let k = key(1);

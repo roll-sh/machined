@@ -139,3 +139,103 @@ async fn garbage_ends_the_connection_and_nothing_huge_is_allocated() {
         assert!(serving.await.unwrap().is_err());
     }
 }
+
+/// Against the kernel's own NBD (root, `/dev/nbd*`): a connection it loses is replaced, and the
+/// device goes on, instead of failing every request for good once it stops waiting. Run by
+/// `scripts/e2e-nbd.sh`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root and the kernel's nbd"]
+async fn a_device_outlives_its_connection() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fn sockets() -> std::collections::HashSet<i32> {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let to = std::fs::read_link(e.path()).ok()?;
+                to.to_string_lossy()
+                    .starts_with("socket:")
+                    .then(|| e.file_name().to_string_lossy().parse().ok())?
+            })
+            .collect()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::open(&dir.path().join("c"), u64::MAX, u64::MAX).unwrap());
+    let store = Arc::new(Store {
+        fetcher: Arc::new(Fetcher::new(Arc::new(Memory::new()), cache)),
+        plain: Arc::new(Plain::new(MIB)),
+        chunk: 64 << 10,
+        packs_soft: machined_lazy::disks::PACKS_SOFT,
+        boot: Arc::from("b"),
+    });
+    let disks = Disks::create(
+        store,
+        "m_1",
+        1,
+        "d_one",
+        Arc::new(DomainKey::new(&[1; 32])),
+        &[VolumeSpec {
+            name: "home".into(),
+            size: 64 * MIB,
+        }],
+        &dir.path().join("m"),
+    )
+    .await
+    .unwrap();
+    let volume = disks.volume("home").unwrap().clone();
+    let before = sockets();
+    let rt = tokio::runtime::Handle::current();
+    let a = machined_lazy::nbd::attach(volume, &rt).unwrap();
+    let device = a.device();
+    let block = |byte: u8| {
+        let device = device.clone();
+        move || -> std::io::Result<()> {
+            // Past the page cache: every write and read is a request.
+            let layout = std::alloc::Layout::from_size_align(4096, 4096).unwrap();
+            // SAFETY: a fresh aligned allocation of the size it's read as, freed below.
+            let buf =
+                unsafe { std::slice::from_raw_parts_mut(std::alloc::alloc_zeroed(layout), 4096) };
+            buf.fill(byte);
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&device)?;
+            f.write_all(buf)?;
+            f.seek(SeekFrom::Start(0))?;
+            buf.fill(0);
+            f.read_exact(buf)?;
+            assert!(buf.iter().all(|b| *b == byte));
+            unsafe { std::alloc::dealloc(buf.as_mut_ptr(), layout) };
+            Ok(())
+        }
+    };
+    tokio::task::spawn_blocking(block(1))
+        .await
+        .unwrap()
+        .unwrap();
+    for round in 2..5u8 {
+        for fd in sockets().difference(&before) {
+            // SAFETY: a socket of this process.
+            unsafe { libc::shutdown(*fd, libc::SHUT_RDWR) };
+        }
+        let served = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            tokio::task::spawn_blocking(block(round)),
+        )
+        .await;
+        served.expect("the device hangs").unwrap().unwrap();
+        assert!(!a.serving.is_finished());
+    }
+    // Taken away, it isn't served again.
+    machined_lazy::nbd::linux::disconnect(a.index).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), a.serving)
+        .await
+        .expect("still serving a device that's gone")
+        .unwrap()
+        .ok();
+}

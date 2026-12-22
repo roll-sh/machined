@@ -477,7 +477,18 @@ impl<M: Mount> Storage for Lazy<M> {
 
     fn open<'a>(&'a self, machine: Machine<'a>, key: &'a DiskKey) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let disks = self.load(machine, key).await?;
+            let mut disks = self.load(machine, key).await?;
+            if disks.volumes.iter().any(|v| v.broken()) {
+                let id = machine.spec.id.as_str();
+                warn!(
+                    machine = id,
+                    "a volume stopped after a failed write: opening it again"
+                );
+                self.mount.abandon(id).await?;
+                self.held().remove(id);
+                drop(disks);
+                disks = self.load(machine, key).await?;
+            }
             Self::take_generation(&disks, machine.spec.generation)?;
             self.mount.attach(machine, disks, false).await
         })

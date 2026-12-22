@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::FutureExt;
@@ -32,6 +32,14 @@ pub const BACKGROUND: usize = 8;
 pub const RANGE_MAX: u64 = 8 << 20;
 /// Blobs this close in one pack are fetched in one range (the gap is fetched and dropped).
 pub const GAP_MAX: u64 = 256 << 10;
+
+/// How long a demand read waits out object storage, or the link to the control plane, failing.
+/// The machine sees a slow disk meanwhile; past it, a read that failed (its filesystem may stop
+/// at one). Well inside the kernel's own limit on a request ([`crate::nbd`]'s `REQUEST_SECS`),
+/// twice over: a read that joined a failed fetch makes one of its own.
+pub const PATIENCE: Duration = Duration::from_secs(240);
+const RETRY_FIRST: Duration = Duration::from_millis(100);
+const RETRY_MAX: Duration = Duration::from_secs(5);
 
 type Key = (Arc<str>, BlobId);
 type Pending = Shared<BoxFuture<'static, std::result::Result<Arc<Vec<u8>>, String>>>;
@@ -62,6 +70,7 @@ pub struct Fetcher {
     inflight: Mutex<HashMap<Key, Pending>>,
     demand: Semaphore,
     background: Arc<Semaphore>,
+    patience: Duration,
     demand_gets: AtomicU64,
     background_gets: AtomicU64,
     bytes: AtomicU64,
@@ -76,11 +85,18 @@ impl Fetcher {
             inflight: Mutex::default(),
             demand: Semaphore::new(DEMAND),
             background: Arc::new(Semaphore::new(BACKGROUND)),
+            patience: PATIENCE,
             demand_gets: AtomicU64::new(0),
             background_gets: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             joined: AtomicU64::new(0),
         }
+    }
+
+    /// Waits at most `patience` for a failing object storage (tests).
+    pub fn with_patience(mut self, patience: Duration) -> Fetcher {
+        self.patience = patience;
+        self
     }
 
     pub fn cache(&self) -> &Arc<Cache> {
@@ -114,48 +130,75 @@ impl Fetcher {
             return Ok(Arc::new(bytes));
         }
         let key: Key = (Arc::from(domain), at.id);
-        if let Some(p) = self.pending(&key) {
-            self.joined.fetch_add(1, Ordering::Relaxed);
-            return p.await.map_err(Error::Remote);
-        }
-        let pending = {
-            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(p) = inflight.get(&key) {
-                self.joined.fetch_add(1, Ordering::Relaxed);
-                p.clone()
-            } else {
-                let objects = self.objects.clone();
-                let cache = self.cache.clone();
-                let (domain_s, machine_s, at) = (key.0.clone(), machine.to_string(), *at);
-                let fut = async move {
-                    let got = objects
-                        .get(&machine_s, at.pack, at.offset, u64::from(at.len))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    // The cache is a copy of object storage: a blob that won't go in is still
-                    // served.
-                    let _ = cache.put(&domain_s, &at, &got);
-                    Ok(Arc::new(got.to_vec()))
+        // A fetch this read joined may have failed (a background range isn't retried): then it
+        // makes one of its own.
+        let mut joined = false;
+        loop {
+            let mine = {
+                let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                match inflight.get(&key) {
+                    Some(p) if !matches!(p.peek(), Some(Err(_))) => Err(p.clone()),
+                    _ => {
+                        let fut = self.patient(&key, machine, *at);
+                        inflight.insert(key.clone(), fut.clone());
+                        Ok(fut)
+                    }
                 }
-                .boxed()
-                .shared();
-                inflight.insert(key.clone(), fut.clone());
-                fut
-            }
-        };
-        let _permit = self.demand.acquire().await.map_err(|_| Error::Closed)?;
-        let started = self.pending(&key).is_some();
-        let result = pending.await;
-        if started {
-            self.inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
+            };
+            let pending = match mine {
+                Err(other) => {
+                    self.joined.fetch_add(1, Ordering::Relaxed);
+                    match other.await {
+                        Err(_) if !joined => joined = true,
+                        got => return got.map_err(Error::Remote),
+                    }
+                    continue;
+                }
+                Ok(mine) => mine,
+            };
+            let _coming = Coming {
+                fetcher: self,
+                keys: vec![key],
+            };
+            let _permit = self.demand.acquire().await.map_err(|_| Error::Closed)?;
+            let bytes = pending.await.map_err(Error::Remote)?;
+            self.demand_gets.fetch_add(1, Ordering::Relaxed);
+            self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            return Ok(bytes);
         }
-        let bytes = result.map_err(Error::Remote)?;
-        self.demand_gets.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        Ok(bytes)
+    }
+
+    /// One blob from object storage, asked for again while object storage (or the control plane,
+    /// which signs the URL) fails: an outage of seconds must not reach a machine as a broken
+    /// disk. A pack that isn't there is an answer, not a failure.
+    fn patient(&self, key: &Key, machine: &str, at: BlobRef) -> Pending {
+        let objects = self.objects.clone();
+        let cache = self.cache.clone();
+        let patience = self.patience;
+        let (domain, machine) = (key.0.clone(), machine.to_string());
+        async move {
+            let started = Instant::now();
+            let mut pause = RETRY_FIRST;
+            let got = loop {
+                match objects
+                    .get(&machine, at.pack, at.offset, u64::from(at.len))
+                    .await
+                {
+                    Ok(got) => break got,
+                    Err(e @ Error::Remote(_)) if started.elapsed() + pause < patience => {
+                        tracing::warn!(machine, error = %e, "a read waits for object storage");
+                        tokio::time::sleep(pause).await;
+                        pause = (pause * 2).min(RETRY_MAX);
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            };
+            // The cache is a copy of object storage: a blob that won't go in is still served.
+            let _ = cache.put(&domain, &at, &got);
+            Ok(Arc::new(got.to_vec()))
+        }
+        .boxed()
+        .shared()
     }
 
     /// Brings `blobs` into the cache in the background, in the order given where it matters
@@ -223,6 +266,10 @@ impl Fetcher {
         .boxed()
         .shared();
         let mut mine = Vec::new();
+        let mut coming = Coming {
+            fetcher: self,
+            keys: Vec::new(),
+        };
         {
             let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             for b in &range.blobs {
@@ -242,21 +289,19 @@ impl Fetcher {
                 }
                 .boxed()
                 .shared();
-                inflight.insert(key, one.clone());
-                mine.push((b.id, one));
+                inflight.insert(key.clone(), one.clone());
+                coming.keys.push(key);
+                mine.push(one);
             }
         }
         let got = whole.await;
         let mut blobs = 0;
-        for (id, one) in mine {
+        for one in mine {
             if one.await.is_ok() {
                 blobs += 1;
             }
-            self.inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(domain.clone(), id));
         }
+        drop(coming);
         match got {
             Ok(bytes) => {
                 self.background_gets.fetch_add(1, Ordering::Relaxed);
@@ -264,6 +309,27 @@ impl Fetcher {
                 Ok((blobs, bytes.len() as u64))
             }
             Err(_) => Err(range.blobs.len() as u64),
+        }
+    }
+}
+
+/// Blobs a fetch is bringing: no longer in flight once it ends, however it ends. One dropped
+/// halfway (its machine's disk going away) once left its entry behind for good, and an entry
+/// that had failed answered every later read of that blob with the same failure.
+struct Coming<'a> {
+    fetcher: &'a Fetcher,
+    keys: Vec<Key>,
+}
+
+impl Drop for Coming<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .fetcher
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for key in &self.keys {
+            inflight.remove(key);
         }
     }
 }

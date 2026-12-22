@@ -59,8 +59,18 @@ fn errno(e: &crate::Error) -> u32 {
     }
 }
 
+/// How serving a connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// The kernel said goodbye: the device is being taken away.
+    Disconnected,
+    /// The connection went without a word (a request ran past its time): the kernel still holds
+    /// the device and its I/O, and waits for another one ([`linux::reconfigure`]).
+    Lost,
+}
+
 /// Serves `volume` on `stream` until the kernel disconnects (or the stream ends).
-pub async fn serve<S>(volume: Arc<Volume>, stream: S) -> std::io::Result<()>
+pub async fn serve<S>(volume: Arc<Volume>, stream: S) -> std::io::Result<End>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -84,21 +94,40 @@ where
     let written = writer
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-    result.and(written)
+    let end = result?;
+    // Answers nobody was left to read are what a lost connection is.
+    match written {
+        Err(e) if end == End::Disconnected => Err(e),
+        _ => Ok(end),
+    }
 }
 
 async fn requests<R: AsyncRead + Unpin>(
     volume: &Arc<Volume>,
     rd: &mut R,
     tx: &mpsc::Sender<Reply>,
-) -> std::io::Result<()> {
+) -> std::io::Result<End> {
     // Writes in flight: a flush waits for them (it applies to every write answered before it).
     let inflight = Arc::new(tokio::sync::RwLock::new(()));
+    let end = until_the_end(volume, rd, tx, &inflight).await;
+    // However it ended, its writes are over before it's said to be: the kernel sends a lost
+    // connection's unanswered writes again on the next one, and an old one finishing late would
+    // undo whatever was written there since.
+    let _all = inflight.write().await;
+    end
+}
+
+async fn until_the_end<R: AsyncRead + Unpin>(
+    volume: &Arc<Volume>,
+    rd: &mut R,
+    tx: &mpsc::Sender<Reply>,
+    inflight: &Arc<tokio::sync::RwLock<()>>,
+) -> std::io::Result<End> {
     loop {
         let mut head = [0u8; 28];
         match rd.read_exact(&mut head).await {
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(End::Lost),
             Err(e) => return Err(e),
         }
         let magic = u32::from_be_bytes(head[..4].try_into().expect("4"));
@@ -127,6 +156,7 @@ async fn requests<R: AsyncRead + Unpin>(
                     let error = match volume.read(offset, &mut data).await {
                         Ok(()) => 0,
                         Err(e) => {
+                            volume.failed(&e);
                             warn!(volume = %volume.name, offset, len, error = %e, "a read failed");
                             errno(&e)
                         }
@@ -153,6 +183,7 @@ async fn requests<R: AsyncRead + Unpin>(
                     let error = match result {
                         Ok(()) => 0,
                         Err(e) => {
+                            volume.failed(&e);
                             warn!(volume = %volume.name, offset, len, error = %e, "a write failed");
                             errno(&e)
                         }
@@ -193,6 +224,7 @@ async fn requests<R: AsyncRead + Unpin>(
                     let error = match volume.flush().await {
                         Ok(()) => 0,
                         Err(e) => {
+                            volume.failed(&e);
                             warn!(volume = %volume.name, error = %e, "a flush failed");
                             errno(&e)
                         }
@@ -208,8 +240,7 @@ async fn requests<R: AsyncRead + Unpin>(
             }
             CMD_DISC => {
                 debug!(volume = %volume.name, "the kernel disconnected");
-                let _all = inflight.write().await;
-                return Ok(());
+                return Ok(End::Disconnected);
             }
             other => {
                 let _ = tx
@@ -534,25 +565,60 @@ mod attach {
         Ok((kernel, ours))
     }
 
-    /// Serves `volume` on `ours` on `io`: the runtime that does nothing but volumes' I/O, so no
-    /// blocking call elsewhere in the process (a `stat` of a path on this very device) can
-    /// stand between the kernel and its answer.
+    /// Tries at handing the kernel another connection for a device it lost one of, a second
+    /// apart: well inside the time it holds the device's I/O ([`super::linux::DEAD_CONN_SECS`]).
+    const AGAIN: u32 = 120;
+
+    /// Serves `volume`, device `index`, on `ours` on `io`: the runtime that does nothing but
+    /// volumes' I/O, so no blocking call elsewhere in the process (a `stat` of a path on this
+    /// very device) can stand between the kernel and its answer. A connection the kernel gave up
+    /// on is replaced: left alone, every read and write of the device would fail five minutes
+    /// later, and for good. Ends when the device is taken away (or can't be served any more).
     fn spawn_serving(
         io: &tokio::runtime::Handle,
+        index: u32,
         volume: Arc<Volume>,
         ours: std::os::unix::net::UnixStream,
     ) -> tokio::task::JoinHandle<io::Result<()>> {
         io.spawn(async move {
-            // Registered with the serving runtime's reactor, not the caller's.
-            let ours = tokio::net::UnixStream::from_std(ours)?;
             let name = volume.name.clone();
-            let served = super::serve(volume, ours).await;
-            match &served {
-                Ok(()) => tracing::debug!(volume = %name, "serving a volume ended"),
-                Err(e) => tracing::warn!(volume = %name, error = %e, "serving a volume failed"),
+            let mut ours = ours;
+            loop {
+                // Registered with the serving runtime's reactor, not the caller's.
+                let stream = tokio::net::UnixStream::from_std(ours)?;
+                match super::serve(volume.clone(), stream).await {
+                    Ok(super::End::Disconnected) => {
+                        tracing::debug!(volume = %name, "serving a volume ended");
+                        return Ok(());
+                    }
+                    Ok(super::End::Lost) => {
+                        tracing::warn!(volume = %name, index, "the kernel dropped a volume's connection: serving it again");
+                    }
+                    Err(e) => {
+                        tracing::warn!(volume = %name, index, error = %e, "serving a volume failed: serving it again");
+                    }
+                }
+                ours = again(index).await?;
             }
-            served
         })
+    }
+
+    async fn again(index: u32) -> io::Result<std::os::unix::net::UnixStream> {
+        let mut last = io::Error::other("no try");
+        for _ in 0..AGAIN {
+            // Taken away meanwhile: nothing to serve.
+            if !std::path::Path::new(&format!("/sys/block/nbd{index}/pid")).exists() {
+                return Err(io::Error::other(format!("nbd{index} is gone")));
+            }
+            let (kernel, ours) = pair()?;
+            match super::linux::reconfigure(index, kernel.as_raw_fd()) {
+                Ok(()) => return Ok(ours),
+                Err(e) => last = e,
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        tracing::error!(index, error = %last, "a volume can't be served again");
+        Err(last)
     }
 
     /// A device that isn't serving anything (`/sys/block/nbd<n>` without a `pid`), lowest
@@ -584,7 +650,7 @@ mod attach {
             let index = free_device()?;
             match super::linux::connect(kernel.as_raw_fd(), volume.size, Some(index)) {
                 Ok(index) => {
-                    let serving = spawn_serving(io, volume, ours);
+                    let serving = spawn_serving(io, index, volume, ours);
                     return Ok(Attached { index, serving });
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EBUSY) => last = Some(e),
@@ -603,7 +669,7 @@ mod attach {
     ) -> io::Result<Attached> {
         let (kernel, ours) = pair()?;
         super::linux::reconfigure(index, kernel.as_raw_fd())?;
-        let serving = spawn_serving(io, volume, ours);
+        let serving = spawn_serving(io, index, volume, ours);
         Ok(Attached { index, serving })
     }
 }
