@@ -29,6 +29,7 @@ fn spec() -> MachineSpec {
         home: "/home/roll".into(),
         metadata: BTreeMap::from([("roll_sandbox".into(), "sbx_1".into())]),
         network: NetworkPolicy::Public,
+        own_users: None,
     }
 }
 
@@ -305,6 +306,18 @@ fn the_wire_matches_the_fixtures() {
             kind: CommandKind::Create {
                 spec: Box::new(MachineSpec {
                     tier: Tier::Vm,
+                    ..spec()
+                }),
+            },
+        }),
+    );
+    check(
+        "command_create_own_users",
+        ServerMessage::Command(Command {
+            id: "c_3".into(),
+            kind: CommandKind::Create {
+                spec: Box::new(MachineSpec {
+                    own_users: Some(10_001),
                     ..spec()
                 }),
             },
@@ -899,7 +912,10 @@ fn image_changes_and_updates_pass_between_old_and_new_peers() {
 
 #[test]
 fn versions_match_by_revision_prefix() {
-    assert!(same_version("718e771", "718e771a40a43d70cf6abc2a1950756109a3185f"));
+    assert!(same_version(
+        "718e771",
+        "718e771a40a43d70cf6abc2a1950756109a3185f"
+    ));
     assert!(same_version("718e771a40a4", "718e771"));
     assert!(same_version("0.1.0", "0.1.0"));
     assert!(!same_version("718e771", "718e772"));
@@ -1033,6 +1049,23 @@ fn a_spec_address_must_be_a_fleet_machine_address() {
         .validate()
         .is_ok()
     );
+}
+
+#[test]
+fn an_image_switches_only_to_an_ordinary_user() {
+    let with = |own_users| {
+        MachineSpec {
+            own_users,
+            ..spec()
+        }
+        .validate()
+    };
+    for ok in [None, Some(1000), Some(10_001), Some(60_000)] {
+        assert!(with(ok).is_ok(), "{ok:?} was refused");
+    }
+    for bad in [0, 1, 999, 60_001, 65_534, u32::MAX] {
+        assert!(with(Some(bad)).is_err(), "{bad} was accepted");
+    }
 }
 
 #[test]

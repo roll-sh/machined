@@ -21,6 +21,7 @@ const ADDR: &str = "10.64.0.9";
 fn cache_spec(id: &str) -> machined_proto::MachineSpec {
     machined_proto::MachineSpec {
         tier: Tier::Shared,
+        own_users: None,
         address: Some(ADDR.into()),
         generation: 1,
         ..spec(id)

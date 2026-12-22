@@ -258,11 +258,8 @@ impl CloudHv {
         std::fs::create_dir_all(self.layout.machine_dir(&machine.spec.id))
             .map_err(internal("making the machine's dir"))?;
         let tmp = disk.with_extension("tmp");
-        let owner = format!(
-            "root_owner={}:{},lazy_itable_init=1,lazy_journal_init=1",
-            crate::bundle::UID,
-            crate::bundle::GID
-        );
+        let (uid, gid) = crate::bundle::home_owner(machine.spec);
+        let owner = format!("root_owner={uid}:{gid},lazy_itable_init=1,lazy_journal_init=1");
         let result = async {
             sparse(&tmp, u64::from(machine.spec.size.disk_gb) << 30)?;
             mkfs(&tmp, &["-L", "machined-home", "-E", &owner]).await?;

@@ -240,15 +240,17 @@ pub fn restore_args(layout: &Layout, id: &str) -> Vec<String> {
     args
 }
 
-/// What the guest's init runs: the image's or the spec's command, as uid 1000, with the same
-/// env a sandbox gets.
+/// What the guest's init runs: the image's or the spec's command, as uid 1000 (or root with only
+/// what switching users takes, [`machined_proto::MachineSpec::own_users`]), with the same env a
+/// sandbox gets.
 pub fn guest_config(machine: Machine<'_>, image: &ImageConfig) -> Result<GuestConfig, String> {
     let spec = machine.spec;
     Ok(GuestConfig {
         hostname: spec.id.clone(),
         home: spec.home.clone(),
-        uid: UID,
-        gid: GID,
+        uid: if spec.own_users.is_some() { 0 } else { UID },
+        gid: if spec.own_users.is_some() { 0 } else { GID },
+        switches_users: spec.own_users.is_some(),
         command: bundle::args(spec, image)?,
         env: bundle::env_pairs(spec, image),
     })
@@ -334,6 +336,7 @@ mod tests {
             home: "/home/roll".into(),
             metadata: BTreeMap::new(),
             network: NetworkPolicy::Public,
+            own_users: None,
             address: None,
             generation: 1,
         }
@@ -475,6 +478,20 @@ mod tests {
         .unwrap();
         assert_eq!(config.command, ["/bin/sh", "-c", "sleep 1"]);
         assert_eq!((config.uid, config.gid), (1000, 1000));
+        assert!(!config.switches_users);
+        let switches = MachineSpec {
+            own_users: Some(10_001),
+            ..spec.clone()
+        };
+        let own = guest_config(
+            Machine {
+                spec: &switches,
+                slot: 2,
+            },
+            &image,
+        )
+        .unwrap();
+        assert_eq!((own.uid, own.gid, own.switches_users), (0, 0, true));
         assert!(config.env.contains(&("TOKEN".into(), SECRET.into())));
         assert!(config.env.contains(&("HOME".into(), "/home/roll".into())));
         assert!(!format!("{config:?}").contains(SECRET));

@@ -94,7 +94,7 @@ mod linux {
     use tracing::{info, warn};
 
     use super::Layout;
-    use crate::bundle::{GID, UID};
+    use crate::bundle::home_owner;
     use crate::keys::DiskKey;
     use crate::runtime::{Machine, Result, RuntimeError};
     use crate::storage::lazy::Mount;
@@ -219,10 +219,11 @@ mod linux {
             .any(|m| m == want)
     }
 
-    async fn mkfs(device: &Path, home: bool) -> Result<()> {
+    /// `owner`: the uid and gid its root is given (a home's).
+    async fn mkfs(device: &Path, owner: Option<(u32, u32)>) -> Result<()> {
         let mut extended = "lazy_itable_init=1,lazy_journal_init=1,nodiscard".to_string();
-        if home {
-            extended = format!("root_owner={UID}:{GID},{extended}");
+        if let Some((uid, gid)) = owner {
+            extended = format!("root_owner={uid}:{gid},{extended}");
         }
         let device = device.to_string_lossy();
         run(
@@ -428,14 +429,15 @@ mod linux {
                     .map_err(|e| internal(e.to_string()))?;
                     if fresh {
                         // Each its own device: made at once, each run to its end.
+                        let owner = home_owner(machine.spec);
                         let made = futures_util::future::join_all(
                             self.layout
                                 .formatted(machine)
                                 .into_iter()
                                 .map(|name| (name, device(name)))
-                                .map(
-                                    |(name, dev)| async move { mkfs(&dev?, name == "home").await },
-                                ),
+                                .map(|(name, dev)| async move {
+                                    mkfs(&dev?, (name == "home").then_some(owner)).await
+                                }),
                         )
                         .await;
                         made.into_iter().collect::<Result<Vec<()>>>()?;
@@ -452,7 +454,9 @@ mod linux {
                                 "-t",
                                 "ext4",
                                 "-o",
-                                "noatime,discard",
+                                // A machine may make files as root in its home
+                                // (`own_users`): never setuid or a device to the host.
+                                "noatime,discard,nosuid,nodev",
                                 &dev.to_string_lossy(),
                                 &path.to_string_lossy(),
                             ],

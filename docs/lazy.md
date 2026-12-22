@@ -56,7 +56,7 @@ Each machine has up to four volumes (`storage/lazy.rs`, `volume_specs`): `home` 
 by machined (`machined_lazy::nbd`).
 
 - **gVisor: NBD + ext4 on the host.** The host formats `home`, `upper` and `ckpt` ext4 and
-  mounts them (`noatime,discard`) where runsc looks: the home bind mount, the overlay's
+  mounts them (`noatime,discard,nosuid,nodev`) where runsc looks: the home bind mount, the overlay's
   upper dir (`--overlay2=root:dir=`), the checkpoint dir. Why not the others:
   - *FUSE* (Modal's way, and boat's) works per file. It gives file-level laziness, but every
     metadata operation crosses into userspace, and we'd own a filesystem's semantics

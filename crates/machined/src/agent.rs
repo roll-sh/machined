@@ -396,6 +396,7 @@ impl<R: Runtime> Agent<R> {
             features: machined_proto::Features {
                 start_image: true,
                 update: self.config.update.is_some(),
+                own_users: true,
             },
             ..usage::facts(
                 &self.runtime.host().await,

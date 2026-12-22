@@ -8,12 +8,34 @@ use serde_json::{Value, json};
 
 use crate::image::ImageConfig;
 
-/// The machine's user. Never root; the home disk is owned by it on the host.
+/// The machine's user, which owns its home disk on the host. Never root, but for an image that
+/// switches users itself ([`MachineSpec::own_users`]).
 pub const UID: u32 = 1000;
 pub const GID: u32 = 1000;
 const CPU_PERIOD_US: u64 = 100_000;
 const PIDS: i64 = 8192;
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Who owns the machine's home disk: its uid and gid.
+pub fn home_owner(spec: &MachineSpec) -> (u32, u32) {
+    spec.own_users.map_or((UID, GID), |uid| (uid, uid))
+}
+
+/// The user the machine's process starts as and all it may ever hold: root with what switching
+/// users takes, for an image that does; else the machine's one user with nothing.
+fn process_user(spec: &MachineSpec) -> (Value, Value) {
+    let (user, caps) = match spec.own_users {
+        Some(_) => (
+            json!({ "uid": 0, "gid": 0 }),
+            json!(["CAP_KILL", "CAP_SETGID", "CAP_SETUID"]),
+        ),
+        None => (json!({ "uid": UID, "gid": GID }), json!([])),
+    };
+    let capabilities = json!({
+        "bounding": caps, "effective": caps, "permitted": caps, "inheritable": [], "ambient": []
+    });
+    (user, capabilities)
+}
 
 pub struct Inputs<'a> {
     pub spec: &'a MachineSpec,
@@ -74,17 +96,16 @@ pub fn config(inputs: &Inputs<'_>) -> Result<Value, String> {
     let spec = inputs.spec;
     let path = |p: &Path| p.to_string_lossy().into_owned();
     let memory_bytes = spec.size.memory_mb.saturating_mul(1 << 20);
+    let (user, capabilities) = process_user(spec);
     Ok(json!({
         "ociVersion": "1.0.2",
         "process": {
             "terminal": false,
-            "user": { "uid": UID, "gid": GID },
+            "user": user,
             "args": args(spec, inputs.image)?,
             "env": env(spec, inputs.image),
             "cwd": spec.home,
-            "capabilities": {
-                "bounding": [], "effective": [], "inheritable": [], "permitted": [], "ambient": []
-            },
+            "capabilities": capabilities,
             "rlimits": [{ "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 }],
             "noNewPrivileges": true
         },
@@ -151,6 +172,7 @@ mod tests {
             home: "/home/roll".into(),
             metadata: BTreeMap::new(),
             network: NetworkPolicy::Public,
+            own_users: None,
             address: None,
             generation: 0,
         };
@@ -172,6 +194,8 @@ mod tests {
         let process = &config["process"];
         assert_eq!(process["args"], json!(["/init", "serve"]));
         assert_eq!(process["user"], json!({ "uid": 1000, "gid": 1000 }));
+        assert_eq!(process["capabilities"]["bounding"], json!([]));
+        assert_eq!(home_owner(&spec), (1000, 1000));
         assert_eq!(process["cwd"], "/home/roll");
         assert_eq!(
             process["env"],
@@ -208,5 +232,28 @@ mod tests {
         })
         .unwrap();
         assert_eq!(config["process"]["args"], json!(["sleep", "infinity"]));
+
+        // An image that switches users itself: root, with only what that takes.
+        let switches = MachineSpec {
+            own_users: Some(10_001),
+            ..spec.clone()
+        };
+        assert_eq!(home_owner(&switches), (10_001, 10_001));
+        let config = super::config(&Inputs {
+            spec: &switches,
+            ..inputs
+        })
+        .unwrap();
+        let process = &config["process"];
+        assert_eq!(process["user"], json!({ "uid": 0, "gid": 0 }));
+        assert_eq!(process["noNewPrivileges"], true);
+        let three = json!(["CAP_KILL", "CAP_SETGID", "CAP_SETUID"]);
+        assert_eq!(
+            process["capabilities"],
+            json!({
+                "bounding": three, "effective": three, "permitted": three,
+                "inheritable": [], "ambient": []
+            })
+        );
     }
 }

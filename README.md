@@ -201,6 +201,11 @@ user: each one is a machine running `roll agent up`.
   output. The process runs as uid 1000 with no capabilities, `noNewPrivileges`, cgroup limits
   from its size (`memory.max`, a CPU quota of `vcpus`, a pids cap) at `/machined/<id>`, and
   the home disk bind-mounted at `spec.home`.
+- **An image that switches users itself** (`spec.own_users`, the uid of the user it drops to;
+  `facts.features.own_users` says the host can): its process starts as root holding only
+  `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL`, still with `noNewPrivileges`, and that uid owns the
+  home disk. roll's sandboxes use it to keep what agents run away from their daemon's data. Every
+  other machine runs as uid 1000 with nothing, in both tiers.
 - **The VM tier: one Cloud Hypervisor microVM per machine**, driven through `cloud-hypervisor`
   and its HTTP API socket (no libvirt; `ch-remote` is only for people):
   - **Boot**: `--kernel <vmlinux> --initramfs <machined-init> --cpus boot=<vcpus> --memory
@@ -234,7 +239,7 @@ user: each one is a machine running `roll agent up`.
     `spec.home` (`discard`, so deletes give blocks back to the sparse file), writes resolv.conf
     and hosts, brings `lo` up, starts `dockerd` when the image has one (its data on the home
     disk, `<home>/.docker-data`), runs the command as uid 1000 (in the `docker` group when
-    there is one) with the env a sandbox gets, and powers the VM off when the command exits.
+    there is one; as root with the three capabilities for `own_users`) with the env a sandbox gets, and powers the VM off when the command exits.
   - **Stop**: the ACPI power button (init sends the command SIGTERM, SIGKILL 10 s later, then
     powers off), SIGKILL to the VMM after 25 s. **Sleep**: pause, `vm.snapshot` to
     `<data>/checkpoints/<id>`, end the VMM, then the `complete` marker (a snapshot is usable

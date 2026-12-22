@@ -27,6 +27,13 @@ const TOKEN: &str = "mh_e2e";
 const SECRET: &str = "e2e-secret-value";
 const ID: &str = "m_e2e0000000000000000000000";
 
+/// Starts as root, says what it holds, and drops to its own user, who writes to the home disk.
+const OWN_USERS_COMMAND: &str = r#"echo 'roll:x:10001:10001::/home/roll:/bin/sh' >> /etc/passwd
+was="$(id -u) $(sed -n 's/^CapBnd:[^0-9a-f]*0*//p' /proc/self/status)"
+exec su roll -c "echo \"$was \$(id -u)\" >> /home/roll/who; i=0; while true; do i=\$((i+1)); echo \$i > /home/roll/counter; sleep 1; done""#;
+/// Root, `CAP_KILL | CAP_SETGID | CAP_SETUID`, then the image's user.
+const OWN_USERS_SAID: &str = "0 e0 10001";
+
 #[derive(Clone)]
 struct App {
     links: mpsc::UnboundedSender<WebSocket>,
@@ -174,6 +181,7 @@ impl Run {
             home: "/home/roll".into(),
             metadata: Default::default(),
             network: NetworkPolicy::Public,
+            own_users: None,
             address: None,
             generation: 0,
         };
@@ -265,9 +273,99 @@ impl Run {
         expect(record.is_none(), "delete: no record")?;
         expect(!home.exists(), "delete: the home disk is erased")?;
 
+        self.own_users(image, data).await?;
         self.network(image).await?;
         self.out_of_memory(image).await?;
         self.resize(image).await
+    }
+
+    /// An image that switches users itself: it starts as root with only what that takes, its user
+    /// owns the home disk, and a restart finds both as they were.
+    async fn own_users(&mut self, image: &str, data: &Path) -> Result<(), String> {
+        const OWN: &str = "m_e2eown00000000000000000000";
+        self.command(
+            "c_create_own",
+            CommandKind::Create {
+                spec: Box::new(MachineSpec {
+                    id: OWN.into(),
+                    image: image.into(),
+                    size: Size {
+                        vcpus: 1,
+                        memory_mb: 128,
+                        disk_gb: 1,
+                    },
+                    tier: Tier::Shared,
+                    env: Env::default(),
+                    command: vec!["/bin/sh".into(), "-c".into(), OWN_USERS_COMMAND.into()],
+                    home: "/home/roll".into(),
+                    metadata: Default::default(),
+                    network: NetworkPolicy::None,
+                    own_users: Some(10_001),
+                    address: None,
+                    generation: 0,
+                }),
+            },
+        )
+        .await?;
+        let home = data.join("machines").join(OWN).join("home");
+        let who = home.join("who");
+        for boot in 1..=2 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let said = std::fs::read_to_string(&who).map_err(|e| format!("home/who: {e}"))?;
+            println!("control plane: own users said {said:?}");
+            expect(
+                said.lines().count() == boot && said.lines().all(|l| l == OWN_USERS_SAID),
+                "own users: root with three capabilities, then the image's user",
+            )?;
+            if boot == 1 {
+                self.command(
+                    "c_stop_own",
+                    CommandKind::Stop {
+                        machine: OWN.into(),
+                    },
+                )
+                .await?;
+                self.command(
+                    "c_start_own",
+                    CommandKind::Start {
+                        machine: OWN.into(),
+                        env: None,
+                        image: None,
+                    },
+                )
+                .await?;
+            }
+        }
+        self.command(
+            "c_sleep_own",
+            CommandKind::Sleep {
+                machine: OWN.into(),
+            },
+        )
+        .await?;
+        let asleep = read_counter(&home)?;
+        let record = self
+            .command(
+                "c_wake_own",
+                CommandKind::Wake {
+                    machine: OWN.into(),
+                },
+            )
+            .await?
+            .ok_or("no record")?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        expect(
+            record.last_wake == Some(WakeKind::Restored) && read_counter(&home)? > asleep,
+            "own users: a wake carries on as the image's user",
+        )?;
+        self.command(
+            "c_delete_own",
+            CommandKind::Delete {
+                machine: OWN.into(),
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     /// A process that allocates twice its machine's memory: the machine is throttled at
@@ -297,6 +395,7 @@ impl Run {
             home: "/home/roll".into(),
             metadata: Default::default(),
             network: NetworkPolicy::None,
+            own_users: None,
             address: None,
             generation: 0,
         };
@@ -456,6 +555,7 @@ impl Run {
             home: "/home/roll".into(),
             metadata: Default::default(),
             network: NetworkPolicy::None,
+            own_users: None,
             address: None,
             generation: 0,
         };
@@ -586,6 +686,7 @@ impl Run {
                 home: "/home/roll".into(),
                 metadata: Default::default(),
                 network: network.clone(),
+                own_users: None,
                 address: None,
                 generation: 0,
             };
@@ -847,6 +948,7 @@ fn vm_spec(id: &str, image: &str, network: NetworkPolicy, env: Env) -> MachineSp
         home: "/home/roll".into(),
         metadata: Default::default(),
         network,
+        own_users: None,
         address: None,
         generation: 0,
     }

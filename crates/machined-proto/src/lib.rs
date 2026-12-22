@@ -141,6 +141,10 @@ pub struct Features {
     /// It replaces itself with the build an [`ServerMessage::Update`] names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub update: bool,
+    /// It runs a machine whose image switches users itself ([`MachineSpec::own_users`]). An
+    /// older host would run it as its one user, so it's never sent one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_users: bool,
 }
 
 impl Features {
@@ -149,6 +153,7 @@ impl Features {
         Features {
             start_image: true,
             update: true,
+            own_users: true,
         }
     }
 
@@ -1028,6 +1033,13 @@ pub struct MachineSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
     pub network: NetworkPolicy,
+    /// The image switches users itself, and this is the uid (and gid) of the one its process
+    /// drops to, which owns the home disk. The process starts as root holding only what
+    /// switching takes (`CAP_SETUID`, `CAP_SETGID`, `CAP_KILL`), never more, with no new
+    /// privileges. `None`: the host's one user, with no capability. For the machine's life: a
+    /// home disk keeps its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_users: Option<u32>,
     /// The machine's fleet-wide address (in `10.64.0.0/10`), kept for its life wherever it
     /// runs, so its connections and URLs survive a move. `None` (older control planes): an
     /// address from the host's slot.
@@ -1076,6 +1088,15 @@ impl MachineSpec {
                 self.home
             ));
         }
+        if let Some(uid) = self.own_users
+            && !OWN_USERS.contains(&uid)
+        {
+            return Err(format!(
+                "{uid} isn't a user an image can switch to: a uid from {} to {}",
+                OWN_USERS.start(),
+                OWN_USERS.end()
+            ));
+        }
         if let Some(address) = &self.address
             && fleet_address(address).is_none()
         {
@@ -1087,6 +1108,10 @@ impl MachineSpec {
         Ok(())
     }
 }
+
+/// The uids [`MachineSpec::own_users`] may be: an image's ordinary users, never root or a
+/// system's, nor `nobody`.
+pub const OWN_USERS: std::ops::RangeInclusive<u32> = 1000..=60_000;
 
 /// The fleet's machine addresses: [`MachineSpec::address`] is one of these.
 pub const FLEET_NETWORK: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 64, 0, 0);

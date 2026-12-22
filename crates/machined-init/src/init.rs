@@ -621,9 +621,30 @@ fn start_dockerd(dockerd: &str, config: &GuestConfig) {
     say("dockerd didn't open its socket in time (see /var/log/dockerd.log)");
 }
 
+/// Leaves root only what switching users takes. Its exec gives it no more than the bounding set,
+/// and with no new privileges nothing after it does either. Async-signal-safe.
+fn only_to_switch_users() -> bool {
+    // linux/capability.h: CAP_KILL, CAP_SETGID, CAP_SETUID.
+    const KEEP: [libc::c_ulong; 3] = [5, 6, 7];
+    // SAFETY: prctl with integer arguments.
+    unsafe {
+        for cap in 0..64 {
+            // EINVAL past the kernel's last capability.
+            if !KEEP.contains(&cap)
+                && libc::prctl(libc::PR_CAPBSET_READ, cap, 0, 0, 0) == 1
+                && libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) != 0
+            {
+                return false;
+            }
+        }
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+    }
+}
+
 fn spawn_command(config: &GuestConfig, docker: Option<libc::gid_t>) -> Result<i32> {
     let (uid, gid) = (config.uid, config.gid);
     let groups: Vec<libc::gid_t> = docker.into_iter().collect();
+    let switches = config.switches_users;
     let mut command = Command::new(&config.command[0]);
     command
         .args(&config.command[1..])
@@ -642,7 +663,8 @@ fn spawn_command(config: &GuestConfig, docker: Option<libc::gid_t>) -> Result<i3
                 && libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0
                 && libc::setgroups(groups.len() as _, groups.as_ptr()) == 0
                 && libc::setgid(gid) == 0
-                && libc::setuid(uid) == 0;
+                && libc::setuid(uid) == 0
+                && (!switches || only_to_switch_users());
             if ok {
                 Ok(())
             } else {
@@ -770,5 +792,41 @@ fn reap_for(limit: Duration) {
         if pid == 0 {
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Dropping capabilities is per thread, so the test's own thread takes it.
+    #[test]
+    fn a_command_that_switches_users_holds_only_what_that_takes() {
+        // SAFETY: plain getters.
+        let can =
+            unsafe { libc::geteuid() == 0 && libc::prctl(libc::PR_CAPBSET_READ, 8, 0, 0, 0) == 1 };
+        if !can {
+            eprintln!("skipped: it needs root with CAP_SETPCAP");
+            return;
+        }
+        assert!(super::only_to_switch_users());
+        let out = std::process::Command::new("grep")
+            .args([
+                "-E",
+                "^(CapPrm|CapEff|CapBnd|NoNewPrivs):",
+                "/proc/self/status",
+            ])
+            .output()
+            .unwrap();
+        let said: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                l.split_whitespace()
+                    .last()
+                    .unwrap()
+                    .trim_start_matches('0')
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(said, ["e0", "e0", "e0", "1"]);
     }
 }

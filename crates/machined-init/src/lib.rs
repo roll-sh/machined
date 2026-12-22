@@ -37,6 +37,10 @@ pub struct GuestConfig {
     pub home: String,
     pub uid: u32,
     pub gid: u32,
+    /// The command starts as root to switch users itself: it holds only the capabilities that
+    /// takes, and gains none.
+    #[serde(default)]
+    pub switches_users: bool,
     /// argv, resolved on the host from the spec or the image's entrypoint and cmd.
     pub command: Vec<String>,
     /// The command's whole environment, in order.
@@ -51,6 +55,7 @@ impl fmt::Debug for GuestConfig {
             .field("home", &self.home)
             .field("uid", &self.uid)
             .field("gid", &self.gid)
+            .field("switches_users", &self.switches_users)
             .field("command", &self.command)
             .field("env", &names)
             .finish()
@@ -293,6 +298,7 @@ mod tests {
             home: "/home/roll".into(),
             uid: 1000,
             gid: 1000,
+            switches_users: false,
             command: vec!["/bin/sh".into(), "-c".into(), "sleep 1".into()],
             env: vec![
                 ("HOME".into(), "/home/roll".into()),

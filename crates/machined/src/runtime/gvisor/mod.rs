@@ -21,7 +21,7 @@ use machined_proto::{RuntimeKind, Tier};
 use tracing::{info, warn};
 
 use super::{HostStats, Machine, Observed, Result, Runtime, RuntimeError, SandboxUsage};
-use crate::bundle::{self, GID, UID};
+use crate::bundle;
 use crate::image::registry::Registry;
 use crate::network::fabric::Fabric;
 use crate::network::{self, setup};
@@ -95,8 +95,16 @@ impl Gvisor {
             return Ok(home);
         }
         std::fs::create_dir_all(&home).map_err(internal("making the home disk"))?;
-        std::os::unix::fs::chown(&home, Some(UID), Some(GID)).map_err(internal("chown home"))?;
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o750))
+        let (uid, gid) = bundle::home_owner(machine.spec);
+        std::os::unix::fs::chown(&home, Some(uid), Some(gid)).map_err(internal("chown home"))?;
+        // A process that starts as root to switch users can't pass permissions: it goes through
+        // the home (its working directory) as anyone does.
+        let mode = if machine.spec.own_users.is_some() {
+            0o711
+        } else {
+            0o750
+        };
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(mode))
             .map_err(internal("chmod home"))?;
         let bytes = u64::from(machine.spec.size.disk_gb) << 30;
         match disk::set_quota(&home, machine.slot, bytes).await {

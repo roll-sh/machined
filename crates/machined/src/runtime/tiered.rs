@@ -276,6 +276,7 @@ mod tests {
             home: "/home/roll".into(),
             metadata: BTreeMap::new(),
             network: NetworkPolicy::Public,
+            own_users: None,
             address: None,
             generation: 1,
         }

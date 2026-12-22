@@ -297,6 +297,7 @@ async fn host(private_addr: &str, vip: &str) -> i32 {
             home: "/home/roll".into(),
             metadata: Default::default(),
             network: NetworkPolicy::Public,
+            own_users: None,
             address: Some(addr.into()),
             generation: 1,
         };

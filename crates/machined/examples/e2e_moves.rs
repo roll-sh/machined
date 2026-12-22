@@ -1134,6 +1134,7 @@ impl Placed {
             home: "/home/roll".into(),
             metadata: Default::default(),
             network: NetworkPolicy::Public,
+            own_users: None,
             address: Some(self.addr.to_string()),
             generation,
         }

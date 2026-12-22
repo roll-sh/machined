@@ -16,6 +16,7 @@ const TOKEN: &str = "mv_one_use_token";
 fn moving_spec(id: &str, tier: Tier, generation: u64) -> machined_proto::MachineSpec {
     machined_proto::MachineSpec {
         tier,
+        own_users: None,
         address: Some(ADDR.into()),
         generation,
         ..spec(id)

@@ -17,6 +17,7 @@
   "replication": true,
   "features": {
     "start_image": true,
-    "update": true
+    "update": true,
+    "own_users": true
   }
 }
