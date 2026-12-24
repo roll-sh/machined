@@ -212,7 +212,7 @@ impl CloudHv {
             return Ok(image);
         }
         let rootfs = pulled.rootfs.clone();
-        let (used, entries) = tokio::task::spawn_blocking(move || count(&rootfs))
+        let (used, entries) = tokio::task::spawn_blocking(move || layout::rootfs_contents(&rootfs))
             .await
             .map_err(|e| RuntimeError::internal(e.to_string()))?;
         let (bytes, inodes) = layout::rootfs_image_size(used, entries);
@@ -953,24 +953,4 @@ async fn mkfs(image: &Path, args: &[&str]) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// Bytes the tree's files take on disk and how many entries it has, never following symlinks.
-fn count(root: &Path) -> (u64, u64) {
-    let (mut bytes, mut entries) = (0u64, 0u64);
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in read.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            entries += 1;
-            bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
-            if meta.is_dir() {
-                stack.push(entry.path());
-            }
-        }
-    }
-    (bytes, entries)
 }

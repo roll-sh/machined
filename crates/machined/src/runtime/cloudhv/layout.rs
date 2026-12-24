@@ -301,6 +301,33 @@ pub fn vmm_error(log: &str) -> String {
     message[start..].to_string()
 }
 
+/// Bytes the tree's files take on an ext4 (their length in whole 4 KiB blocks, a block for a
+/// directory or a symlink) and how many entries it has, never following symlinks. Not the blocks
+/// they take here: a host's pool compresses, so those say less than what mkfs writes.
+pub fn rootfs_contents(root: &Path) -> (u64, u64) {
+    let (mut bytes, mut entries) = (0u64, 0u64);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            entries += 1;
+            let blocks = if meta.is_file() {
+                meta.len().div_ceil(4096)
+            } else {
+                1
+            };
+            bytes = bytes.saturating_add(blocks.saturating_mul(4096));
+            if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    (bytes, entries)
+}
+
 /// How big the read-only ext4 of an image's rootfs is, from the bytes its files take and how
 /// many entries it has: room for ext4's own metadata and an inode for every entry.
 pub fn rootfs_image_size(used_bytes: u64, entries: u64) -> (u64, u64) {
@@ -566,5 +593,17 @@ mod tests {
         assert!(bytes >= (100 << 20) + (64 << 20));
         assert_eq!(bytes % (1 << 20), 0);
         assert!(inodes > 5000);
+    }
+
+    #[test]
+    fn a_rootfs_is_measured_by_its_files_length_not_the_blocks_they_take_here() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        // A file taking next to no blocks here, as one on a compressing pool takes fewer.
+        let codex = std::fs::File::create(dir.path().join("bin/codex")).unwrap();
+        codex.set_len(300 << 20).unwrap();
+        std::fs::write(dir.path().join("small"), "x").unwrap();
+        std::os::unix::fs::symlink("small", dir.path().join("link")).unwrap();
+        assert_eq!(rootfs_contents(dir.path()), ((300 << 20) + 3 * 4096, 4));
     }
 }
