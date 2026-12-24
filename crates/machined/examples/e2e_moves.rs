@@ -11,6 +11,8 @@
 //! `e2e_moves <listen addr> <image> <with vm: yes|no>`; `E2E_MOVES` busy moves per row (10),
 //! `E2E_QUIET_MOVES` quiet ones (3), `E2E_RELEASED_WAKES` released wakes (6; `E2E_RELEASED_ONLY`
 //! runs only those). `E2E_CPU=1` runs only the CPU contention row ([`cpu_row`]).
+//! `E2E_UPGRADES=<version>=<bundle>,…` runs only machined's updates under running machines
+//! ([`upgrades`]), one after the other.
 //!
 //! Then a quiet machine is slept, released and woken again `E2E_RELEASED_WAKES` times, by one
 //! `prepare {run: true}` each, alternately on the host it was released from (which takes back the
@@ -58,12 +60,25 @@ const CLIENT: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
 const STREAM_PORT: u16 = 9000;
 const BOOTS_PORT: u16 = 9001;
 const ECHO_PORT: u16 = 9002;
+const LOG_PORT: u16 = 9003;
 
 /// A busy machine: a spinning CPU, its boots on 9001, and a counter streamed on 9000 (one
 /// connection, one line every 50 ms).
 const BUSY: &str = "echo boot >> \"$HOME/boots\"; \
     (while :; do :; done) & \
     nc -lk -p 9001 -e cat \"$HOME/boots\" & \
+    exec nc -lk -p 9000 -e sh -c 'i=0; while :; do i=$((i+1)); echo $i || exit; sleep 0.05; done'";
+/// A machine that writes all the time: 24 MiB made, summed, moved in place, synced and summed
+/// again, over and over, a line for each in `$HOME/log` (`ok <n>` or `bad <n>`), read on 9003;
+/// its boots on 9001 and the counter on 9000.
+const WRITER: &str = "echo boot >> \"$HOME/boots\"; \
+    (n=0; while :; do n=$((n+1)); f=\"$HOME/f$((n%4))\"; \
+      if head -c 25165824 /dev/urandom > \"$HOME/t\" && s=$(sha256sum < \"$HOME/t\") \
+        && mv \"$HOME/t\" \"$f\" && sync && [ \"$s\" = \"$(sha256sum < \"$f\")\" ] \
+        && echo \"$s\" > \"$f.sum\"; then echo \"ok $n\"; else echo \"bad $n\"; fi \
+      >> \"$HOME/log\"; done) & \
+    nc -lk -p 9001 -e cat \"$HOME/boots\" & \
+    nc -lk -p 9003 -e cat \"$HOME/log\" & \
     exec nc -lk -p 9000 -e sh -c 'i=0; while :; do i=$((i+1)); echo $i || exit; sleep 0.05; done'";
 /// A quiet machine: its boots on 9001 and an echo server on 9002; nothing runs between requests.
 const QUIET: &str = "echo boot >> \"$HOME/boots\"; \
@@ -91,7 +106,24 @@ async fn main() {
     let released_wakes = env_number("E2E_RELEASED_WAKES", 6);
     let released_only = std::env::var("E2E_RELEASED_ONLY").is_ok_and(|v| v == "1");
     let cpu_only = std::env::var("E2E_CPU").is_ok_and(|v| v == "1");
-    let fleet = Fleet::start(listen).await;
+    let mut fleet = Fleet::start(listen).await;
+    if let Ok(bundles) = std::env::var("E2E_UPGRADES")
+        && !bundles.is_empty()
+    {
+        let failed = match upgrades(&mut fleet, image, &bundles).await {
+            Ok(()) => false,
+            Err(e) => {
+                println!("e2e-moves: FAIL: updates: {e}");
+                true
+            }
+        };
+        if failed {
+            println!("e2e-moves: control plane: FAIL");
+            std::process::exit(1);
+        }
+        println!("e2e-moves: control plane: PASS");
+        return;
+    }
     if cpu_only {
         let ok = match cpu_row(&fleet, image).await {
             Ok(ok) => ok,
@@ -763,6 +795,120 @@ async fn diagnose(addr: Ipv4Addr, port: u16) {
 
 /// How many times the machine booted (its `$HOME/boots`, over TCP 9001).
 /// One wake of a released machine.
+/// machined replaced under `E2E_UPGRADE_MACHINES` (1) machines that write all the time, by the
+/// update the control plane really sends: each keeps its process and its open connection, reads
+/// back what it wrote before, during and after, and is written back by the new machined.
+async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), String> {
+    let count = env_number("E2E_UPGRADE_MACHINES", 1);
+    let mut machines = Vec::new();
+    for i in 0..count {
+        let addr = Ipv4Addr::new(10, 64, 0, 20 + i as u8);
+        let id = format!("m_e2eupgrade{i}");
+        let machine = fleet.create(&id, Tier::Shared, WRITER, image, addr).await?;
+        let stream = Stream::open(addr).await?;
+        machines.push((machine, stream));
+    }
+    for (machine, _) in &machines {
+        writes(machine.addr, 5).await?;
+        fleet.newest(machine).await?;
+    }
+    for (n, bundle) in bundles.split(',').enumerate() {
+        let (version, path) = bundle.split_once('=').ok_or("E2E_UPGRADES: version=path")?;
+        let body = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let sha256 = hex::encode(Sha256::digest(&body));
+        let key = format!("bundle-{n}");
+        fleet
+            .shared
+            .objects
+            .lock()
+            .unwrap()
+            .insert(key.clone(), body);
+        let before = fleet.hosts[0].facts.machined_version.clone();
+        for (_, stream) in &machines {
+            stream.mark();
+        }
+        let sent = Instant::now();
+        fleet.hosts[0].send(&ServerMessage::Update(Update {
+            id: format!("u_{n}"),
+            url: Secret(format!("{}/o/{key}", fleet.shared.base_url)),
+            sha256,
+            version: version.into(),
+        }));
+        fleet.relink(0).await?;
+        let linked = sent.elapsed();
+        let now = fleet.hosts[0].facts.machined_version.clone();
+        if now != version {
+            return Err(format!("host a came back as {now}, not {version}"));
+        }
+        for (machine, stream) in &mut machines {
+            machine.since = Instant::now();
+            fleet.send_keys(0, key_of(machine));
+            let wrote = writes(machine.addr, 0).await?;
+            let gap = stream.after_move().await?;
+            // It goes on writing (and reading back) on the new machined, which writes it back.
+            let after = writes(machine.addr, wrote + 5).await?;
+            let kept = fleet.newest(machine).await?;
+            if boots(machine.addr).await? != 1 {
+                return Err(format!("{} booted again", machine.id));
+            }
+            println!(
+                "e2e-moves: update {before} -> {version}: {}: {wrote} files checked when it was \
+                 back, {after} after, longest gap in its stream {} ms, written back at {}",
+                machine.id,
+                gap.as_millis(),
+                kept.seq
+            );
+        }
+        println!(
+            "e2e-moves: update {before} -> {version}: back in {} ms",
+            linked.as_millis()
+        );
+    }
+    for (machine, _) in &machines {
+        fleet.delete(machine).await?;
+    }
+    Ok(())
+}
+
+fn key_of(machine: &Placed) -> MachineKey {
+    key(&machine.id, machine.generation)
+}
+
+/// Waits until a [`WRITER`] checked at least `at_least` files, and answers how many it did: every
+/// one in turn, none bad.
+async fn writes(addr: Ipv4Addr, at_least: usize) -> Result<usize, String> {
+    let until = Instant::now() + Duration::from_secs(180);
+    loop {
+        let read = async {
+            let mut conn = connect(addr, LOG_PORT).await?;
+            let mut out = String::new();
+            conn.read_to_string(&mut out)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(out)
+        };
+        let log = tokio::time::timeout(Duration::from_secs(60), read)
+            .await
+            .map_err(|_| "reading the writer's log timed out".to_string())??;
+        let lines: Vec<&str> = log.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if *line != format!("ok {}", i + 1) {
+                return Err(format!("its file {} came back {line:?}", i + 1));
+            }
+        }
+        if lines.len() >= at_least {
+            return Ok(lines.len());
+        }
+        if Instant::now() > until {
+            return Err(format!(
+                "only {} files in 180 s, not {at_least}",
+                lines.len()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 struct ReleasedWake {
     n: usize,
     on: &'static str,
@@ -1144,6 +1290,7 @@ impl Placed {
 /// The two hosts' links and what came up them.
 struct Fleet {
     hosts: [Arc<HostLink>; 2],
+    links: mpsc::UnboundedReceiver<(String, WebSocket)>,
     shared: Arc<Shared>,
 }
 
@@ -1238,7 +1385,22 @@ impl Fleet {
         };
         Fleet {
             hosts: [a, b],
+            links,
             shared,
+        }
+    }
+
+    /// The host's next link (its machined started again).
+    async fn relink(&mut self, index: usize) -> Result<(), String> {
+        loop {
+            let (token, socket) = tokio::time::timeout(Duration::from_secs(420), self.links.recv())
+                .await
+                .map_err(|_| "it never linked again".to_string())?
+                .ok_or("no more links")?;
+            if token == token_of(index) {
+                self.hosts[index] = HostLink::start(index, socket, self.shared.clone()).await;
+                return Ok(());
+            }
         }
     }
 

@@ -20,7 +20,7 @@ use std::time::Duration;
 use machined_proto::{RuntimeKind, Tier};
 use tracing::{info, warn};
 
-use super::{HostStats, Machine, Observed, Result, Runtime, RuntimeError, SandboxUsage};
+use super::{HostStats, Machine, Observed, Result, Runtime, RuntimeError, SandboxUsage, running};
 use crate::bundle;
 use crate::image::registry::Registry;
 use crate::network::fabric::Fabric;
@@ -429,18 +429,13 @@ impl Runtime for Gvisor {
                 },
             );
         }
-        // Each checkpoint dir is a lazy volume's mountpoint: looked at off the workers.
-        let checkpoints = self.opts.data_dir.join("checkpoints");
-        let complete = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
-            Ok(std::fs::read_dir(&checkpoints)?
-                .flatten()
-                .filter(|e| e.path().join(COMPLETE).exists())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect())
-        })
-        .await
-        .map_err(|e| RuntimeError::internal(format!("listing checkpoints: {e}")))?
-        .map_err(internal("listing checkpoints"))?;
+        let running = running(&observed);
+        let complete =
+            super::checkpoints(&self.opts.data_dir.join("checkpoints"), &running, |dir| {
+                dir.join(COMPLETE).exists()
+            })
+            .await
+            .map_err(internal("listing checkpoints"))?;
         for id in complete {
             observed
                 .entry(id.clone())

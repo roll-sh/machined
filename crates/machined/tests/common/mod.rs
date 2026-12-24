@@ -439,22 +439,26 @@ impl Host {
     pub fn replicating(cp: &ControlPlane) -> Host {
         let mut host = Host::new(cp);
         machined::install_crypto();
-        let hub = Arc::new(machined::packs::Hub::default());
-        let objects = Arc::new(machined_lazy::objects::Http::new(
-            reqwest::Client::new(),
-            hub.clone(),
-            None,
-        ));
-        host.disks = Some(Arc::new(FakeDisks::for_tests(
-            &host.dir.path().join("lazy"),
-            objects,
-        )));
-        host.hub = Some(hub);
+        host.hub = Some(Arc::default());
+        host.unserve();
         host.config.private_addr = Some(std::net::Ipv4Addr::LOCALHOST);
         host.config.move_port = 0;
         host.config.fleet_networks = vec!["127.0.0.0/8".parse().unwrap()];
         host.config.move_dir = host.dir.path().join("moves");
         host
+    }
+
+    /// No volume is served: how a machined that starts finds them, whoever served them before.
+    pub fn unserve(&mut self) {
+        let objects = Arc::new(machined_lazy::objects::Http::new(
+            reqwest::Client::new(),
+            self.hub.clone().expect("a host with lazy volumes"),
+            None,
+        ));
+        self.disks = Some(Arc::new(FakeDisks::for_tests(
+            &self.dir.path().join("lazy"),
+            objects,
+        )));
     }
 
     pub fn disks(&self) -> &FakeDisks {

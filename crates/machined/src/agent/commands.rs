@@ -131,6 +131,17 @@ impl<R: Runtime> Agent<R> {
             )
             .into());
         }
+        // machined just restarted: what follows on a running machine needs its disk.
+        if m.record.state == MachineState::Running
+            && self.unserved(&id).await
+            && let Err(e) = self.open_disks(&m).await
+        {
+            // A checkpoint would wait on that disk for as long as the kernel holds its I/O.
+            if matches!(kind, CommandKind::Sleep { .. }) {
+                return Ok((Change::Unchanged(Some(m.record)), Err(e)).into());
+            }
+            warn!(machine = %id, error = %e.message, "a command on a machine whose disk isn't served");
+        }
         Ok(match kind {
             CommandKind::Create { .. }
             | CommandKind::Prepare { .. }

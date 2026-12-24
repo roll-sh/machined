@@ -25,6 +25,10 @@
 # cpu.max, which machined reads as the host's cores), a machine is crowded by busy neighbours, and
 # the run measures load → `starved` → moves → relief (e2e_moves.rs, `cpu_row`).
 # E2E_STARVE_AFTER (30) is machined's --starve-after-secs.
+# E2E_UPGRADE_FROM=<revision> runs only machined's updates under running machines (e2e_moves.rs,
+# `upgrades`): host a starts as that revision's build and is updated to this tree's, then to this
+# tree's again five times, with E2E_UPGRADE_MACHINES (1) machines writing all the time.
+# E2E_UPGRADE_SKIP_OLD=1 starts it as this tree's build and runs those five only.
 #
 # Docker named volumes keep the Linux target dir, cargo's registry and the pools' loop files
 # apart: machined-e2e-moves-target, machined-e2e-cargo, machined-e2e-moves-data.
@@ -69,7 +73,15 @@ RUN curl -sSfL -o /usr/local/bin/cloud-hypervisor \
  && echo "${!kernel_sha}  /usr/local/lib/machined/vmlinux" | sha512sum -c -
 RUN rustup target add $garch-unknown-linux-musl
 DOCKERFILE
-  exec docker run --rm --privileged --pid host \
+  old=()
+  if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then
+    tree=$(mktemp -d)
+    git archive "$E2E_UPGRADE_FROM" | tar -x -C "$tree"
+    old=(-v "$tree":/old -v machined-e2e-moves-old-target:/old/target
+      -e E2E_UPGRADE_FROM="$(git rev-parse --short=12 "$E2E_UPGRADE_FROM")")
+    trap 'rm -rf "$tree"' EXIT
+  fi
+  docker run --rm --privileged --pid host ${old[@]+"${old[@]}"} \
     -v "$PWD":/src \
     -v machined-e2e-moves-target:/src/target \
     -v machined-e2e-cargo:/usr/local/cargo/registry \
@@ -77,8 +89,9 @@ DOCKERFILE
     -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
     -e IMAGE="$IMAGE" -e GARCH="$garch" -e WITH_VM="$with_vm" -e WITH_ZFS="$with_zfs" \
     -e E2E_MOVES -e E2E_QUIET_MOVES -e E2E_RELEASED_WAKES -e E2E_RELEASED_ONLY -e E2E_RELEASED_RUN \
-    -e E2E_CPU -e E2E_STARVE_AFTER \
+    -e E2E_CPU -e E2E_STARVE_AFTER -e E2E_UPGRADE_MACHINES -e E2E_UPGRADE_SKIP_OLD \
     -w /src machined-e2e-moves bash scripts/e2e-moves.sh inside
+  exit
 fi
 
 # Inside the container.
@@ -97,6 +110,33 @@ if [[ $WITH_VM == yes ]]; then
     --vm-init "target/$GARCH-unknown-linux-musl/release/machined-init")
 else
   echo "e2e-moves: no /dev/kvm: the busy VM row is skipped"
+fi
+
+# The machined each host runs: a copy of its own, as an update replaces the file it runs from.
+for h in a b; do cp target/debug/machined "/usr/local/bin/machined-$h"; done
+if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then
+  echo "== build (updates)"
+  export E2E_UPGRADES=""
+  echo init > /tmp/machined-init
+  for rev in 00000000b001 00000000b002; do
+    MACHINED_GIT_REV=$rev cargo build --bin machined
+    mkdir -p "/tmp/$rev"
+    cp target/debug/machined /tmp/machined-init "/tmp/$rev/"
+    tar -czf "/tmp/$rev.tar.gz" -C "/tmp/$rev" machined machined-init
+  done
+  if [[ ${E2E_UPGRADE_SKIP_OLD:-} == 1 ]]; then
+    cp /tmp/00000000b001/machined /usr/local/bin/machined-a
+  else
+    (cd /old && MACHINED_GIT_REV=$E2E_UPGRADE_FROM cargo build --bin machined)
+    cp /old/target/debug/machined /usr/local/bin/machined-a
+    E2E_UPGRADES="00000000b001=/tmp/00000000b001.tar.gz,"
+  fi
+  # Back and forth, so what an update leaves behind meets the next one.
+  for rev in 00000000b002 00000000b001 00000000b002 00000000b001 00000000b002; do
+    E2E_UPGRADES+="$rev=/tmp/$rev.tar.gz,"
+  done
+  E2E_UPGRADES=${E2E_UPGRADES%,}
+  dmesg_from=$(dmesg | wc -l)
 fi
 
 # As in e2e.sh: move everything out of the root cgroup so children get controllers.
@@ -244,8 +284,10 @@ for h in "${HOSTS[@]}"; do
       mount -t cgroup2 none /sys/fs/cgroup
       echo $$ > "/sys/fs/cgroup/$0-daemon/cgroup.procs"
       mkdir -p /run/netns && mount -t tmpfs tmpfs /run/netns
+      # Updated, it exits and is started again, as systemd does; its machines keep running.
+      [[ -z ${E2E_UPGRADES:-} ]] || while :; do "$@" || exit; sleep 2; done
       exec "$@"' "e2e-$h" \
-    env RUST_LOG=info,machined=debug,machined_lazy=debug target/debug/machined run \
+    env RUST_LOG=info,machined=debug,machined_lazy=debug "/usr/local/bin/machined-$h" run \
       --control-plane http://127.0.0.1:8080 \
       --state-dir "/var/lib/e2e/$h" \
       --data-dir "/srv/e2e/$h" \
@@ -268,6 +310,14 @@ wait -n "${pids[@]}" || status=$?
 if kill -0 "$cp_pid" 2>/dev/null; then
   echo "FAIL: a machined exited"
   status=1
+fi
+
+if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then
+  # What the kernel said of the disks while their machined was away.
+  if dmesg | tail -n "+$((dmesg_from + 1))" | grep -E "I/O error|EXT4-fs (error|warning)|Remounting"; then
+    echo "FAIL: a disk failed"
+    status=1
+  fi
 fi
 
 kill "$dump_pid" 2>/dev/null; wait "$dump_pid" 2>/dev/null

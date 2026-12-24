@@ -1,12 +1,13 @@
 //! [`ServerMessage::Update`](machined_proto::ServerMessage::Update): a new machined from the
 //! control plane. [`crate::update`] downloads, checks and stages it; this waits for a quiet
-//! host, swaps the files and has `run_with` return, for systemd to start the new one.
+//! host, swaps the files and has `run_with` return, for `main` to become the new one with the
+//! volumes' connections.
 //!
 //! Quiet: no command running (the gate, which every command holds shared), no move in flight on
-//! either side, and no write-back running. Commands that arrive while the update holds the gate
-//! wait on it and are never started; the control plane sends them again after the restart, as it
-//! does after any restart (a command's id makes it run once). Machines keep running throughout:
-//! `KillMode=process`, and the new machined finds them again at startup.
+//! either side, and no write-back running (none starts while it waits). Commands that arrive
+//! while the update holds the gate wait on it and are never started; the control plane sends
+//! them again after the restart, as it does after any restart (a command's id makes it run
+//! once). Machines keep running throughout, and the new machined finds them again at startup.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -53,9 +54,12 @@ impl<R: Runtime> Agent<R> {
     async fn replace(&self, update: &Update, paths: &update::Paths) -> Result<(), update::Error> {
         let work = self.config.state_dir.join("update");
         update::prepare(&self.http, update, &work, paths).await?;
+        // What changes meanwhile is written back by the new machined, or by the next round.
+        self.hold_writebacks.store(true, Ordering::SeqCst);
         let gate = match self.quiet(QUIET_WAIT).await {
             Some(gate) => gate,
             None => {
+                self.hold_writebacks.store(false, Ordering::SeqCst);
                 update::discard(paths);
                 return Err(format!(
                     "the host wasn't quiet (a command, move or write-back) for {}s",
@@ -66,7 +70,8 @@ impl<R: Runtime> Agent<R> {
         let swap_paths = paths.clone();
         tokio::task::spawn_blocking(move || update::swap(&swap_paths))
             .await
-            .unwrap_or_else(|e| Err(format!("replacing the files: {e}")))?;
+            .unwrap_or_else(|e| Err(format!("replacing the files: {e}")))
+            .inspect_err(|_| self.hold_writebacks.store(false, Ordering::SeqCst))?;
         // No command starts again in this process: it exits next.
         std::mem::forget(gate);
         Ok(())
@@ -89,8 +94,16 @@ impl<R: Runtime> Agent<R> {
     }
 
     fn nothing_in_flight(&self) -> bool {
-        let moves = self.cancels.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            && self.incoming.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let moves = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+            && self
+                .incoming
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
         let writing = self
             .writing
             .lock()

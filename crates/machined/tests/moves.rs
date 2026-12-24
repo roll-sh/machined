@@ -3,7 +3,10 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::*;
+use machined::runtime::fake::Op;
 use machined_proto::{
     Cause, CommandKind, ErrorCode, HostMessage, IncomingMove, MachineState, MoveBase, MoveTarget,
     Outcome, Secret, ServerMessage, Tier,
@@ -303,6 +306,50 @@ async fn an_aborted_move_runs_the_machine_on_its_source_again() {
         before,
         "resumed from the cut-over's image"
     );
+}
+
+#[tokio::test]
+async fn a_restarted_machined_short_of_memory_sleeps_no_machine_before_its_disk_is_served() {
+    let mut cp = ControlPlane::start().await;
+    let (mut host, mut link, _, _) = replicating(&mut cp).await;
+    for id in ["m_big", "m_small"] {
+        link.send(ServerMessage::Keys {
+            keys: vec![key(id, 1)],
+        });
+        let reply = link.run(&format!("c_{id}"), create(id)).await;
+        assert_eq!(ok_record(&reply).state, MachineState::Running);
+    }
+    host.kill().await;
+    link.close();
+
+    // It starts again on a host short of memory: it looks for a machine to sleep at once, and
+    // no disk is served before its key comes.
+    host.unserve();
+    host.config.usage_interval = Duration::from_millis(50);
+    host.runtime.set_memory("m_big", 10 << 30);
+    host.runtime.set_memory("m_small", 11 << 29);
+    host.start();
+    let mut link = cp.next_link().await;
+    link.hello().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(host.runtime.calls(Op::Checkpoint), 0);
+    let sleep = CommandKind::Sleep {
+        machine: "m_big".into(),
+    };
+    match link.run("c_sleep", sleep).await.outcome {
+        Outcome::Error { error } => assert_eq!(error.code, ErrorCode::NoKey),
+        o => panic!("slept a machine whose disk isn't served: {o:?}"),
+    }
+
+    // One disk served: that machine can sleep, though the other uses more.
+    link.send(ServerMessage::Keys {
+        keys: vec![key("m_small", 1)],
+    });
+    let (slept, cause) = link.record().await;
+    assert_eq!(cause, Cause::MemoryPressure);
+    assert_eq!(slept.id, "m_small");
+    assert_eq!(slept.state, MachineState::Sleeping);
+    assert!(host.runtime.running("m_big"));
 }
 
 #[tokio::test]

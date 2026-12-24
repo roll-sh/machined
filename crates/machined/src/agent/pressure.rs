@@ -146,6 +146,11 @@ impl<R: Runtime> Agent<R> {
                 if m.record.state != MachineState::Running {
                     continue;
                 }
+                // Its disk isn't served yet (machined just restarted): sleeping it would wait
+                // on the disk with the lock that serving it needs.
+                if self.unserved(&c.id).await {
+                    continue;
+                }
                 let why = format!(
                     "the host was short of memory ({} MiB available, under {} MiB), and this \
                      machine's use grew the most lately (by {} MiB, to {} MiB of its {} MiB)",

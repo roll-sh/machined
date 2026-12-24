@@ -524,14 +524,19 @@ the installer bundle, its SHA-256 and the build's version) to a host whose facts
    by its first 7 or more characters).
 4. machined waits for a quiet host: no command running (every command holds a gate shared; the
    update takes it alone, and commands that arrive meanwhile wait and are resent by the control
-   plane after the restart), no move in flight on either side, no write-back running. Not
-   quiet within 5 minutes: the update fails and nothing is replaced.
+   plane after the restart), no move in flight on either side, no write-back running (none
+   starts while it waits). Not quiet within 5 minutes: the update fails and nothing is replaced.
 5. Each old file is kept as `<name>.prev` (a hard link), then the new one is renamed over it, so
    whoever opens the path gets the old file or the new one. machined-init goes first; if
    machined can't follow, machined-init is put back.
-6. machined exits 0 and systemd starts the new one (`Restart=always`, `RestartSec=2`).
-   `KillMode=process`: sandboxes and VMs keep running and the new machined finds them again,
-   as after any restart. Its hello's `machined_version` is the new revision.
+6. machined becomes the new one in the same process (`exec`), and hands it the connections the
+   kernel reads and writes volumes on (`nbd::hand_over`, `MACHINED_DEVICES`): every request is
+   answered first, so none is lost. One that is lost is only sent again after 600 s, and the
+   machine it belongs to stands still until then. Sandboxes and VMs keep running and the new
+   machined finds them again, as after any restart; their volumes are served again once their
+   keys come over the link, side by side, and until then nothing that needs a machine's disk
+   touches it. Its hello's `machined_version` is the new revision. If the `exec` fails, machined
+   exits and systemd starts the new one (`Restart=always`).
 
 Any failure sends `update_failed` with why (never the URL, which is a credential). Rolling back
 is another update to the old bundle, or by hand: `mv /usr/local/bin/machined.prev
@@ -539,8 +544,10 @@ is another update to the old bundle, or by hand: `mv /usr/local/bin/machined.pre
 build is from (`build.rs`: `MACHINED_GIT_REV`, else `git rev-parse --short=12 HEAD`); a release
 build in Docker without `.git` sets `MACHINED_GIT_REV`.
 
-Not verified: an update with machines running on lazy volumes (NBD devices handed to the new
-machined; docs/lazy.md, "Not verified").
+`scripts/e2e-moves.sh` with `E2E_UPGRADE_FROM=<revision>` updates a host back and forth under
+gVisor sandboxes that write and read back all the time. Not verified: an update with VMs running,
+and one on a real host. The first update *from* a revision that still exits (up to `fcc8f56`)
+goes the old way: put the host's machines to sleep first.
 
 ## Running it
 

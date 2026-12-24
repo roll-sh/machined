@@ -294,10 +294,19 @@ fn main() -> anyhow::Result<()> {
     machined::install_crypto();
     match Cli::parse().command {
         Cmd::Run(args) => {
-            runtime()?.block_on(run(*args))?;
-            // A new machined is in place (an update): exit now, without waiting for the
-            // runtime's blocking threads, and systemd starts it (`Restart=always`).
-            std::process::exit(0)
+            let binary = std::env::current_exe().context("finding machined's own binary")?;
+            #[cfg(target_os = "linux")]
+            if let Ok(passed) = std::env::var(DEVICES) {
+                // SAFETY: nothing else runs yet; the variable is ours, from the machined this
+                // process was, and is taken once.
+                unsafe {
+                    std::env::remove_var(DEVICES);
+                    machined_lazy::nbd::inherit(&passed);
+                }
+            }
+            let runtime = runtime()?;
+            runtime.block_on(run(*args))?;
+            Err(become_new(runtime, &binary))
         }
         Cmd::Gateway(GatewayCmd::Run(args)) => {
             tokio::runtime::Runtime::new()?.block_on(gateway(args))
@@ -307,10 +316,56 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+/// The volumes' connections a machined passes to the one it becomes (`nbd::hand_over`).
+#[cfg(target_os = "linux")]
+const DEVICES: &str = "MACHINED_DEVICES";
+
+/// The names of [`runtime`]'s threads.
+const THREADS: &str = "machined-run";
+
+/// A new machined is in place (an update): this process becomes it, with the connections the
+/// kernel reads and writes machines' volumes on, so no machine's I/O waits for more than that
+/// moment. Whatever still touches a volume ends first, while the volumes are served: a thread
+/// waiting on one that nobody serves can't be ended, and the `exec` would wait on it for ever.
+fn become_new(runtime: tokio::runtime::Runtime, binary: &std::path::Path) -> anyhow::Error {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    runtime.shutdown_timeout(Duration::from_secs(30));
+    let since = Instant::now();
+    while busy() > 0 && since.elapsed() < Duration::from_secs(300) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if busy() > 0 {
+        tracing::warn!(threads = busy(), "still busy: going on without them");
+    }
+    let mut new = std::process::Command::new(binary);
+    new.args(std::env::args_os().skip(1));
+    #[cfg(target_os = "linux")]
+    if let Ok(io) = io_runtime() {
+        let passed = io.block_on(machined_lazy::nbd::hand_over(Duration::from_secs(30)));
+        new.env(DEVICES, passed);
+    }
+    // Only returns when it failed: systemd starts the new one then (`Restart=always`).
+    anyhow::Error::new(new.exec()).context("starting the new machined")
+}
+
+/// How many of [`runtime`]'s threads haven't ended (0 where there's no `/proc`).
+fn busy() -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|t| {
+            std::fs::read_to_string(t.path().join("comm")).is_ok_and(|name| name.trim() == THREADS)
+        })
+        .count()
+}
+
 /// The runtime machined runs on.
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.enable_all();
+    builder.enable_all().thread_name(THREADS);
     flusher(&mut builder);
     builder.build()
 }

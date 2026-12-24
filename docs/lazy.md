@@ -423,8 +423,8 @@ Until gVisor does, a move keeps the peer's packets from being lost where it can:
 - **Many machines on one host**: one machine was woken at a time. Concurrent wakes share the
   host's link; the per-host fetch limits haven't been tuned.
 - **Days of write-back**: repacking (past 1,024 packs) is unit-tested, not run over a long life.
-- **Upgrades of machined with machines running** on lazy volumes: NBD devices reconfigured
-  to a new machined (`nbd::linux::reconfigure`) haven't run with a machine on them.
+- **Upgrades of machined with VMs running** on lazy volumes, or on a real host: the handover
+  (README, "Updates") ran only under gVisor sandboxes in Docker Desktop.
 - **A restored gVisor sandbox's retransmits** (above, "Why a restored sandbox doesn't
   retransmit"). The cause is in gVisor and stays: a packet lost for a reason other than the
   move (the network itself, in the moments after the restore, or a forward through a router or

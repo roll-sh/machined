@@ -270,3 +270,44 @@ pub const KEEP_COLD: usize = 4;
 fn unsupported(what: &str) -> RuntimeError {
     RuntimeError::internal(format!("this runtime has no {what}"))
 }
+
+/// How long looking at one checkpoint may take ([`checkpoints`]).
+#[cfg(target_os = "linux")]
+const LOOK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The machines with a checkpoint in `dir` (one directory each) that `usable` accepts, but for
+/// those `running`, whose own is never asked about. Each directory is a lazy volume's mountpoint:
+/// looked at off the workers, and one that doesn't answer counts as there. Right after machined
+/// starts nobody serves the volumes until the control plane sends their keys, so waiting for one
+/// would be waiting for a link this start hasn't made yet.
+#[cfg(target_os = "linux")]
+pub(crate) async fn checkpoints(
+    dir: &std::path::Path,
+    running: &std::collections::HashSet<String>,
+    usable: fn(&std::path::Path) -> bool,
+) -> std::io::Result<Vec<String>> {
+    let looks = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .filter(|(id, _)| !running.contains(id))
+        .map(|(id, path)| async move {
+            let look = tokio::task::spawn_blocking(move || usable(&path));
+            match tokio::time::timeout(LOOK, look).await {
+                Ok(found) => found.unwrap_or(false).then_some(id),
+                Err(_) => {
+                    tracing::warn!(machine = %id, "its checkpoint can't be read yet: taken as there");
+                    Some(id)
+                }
+            }
+        });
+    let found = futures_util::future::join_all(looks).await;
+    Ok(found.into_iter().flatten().collect())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn running(
+    observed: &std::collections::HashMap<String, Observed>,
+) -> std::collections::HashSet<String> {
+    let running = observed.values().filter(|o| o.running);
+    running.map(|o| o.id.clone()).collect()
+}

@@ -118,6 +118,9 @@ pub struct Agent<R> {
     /// Wakes the write-back loop early (a machine came to rest, the host is leaving).
     writeback_now: tokio::sync::Notify,
     leaving: AtomicBool,
+    /// An update waits for the host to go quiet: no write-back starts until it's in or gave up
+    /// (unless the host is leaving). With enough busy machines one always runs otherwise.
+    hold_writebacks: AtomicBool,
     http: reqwest::Client,
     /// The images the control plane asked to keep warm (`warm_loop` follows it).
     warm: watch::Sender<Wanted>,
@@ -213,6 +216,7 @@ impl<R: Runtime> Agent<R> {
             cancels: Mutex::default(),
             writeback_now: tokio::sync::Notify::new(),
             leaving: AtomicBool::new(false),
+            hold_writebacks: AtomicBool::new(false),
             http,
             warm: watch::Sender::new(Wanted::default()),
             gate: Arc::default(),
@@ -230,33 +234,47 @@ impl<R: Runtime> Agent<R> {
         }
     }
 
+    /// Whether the machine has volumes here that nobody serves: machined restarted, and hasn't
+    /// opened them again yet. The kernel holds the machine's reads and writes until then, so
+    /// whatever needs its disk (a checkpoint, a stop) waits as long: open them first.
+    async fn unserved(&self, id: &str) -> bool {
+        self.storage.replication()
+            && self.storage.disks(id).is_none()
+            && self.storage.exists(id).await
+    }
+
     /// Serves the volumes of every machine that has them here but isn't served (after
     /// machined restarted: the kernel held their I/O since), once its key came. Keys are in
-    /// memory only, so nothing here can open before they do.
+    /// memory only, so nothing here can open before they do. All at once: one machine that
+    /// something holds up never keeps the others' disks from them.
     pub async fn reopen(&self) {
         if !self.storage.replication() {
             return;
         }
         let machines = self.shared().store.machines().unwrap_or_default();
-        for m in machines {
-            let id = m.spec.id.as_str();
-            if matches!(m.record.state, MachineState::Moved)
-                || self.storage.disks(id).is_some()
-                || self.keys.get(id, m.spec.generation).is_none()
-                || self.shared().store.releasing(id).ok().flatten().is_some()
-                || !self.storage.exists(id).await
-            {
-                continue;
-            }
-            let lock = self.machine_lock(id);
-            let _guard = lock.lock().await;
-            if self.storage.disks(id).is_some() {
-                continue;
-            }
-            match self.open_disks(&m).await {
-                Ok(()) => info!(machine = id, "volumes served again"),
-                Err(e) => warn!(machine = id, error = %e.message, "serving the volumes again"),
-            }
+        futures_util::future::join_all(machines.iter().map(|m| self.reopen_one(&m.spec.id))).await;
+    }
+
+    async fn reopen_one(&self, id: &str) {
+        if !self.unserved(id).await {
+            return;
+        }
+        let lock = self.machine_lock(id);
+        let _guard = lock.lock().await;
+        // Read under the lock: a command before may have changed, opened or deleted it.
+        let Ok(Some(m)) = self.shared().store.machine(id) else {
+            return;
+        };
+        if matches!(m.record.state, MachineState::Moved)
+            || self.keys.get(id, m.spec.generation).is_none()
+            || self.shared().store.releasing(id).ok().flatten().is_some()
+            || !self.unserved(id).await
+        {
+            return;
+        }
+        match self.open_disks(&m).await {
+            Ok(()) => info!(machine = id, "volumes served again"),
+            Err(e) => warn!(machine = id, error = %e.message, "serving the volumes again"),
         }
     }
 

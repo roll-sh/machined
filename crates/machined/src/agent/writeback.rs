@@ -63,6 +63,11 @@ impl<R: Runtime> Agent<R> {
                 .for_each_concurrent(at_once, |m| {
                     let failures = &failures;
                     async move {
+                        if this.hold_writebacks.load(Ordering::SeqCst)
+                            && !this.leaving.load(Ordering::SeqCst)
+                        {
+                            return;
+                        }
                         let id = m.spec.id.clone();
                         match this.write_back(&m).await {
                             Ok(()) => {

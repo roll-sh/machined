@@ -697,15 +697,12 @@ impl Runtime for CloudHv {
                 },
             );
         }
+        let running = crate::runtime::running(&observed);
         let snapshots = self.opts.data_dir.join("checkpoints");
-        for entry in std::fs::read_dir(&snapshots)
-            .map_err(internal("listing snapshots"))?
-            .flatten()
-        {
-            if !snapshot::usable(&entry.path()) {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().into_owned();
+        let usable = crate::runtime::checkpoints(&snapshots, &running, snapshot::usable)
+            .await
+            .map_err(internal("listing snapshots"))?;
+        for id in usable {
             observed
                 .entry(id.clone())
                 .or_insert(Observed {
