@@ -21,6 +21,11 @@
       "busy": 0.83,
       "wait": 0.31,
       "runnable": 52
+    },
+    "swap": {
+      "total_bytes": 66571993088,
+      "free_bytes": 64424509440,
+      "swappiness": 60
     }
   },
   "machines": [
@@ -36,7 +41,13 @@
         "swap_bytes": 67108864,
         "throttled": true,
         "thrashing": true,
-        "from_guest": false
+        "from_guest": false,
+        "split": {
+          "data_bytes": 734003200,
+          "file_bytes": 199229440,
+          "locked_bytes": 0,
+          "swap_limit_bytes": 1073741824
+        }
       },
       "disk_used_bytes": 9663676416,
       "cpu": {

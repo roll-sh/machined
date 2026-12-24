@@ -1339,6 +1339,7 @@ impl Fleet {
                 .map(|(_, _, s)| SnapshotRef {
                     seq: s.seq,
                     root: s.root.clone(),
+                    machine: None,
                 });
             if let Some(newest) = newest {
                 return Ok(newest);
@@ -1375,6 +1376,7 @@ impl Fleet {
                 .map(|(_, _, s)| SnapshotRef {
                     seq: s.seq,
                     root: s.root.clone(),
+                    machine: None,
                 });
             if let Some(found) = found {
                 return Ok(found);

@@ -148,6 +148,7 @@ pub fn snapshot_ref(at: &RootAt) -> SnapshotRef {
             len: at.blob.len,
             id: at.blob.id.hex(),
         },
+        machine: None,
     }
 }
 
@@ -333,9 +334,10 @@ impl<M: Mount> Lazy<M> {
             None => {
                 let dir = self.fresh_dir(id, key).await?;
                 let disks = match &header.root {
-                    Some(r) => Disks::adopt(
+                    Some(r) => Disks::adopt_from(
                         self.store.clone(),
                         id,
+                        r.machine.as_deref().unwrap_or(id),
                         machine.spec.generation,
                         &key.domain,
                         key.chunks(),
@@ -502,13 +504,16 @@ impl<M: Mount> Storage for Lazy<M> {
     ) -> BoxFuture<'a, Result<Adopted>> {
         Box::pin(async move {
             let id = machine.spec.id.as_str();
+            // Another machine's, for a copy of it.
+            let of = at.machine.as_deref().unwrap_or(id);
             let at = root_at(at)?;
             let dir = self.fresh_dir(id, key).await?;
             let before = self.store.fetcher.stats();
             let started = Instant::now();
-            let disks = Disks::adopt(
+            let disks = Disks::adopt_from(
                 self.store.clone(),
                 id,
+                of,
                 machine.spec.generation,
                 &key.domain,
                 key.chunks(),

@@ -397,6 +397,7 @@ impl<R: Runtime> Agent<R> {
                 start_image: true,
                 update: self.config.update.is_some(),
                 own_users: true,
+                copies: true,
             },
             ..usage::facts(
                 &self.runtime.host().await,
@@ -829,6 +830,7 @@ impl<R: Runtime> Agent<R> {
                         thrashing,
                         killed: m.killed,
                         from_guest: m.from_guest,
+                        split: m.split,
                     }
                 });
                 let cpu_health = s
@@ -876,6 +878,7 @@ impl<R: Runtime> Agent<R> {
                 cache: self.storage.cache(),
                 draining: self.draining(),
                 cpu: host_cpu,
+                swap: host.swap,
             },
             machines,
             warm_images: Some(self.runtime.warm_images()),

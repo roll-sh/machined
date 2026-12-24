@@ -161,6 +161,7 @@ pub fn from(snapshot: &Snapshot) -> SnapshotRef {
     SnapshotRef {
         seq: snapshot.seq,
         root: snapshot.root.clone(),
+        machine: None,
     }
 }
 

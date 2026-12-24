@@ -434,6 +434,53 @@ async fn a_failed_upload_keeps_everything_dirty_and_out_of_the_cache() {
     assert!(h.store.cache().stats().blobs > 0);
 }
 
+/// Two copies of a machine start from its snapshot, share its chunks (nothing is uploaded again),
+/// and then each goes its own way: neither sees what the other, or the original, writes.
+#[tokio::test]
+async fn copies_of_a_machine_share_its_chunks_and_go_their_own_way() {
+    let bucket = Arc::new(Memory::new());
+    let k = key(1);
+    let a = host(&bucket, "a");
+    let d = a.create("m_1", "d_one", &k).await;
+    let bytes = pattern(3, 8 * MIB as usize);
+    d.volume("home").unwrap().write(0, &bytes).await.unwrap();
+    let at = a.write_back(&d).await;
+    let packs = bucket.packs().len();
+
+    let copy = async |id: &str, of: &str| {
+        let (k, dir) = (k.clone(), a.machine_dir(id));
+        Disks::adopt_from(a.store.clone(), id, of, 1, "d_one", k, &dir, at).await
+    };
+    // Only by the name of the machine it's of.
+    assert!(copy("m_2", "m_2").await.is_err());
+    let (two, three) = (
+        copy("m_2", "m_1").await.unwrap(),
+        copy("m_3", "m_1").await.unwrap(),
+    );
+    assert_eq!(read(&two, "home", 0, bytes.len()).await, bytes);
+    let own = pattern(9, MIB as usize);
+    two.volume("home").unwrap().write(0, &own).await.unwrap();
+    let after = a.write_back(&two).await;
+    assert!(after.seq > at.seq);
+    assert_eq!(bucket.packs().len(), packs + 1, "only what it wrote");
+    for other in [&d, &three] {
+        assert_eq!(read(other, "home", 0, bytes.len()).await, bytes);
+    }
+
+    // Its own snapshot is its own: another host wakes it from that, by its name.
+    let b = host(&bucket, "b");
+    let (k, dir) = (k.clone(), b.machine_dir("m_2"));
+    let woken = Disks::adopt(b.store.clone(), "m_2", 2, "d_one", k, &dir, after)
+        .await
+        .unwrap();
+    assert_eq!(read(&woken, "home", 0, own.len()).await, own);
+    let rest = own.len();
+    assert_eq!(
+        read(&woken, "home", rest as u64, bytes.len() - rest).await,
+        bytes[rest..]
+    );
+}
+
 #[tokio::test]
 async fn an_outage_of_object_storage_is_a_slow_disk_not_a_broken_one() {
     let bucket = Arc::new(Memory::new());

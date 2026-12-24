@@ -145,6 +145,10 @@ pub struct Features {
     /// older host would run it as its one user, so it's never sent one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_users: bool,
+    /// It prepares a machine from another one's snapshot ([`SnapshotRef::machine`]). An older
+    /// host refuses it as a corrupt one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copies: bool,
 }
 
 impl Features {
@@ -154,6 +158,7 @@ impl Features {
             start_image: true,
             update: true,
             own_users: true,
+            copies: true,
         }
     }
 
@@ -618,6 +623,10 @@ pub struct Snapshot {
 pub struct SnapshotRef {
     pub seq: u64,
     pub root: BlobAt,
+    /// The machine it's of, when that's another one of the account: the machine prepared starts
+    /// as a copy of it, and its own snapshots go on from there ([`Features::copies`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineId>,
 }
 
 /// Whether the control plane kept a snapshot.
@@ -1271,6 +1280,18 @@ pub struct HostUsage {
     /// the first report and from older hosts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu: Option<HostCpu>,
+    /// The host's swap, where shared machines' memory goes past their soft limit (`None` from
+    /// older hosts). A full or missing one leaves a machine at its limit stalled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<HostSwap>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostSwap {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    /// `vm.swappiness`: 0 never swaps a machine's data.
+    pub swappiness: u32,
 }
 
 /// The CPU machines run on, over one report's interval.
@@ -1398,6 +1419,23 @@ pub struct MemoryHealth {
     /// Said by the guest (a VM's init over vsock), not seen by the host.
     #[serde(default)]
     pub from_guest: bool,
+    /// What a shared machine's memory holds (`None` for a VM and from older hosts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<MemorySplit>,
+}
+
+/// What a shared machine's memory holds, as its cgroup counts it. Only `data_bytes` can run it
+/// out of memory: files are read again from its disk when their memory is needed.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemorySplit {
+    /// Its programs' own memory (and files in its `/tmp`, which are memory).
+    pub data_bytes: u64,
+    /// Files on its disks, cached.
+    pub file_bytes: u64,
+    /// Memory the kernel can't take back at all.
+    pub locked_bytes: u64,
+    /// The most it may swap: the least `memory.swap.max` of its cgroup and those above it.
+    pub swap_limit_bytes: u64,
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@
 
 use std::path::Path;
 
-use machined_proto::{Size, Tier};
+use machined_proto::{MemorySplit, Size, Tier};
 
 /// `memory.high` as a share of `memory.max`, in percent.
 pub const HIGH_PERCENT: u64 = 90;
@@ -127,6 +127,8 @@ pub struct Signals {
     pub killed: Option<String>,
     /// From a VM's guest, not seen by the host: untrusted.
     pub from_guest: bool,
+    /// What a shared machine's memory holds.
+    pub split: Option<MemorySplit>,
 }
 
 /// A process the OOM killer ended, as a guest named it: bounded, printable text.
@@ -164,7 +166,32 @@ pub fn signals(dir: &Path) -> Option<Signals> {
         full_avg10: full_avg10(&pressure).unwrap_or(0.0),
         killed: None,
         from_guest: false,
+        split: std::fs::read_to_string(dir.join("memory.stat"))
+            .ok()
+            .map(|stat| split(&stat, swap_limit(dir))),
     })
+}
+
+/// What a cgroup's memory holds, from its `memory.stat`. gVisor keeps a machine's data in a
+/// memfd, which the kernel counts as `shmem` inside `file`.
+pub fn split(stat: &str, swap_limit_bytes: u64) -> MemorySplit {
+    let of = |name| counter(stat, name).unwrap_or(0);
+    MemorySplit {
+        data_bytes: of("anon") + of("shmem"),
+        file_bytes: of("file").saturating_sub(of("shmem")),
+        locked_bytes: of("unevictable"),
+        swap_limit_bytes,
+    }
+}
+
+/// The most the cgroup at `dir` may swap: the least `memory.swap.max` from it to the root
+/// (whose directory has none). `u64::MAX` when nothing limits it.
+fn swap_limit(dir: &Path) -> u64 {
+    dir.ancestors()
+        .map_while(|d| std::fs::read_to_string(d.join("memory.swap.max")).ok())
+        .filter_map(|v| v.trim().parse().ok())
+        .min()
+        .unwrap_or(u64::MAX)
 }
 
 /// Whether the host has swap (`SwapTotal` above zero).
@@ -242,6 +269,16 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("memory.swap.current"), "134217728\n").unwrap();
+        std::fs::write(dir.path().join("memory.swap.max"), "0\n").unwrap();
+        let sandbox = dir.path().join("m_1");
+        std::fs::create_dir(&sandbox).unwrap();
+        std::fs::write(sandbox.join("memory.swap.max"), "1073741824\n").unwrap();
+        assert_eq!(swap_limit(&sandbox), 0, "the group above it allows none");
+        std::fs::write(
+            dir.path().join("memory.stat"),
+            "anon 10\nfile 500\nshmem 300\nfile_mapped 5\nunevictable 7\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.path().join("memory.pressure"),
             "some avg10=61.20 avg60=40.00 avg300=9.00 total=1\nfull avg10=55.35 avg60=38.10 avg300=8.40 total=1\n",
@@ -256,6 +293,12 @@ mod tests {
                 full_avg10: 55.35,
                 killed: None,
                 from_guest: false,
+                split: Some(MemorySplit {
+                    data_bytes: 310,
+                    file_bytes: 200,
+                    locked_bytes: 7,
+                    swap_limit_bytes: 0,
+                }),
             })
         );
         let t = shared(size(1, 128), true);

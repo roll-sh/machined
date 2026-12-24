@@ -572,6 +572,7 @@ impl Runtime for Fake {
             disk_free_bytes: self.lock().disk_free.unwrap_or(400 << 30),
             disk_quota_enforced: false,
             cpu,
+            swap: None,
         }
     }
 

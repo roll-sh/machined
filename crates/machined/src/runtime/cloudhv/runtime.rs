@@ -747,6 +747,7 @@ impl Runtime for CloudHv {
                         .map_or(0.0, |s| s.full_avg10),
                         killed: r.killed.as_deref().map(crate::memory::killed_text),
                         from_guest: true,
+                        split: None,
                     });
                 let cpu = crate::cpu::cgroup(&crate::memory::cgroup_dir(&layout::cgroup(&o.id)));
                 Some(SandboxUsage {

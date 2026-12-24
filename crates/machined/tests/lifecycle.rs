@@ -235,6 +235,7 @@ async fn usage_says_when_a_machine_is_throttled_swapping_or_thrashing() {
         full_avg10,
         killed: None,
         from_guest: false,
+        split: None,
     };
     host.runtime.set_signals("m_a", signals(5, 0.0));
     let health = loop {
@@ -257,6 +258,7 @@ async fn usage_says_when_a_machine_is_throttled_swapping_or_thrashing() {
             thrashing: false,
             killed: None,
             from_guest: false,
+            split: None,
         }
     );
     // No new time at its soft limit since the last report: not throttled now.

@@ -120,7 +120,11 @@ user: each one is a machine running `roll agent up`.
     boot, swap in use, `throttled` (went over `memory.high` since the last report),
     `thrashing` (its cgroup's PSI `memory.pressure` `full avg10` at 20 % or more for 60 s:
     stuck on memory, so its owner hears it and can be offered more), and the last process
-    killed. A VM's come from its guest (`from_guest`), its stall from the VMM's cgroup.
+    killed. A VM's come from its guest (`from_guest`), its stall from the VMM's cgroup. A shared
+    machine's says what its memory holds (`split`: its programs' data, its disks' files, what
+    can't be taken back, and the most it may swap), and the host's report its swap (`swap`:
+    total, free, `vm.swappiness`), so a machine stalled with nothing swapped can be explained
+    without a login on the host.
   - **Guest reports are untrusted.** `machined-init` sends one JSON line every 10 s (and on
     exit) over vsock to port 1024 (`--vsock cid=3`, the host's unix socket
     `<vm>/vsock.sock_1024`). machined reads at most 512 bytes per connection, one at a time,
@@ -201,6 +205,10 @@ user: each one is a machine running `roll agent up`.
   output. The process runs as uid 1000 with no capabilities, `noNewPrivileges`, cgroup limits
   from its size (`memory.max`, a CPU quota of `vcpus`, a pids cap) at `/machined/<id>`, and
   the home disk bind-mounted at `spec.home`.
+- **A copy of another machine** (a prepare whose `from.machine` names it; `facts.features.copies`):
+  the new machine adopts the other's snapshot under its own name, reading the same chunks, and
+  goes on with its own snapshots. The other machine is never touched. Both must be in one
+  account's chunk domain.
 - **An image that switches users itself** (`spec.own_users`, the uid of the user it drops to;
   `facts.features.own_users` says the host can): its process starts as root holding only
   `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL`, still with `noNewPrivileges`, and that uid owns the

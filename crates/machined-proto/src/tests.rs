@@ -264,6 +264,11 @@ fn the_wire_matches_the_fixtures() {
                     wait: 0.31,
                     runnable: 52,
                 }),
+                swap: Some(HostSwap {
+                    total_bytes: 62 << 30,
+                    free_bytes: 60 << 30,
+                    swappiness: 60,
+                }),
             },
             machines: vec![MachineUsage {
                 id: "m_0123456789abcdefghijklmnop".into(),
@@ -279,6 +284,12 @@ fn the_wire_matches_the_fixtures() {
                     thrashing: true,
                     killed: None,
                     from_guest: false,
+                    split: Some(MemorySplit {
+                        data_bytes: 700 << 20,
+                        file_bytes: 190 << 20,
+                        locked_bytes: 0,
+                        swap_limit_bytes: 1 << 30,
+                    }),
                 }),
                 disk_used_bytes: Some(9 << 30),
                 cpu: Some(CpuHealth {
@@ -374,6 +385,7 @@ fn the_wire_matches_the_fixtures() {
                 from: Some(SnapshotRef {
                     seq: 43,
                     root: root.clone(),
+                    machine: None,
                 }),
                 incoming_move: None,
                 arrive: Arrival::Sleeping,
@@ -393,9 +405,27 @@ fn the_wire_matches_the_fixtures() {
                 from: Some(SnapshotRef {
                     seq: 43,
                     root: root.clone(),
+                    machine: None,
                 }),
                 incoming_move: None,
                 arrive: Arrival::Sleeping,
+                run: true,
+            },
+        }),
+    );
+    check(
+        "command_prepare_copy",
+        ServerMessage::Command(Command {
+            id: "c_13".into(),
+            kind: CommandKind::Prepare {
+                spec: Box::new(spec()),
+                from: Some(SnapshotRef {
+                    seq: 43,
+                    root: root.clone(),
+                    machine: Some("m_abcdefghijklmnop0123456789".into()),
+                }),
+                incoming_move: None,
+                arrive: Arrival::Stopped,
                 run: true,
             },
         }),

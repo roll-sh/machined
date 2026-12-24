@@ -57,6 +57,8 @@ pub struct HostStats {
     pub disk_quota_enforced: bool,
     /// The CPU machines run on, when the host can tell.
     pub cpu: Option<crate::cpu::HostCounters>,
+    /// Its swap, when the host can tell.
+    pub swap: Option<machined_proto::HostSwap>,
 }
 
 /// A runtime failure. The message is for people and never carries an env value.

@@ -354,12 +354,29 @@ impl Disks {
         dir: &Path,
         at: RootAt,
     ) -> Result<Disks> {
+        Disks::adopt_from(store, machine, machine, generation, domain, key, dir, at).await
+    }
+
+    /// [`Disks::adopt`] of a snapshot that's `of` another machine of the domain: `machine` starts
+    /// as a copy of it, sharing every chunk until one of them writes, and its own snapshots go on
+    /// from there under its own name. The other machine is never touched.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn adopt_from(
+        store: Arc<Store>,
+        machine: &str,
+        of: &str,
+        generation: u64,
+        domain: &str,
+        key: Arc<DomainKey>,
+        dir: &Path,
+        at: RootAt,
+    ) -> Result<Disks> {
         std::fs::create_dir_all(dir)?;
         let ctx = Disks::ctx(&store, machine, domain, key.clone())?;
         let (root, bases) = load(&ctx, &at).await?;
-        if root.machine != machine {
+        if root.machine != of {
             return Err(Error::Corrupt(format!(
-                "snapshot {} is {}'s, not {machine}'s",
+                "snapshot {} is {}'s, not {of}'s",
                 at.seq, root.machine
             )));
         }

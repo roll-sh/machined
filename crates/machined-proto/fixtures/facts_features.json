@@ -18,6 +18,7 @@
   "features": {
     "start_image": true,
     "update": true,
-    "own_users": true
+    "own_users": true,
+    "copies": true
   }
 }

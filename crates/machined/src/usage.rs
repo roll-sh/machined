@@ -67,6 +67,7 @@ pub fn enroll_facts() -> HostFacts {
         disk_free_bytes: 0,
         disk_quota_enforced: false,
         cpu: None,
+        swap: None,
     };
     facts(&host, RuntimeKind::Gvisor, vec![], &MoveFacts::default())
 }
@@ -112,6 +113,14 @@ pub fn read_host(data_dir: &Path) -> HostStats {
         disk_free_bytes,
         disk_quota_enforced: crate::disk::project_quotas(data_dir).is_some(),
         cpu: crate::cpu::host(cpus()),
+        swap: Some(machined_proto::HostSwap {
+            total_bytes: meminfo_kib(&meminfo, "SwapTotal") * 1024,
+            free_bytes: meminfo_kib(&meminfo, "SwapFree") * 1024,
+            swappiness: std::fs::read_to_string("/proc/sys/vm/swappiness")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0),
+        }),
     }
 }
 
