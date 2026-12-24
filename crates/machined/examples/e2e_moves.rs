@@ -827,6 +827,20 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
         for (_, stream) in &machines {
             stream.mark();
         }
+        // The update from a build that still exits: every machine sleeps through it.
+        let asleep = n == 0 && std::env::var("E2E_UPGRADE_ASLEEP").is_ok_and(|v| v == "1");
+        let paused = Instant::now();
+        if asleep {
+            for (machine, _) in &machines {
+                let slept = fleet.hosts[0]
+                    .command(CommandKind::Sleep {
+                        machine: machine.id.clone(),
+                    })
+                    .await?
+                    .ok_or("sleep: no record")?;
+                fleet.resting(machine, slept.seq, 0).await?;
+            }
+        }
         let sent = Instant::now();
         fleet.hosts[0].send(&ServerMessage::Update(Update {
             id: format!("u_{n}"),
@@ -843,8 +857,22 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
         for (machine, stream) in &mut machines {
             machine.since = Instant::now();
             fleet.send_keys(0, key_of(machine));
+            let gap = if asleep {
+                let woke = fleet.hosts[0]
+                    .command(CommandKind::Wake {
+                        machine: machine.id.clone(),
+                    })
+                    .await?
+                    .ok_or("wake: no record")?;
+                if woke.state != MachineState::Running {
+                    return Err(format!("{} woke {:?}", machine.id, woke.state));
+                }
+                *stream = Stream::open(machine.addr).await?;
+                paused.elapsed()
+            } else {
+                stream.after_move().await?
+            };
             let wrote = writes(machine.addr, 0).await?;
-            let gap = stream.after_move().await?;
             // It goes on writing (and reading back) on the new machined, which writes it back.
             let after = writes(machine.addr, wrote + 5).await?;
             let kept = fleet.newest(machine).await?;

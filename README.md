@@ -547,7 +547,8 @@ build in Docker without `.git` sets `MACHINED_GIT_REV`.
 `scripts/e2e-moves.sh` with `E2E_UPGRADE_FROM=<revision>` updates a host back and forth under
 gVisor sandboxes that write and read back all the time. Not verified: an update with VMs running,
 and one on a real host. The first update *from* a revision that still exits (up to `fcc8f56`)
-goes the old way: put the host's machines to sleep first.
+goes the old way: put the host's machines to sleep first (`E2E_UPGRADE_ASLEEP=1` rehearses that:
+they wake with their processes and files as they were).
 
 ## Running it
 
