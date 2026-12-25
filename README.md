@@ -31,6 +31,8 @@ user: each one is a machine running `roll agent up`.
   - `link.rs` (the WebSocket, 1 MiB frames, jittered backoff), `enroll.rs`;
   - `store.rs` (SQLite: machines with their spec and env, `seq`, command replies);
   - `agent/` (commands, startup reconcile, exits, memory pressure, usage);
+  - `drives.rs` (the host's own drives in the log, once a minute: how long writes and flushes
+    take, their temperature, and a warning for a slow one)
   - `memory.rs` (each machine's cgroup tuning: `memory.high`, swap, `cpu.weight`, `cpu.max`,
     and the memory signals it reads back);
   - `runtime/` (`fake.rs` for tests, both tiers; `tiered.rs`, which sends each machine to its

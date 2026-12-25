@@ -182,6 +182,10 @@ to record) is written back:
 4. **Settle.** The root becomes the base (written to the host's disk first), and chunks not
    written since become clean: their bytes leave the machine's directory and stay in the cache.
 
+A running machine then rests four times as long as that took, a minute at most
+(`writeback.rs`, `REST`): nothing on a host with time to spare, where it's over within a second, and
+on a full one the CPUs and drives go to the machines first.
+
 A crash or a refusal at any step leaves the chunks dirty for the next round
 (`tests/store.rs`, `a_crash_at_any_write_back_step_loses_nothing_acknowledged`). A refusal
 naming packs that are gone (collected while the snapshot was taken) makes the host forget them
@@ -189,7 +193,8 @@ and write those chunks again.
 
 **What "acknowledged" means.** A write the guest flushed is on the host's mirrored NVMe (the
 volume's data file and its durable map are synced before the flush is answered). It's in
-object storage within seconds: one write-back interval plus the upload. A host lost whole,
+object storage within seconds: one write-back interval plus the upload (on a full host up to a
+minute more, its rest). A host lost whole,
 both disks at once, loses what was flushed in that window; a machined crash, a reboot or one
 disk loses nothing. Making a guest's `fsync` wait for object storage would close the window at
 the cost of every `fsync` taking a round trip to R2 (tens to hundreds of milliseconds): not

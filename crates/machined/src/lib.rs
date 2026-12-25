@@ -6,6 +6,8 @@ pub mod child;
 pub mod config;
 pub mod cpu;
 pub mod disk;
+#[cfg(target_os = "linux")]
+pub mod drives;
 pub mod enroll;
 pub mod files;
 pub mod gateway;

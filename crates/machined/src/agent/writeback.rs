@@ -35,6 +35,12 @@ use crate::store::{Kept, Stored};
 const AT_ONCE: usize = 8;
 /// One that has gone on for longer than this doesn't count among them any more.
 const LONG: Duration = Duration::from_secs(120);
+/// How long a running machine rests after a write-back, in how long that took. A host with time to
+/// spare is done in a moment and keeps to its interval; on a full one, sealing every build's
+/// files every few seconds took the CPUs and drives from the machines themselves.
+const REST: u32 = 4;
+/// The longest such a rest: what a host lost whole may cost a machine that keeps writing.
+const REST_CAP: Duration = Duration::from_secs(60);
 /// How long an update of machined waits for an upload under way before the upload is given up.
 const UPDATE_GRACE: Duration = Duration::from_secs(20);
 /// Backoff for a machine whose write-back failed.
@@ -56,7 +62,8 @@ impl<R: Runtime> Agent<R> {
         // disk that doesn't answer) never holds up the others' snapshots.
         let mut running: tokio::task::JoinSet<String> = tokio::task::JoinSet::new();
         let mut since: HashMap<String, Instant> = HashMap::new();
-        let mut ended: HashMap<String, Instant> = HashMap::new();
+        // When each last ended, and how long its machine rests from then.
+        let mut ended: HashMap<String, (Instant, Duration)> = HashMap::new();
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -69,8 +76,8 @@ impl<R: Runtime> Agent<R> {
                 // One ended: another machine that's due may take its place now.
                 Some(done) = running.join_next(), if !running.is_empty() => match done {
                     Ok(id) => {
-                        since.remove(&id);
-                        ended.insert(id, Instant::now());
+                        let took = since.remove(&id).map_or(Duration::ZERO, |at| at.elapsed());
+                        ended.insert(id, (Instant::now(), (took * REST).min(REST_CAP)));
                         round = false;
                     }
                     Err(e) => return Err(e.into()),
@@ -80,15 +87,17 @@ impl<R: Runtime> Agent<R> {
             if self.hold_writebacks.load(Ordering::SeqCst) && !leaving {
                 continue;
             }
-            ended.retain(|_, at| at.elapsed() < every);
+            ended.retain(|_, (at, rest)| at.elapsed() < every.max(*rest));
             for m in self.due(&failures, leaving)? {
                 let taken = since.values().filter(|at| at.elapsed() < LONG).count();
                 if !leaving && taken >= AT_ONCE {
                     break;
                 }
-                let just = ended
-                    .get(&m.spec.id)
-                    .is_some_and(|at| !round && at.elapsed() < every);
+                // One that came to rest is waited for (its host lets go of it then).
+                let rests = !leaving && !resting(m.record.state);
+                let just = ended.get(&m.spec.id).is_some_and(|(at, rest)| {
+                    (!round && at.elapsed() < every) || (rests && at.elapsed() < *rest)
+                });
                 if just || since.contains_key(&m.spec.id) {
                     continue;
                 }

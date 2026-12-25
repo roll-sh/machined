@@ -562,6 +562,7 @@ async fn real(
     use machined::Parts;
     use machined::storage::Storage;
 
+    tokio::spawn(machined::drives::watch());
     let overlay_bytes = args.overlay_mb << 20;
     // The data dir holds images, the chunk cache and (without lazy volumes) every disk; the
     // state dir machines' env, their output and the move listener's key. Machines' own
