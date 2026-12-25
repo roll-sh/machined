@@ -7,10 +7,10 @@
 //! (never the pool machines' disks are on), asks machined nothing, keeps its memory locked, and
 //! sends logs from a thread of its own that may get stuck alone.
 //!
-//! What it never does: act on machined stopped by an operator, on a network that's down (a
-//! machined that serves its machines' disks is only started again while the control plane
-//! answers, since their keys come from there), or start the server again soon after it started,
-//! or twice within an hour.
+//! What it never does: act on machined stopped by an operator, or on one that still serves its
+//! machines' disks, whatever else of it stands still (that's written down: their machines work,
+//! and starting it again would stop them), or start the server again soon after it started, or
+//! twice within an hour.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -100,10 +100,20 @@ pub fn still(look: &Look) -> Option<&'static str> {
     }
 }
 
+/// Whether machined serves its machines' disks, as far as its pulse says.
+fn serves(look: &Look) -> bool {
+    look.reading.is_some_and(|r| {
+        look.uptime.saturating_sub(r.at_ms) <= PULSE_STILL && r.io.is_some_and(|ms| ms <= IO_STILL)
+    })
+}
+
 pub fn judge(look: &Look) -> Verdict {
     let Some(why) = still(look) else {
         return Verdict::Moves;
     };
+    if serves(look) {
+        return Verdict::Still(why);
+    }
     let Some(since) = look.still_since else {
         return Verdict::Still(why);
     };
@@ -266,14 +276,6 @@ mod linux {
                 }
                 Verdict::Restart(why) => {
                     let Some(r) = reading else { continue };
-                    // Its machines' disks need their keys again, which only the control plane
-                    // has: while they're served, better a machined that reports nothing.
-                    let serves = r.io.is_some_and(|ms| ms <= IO_STILL)
-                        && look.uptime.saturating_sub(r.at_ms) <= PULSE_STILL;
-                    if serves && !reachable(&opts.control_plane) {
-                        warn!("{why}; the control plane doesn't answer either, so machined stays");
-                        continue;
-                    }
                     error!("{why}: starting machined again");
                     did.restarted = Some(look.now);
                     save(&did);
@@ -310,28 +312,6 @@ mod linux {
     fn is_machined(pid: u32) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/comm"))
             .is_ok_and(|name| name.trim() == "machined")
-    }
-
-    fn reachable(control_plane: &str) -> bool {
-        use std::net::{TcpStream, ToSocketAddrs};
-        let Ok(url) = crate::enroll::base_url(control_plane) else {
-            return false;
-        };
-        let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
-            return false;
-        };
-        let host = host.trim_matches(['[', ']']).to_string();
-        // The lookup has no time limit of its own.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let ok = (host.as_str(), port)
-                .to_socket_addrs()
-                .into_iter()
-                .flatten()
-                .any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok());
-            let _ = tx.send(ok);
-        });
-        rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false)
     }
 
     /// Writes down what everything waits on, to the journal (which is on the root disk).
@@ -617,6 +597,21 @@ mod tests {
             with(|l, r| r.at_ms = l.uptime - 2 * MIN),
             with(|_, r| (r.up_ms, r.main) = (16 * MIN, None)),
         ] {
+            assert!(matches!(judge(&look), Verdict::Still(_)), "{look:?}");
+        }
+    }
+
+    #[test]
+    fn a_machined_that_serves_disks_is_never_ended() {
+        for mut look in [
+            with(|_, r| r.main = Some(30 * MIN)),
+            with(|_, r| r.usage = Some(30 * MIN)),
+            with(|_, r| r.disk = Some(30 * MIN)),
+            with(|_, r| (r.up_ms, r.main) = (60 * MIN, None)),
+        ] {
+            look.still_since = Some(look.now - 30 * MIN);
+            assert!(matches!(judge(&look), Verdict::Still(_)), "{look:?}");
+            look.did.restarted = Some(look.now - 10 * MIN);
             assert!(matches!(judge(&look), Verdict::Still(_)), "{look:?}");
         }
     }

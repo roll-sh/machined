@@ -272,7 +272,8 @@ user: each one is a machine running `roll agent up`.
   touches a pulse file only while its own work gets done (`pulse.rs`). When it stops, the guard
   logs what every thread waits on and what the kernel says is stuck, and ends machined, which
   starts again under machines that go on running. Only a server that a new machined doesn't bring
-  back is rebooted, at most once an hour (`--no-reboot` never). The guard also sends the server's
+  back is rebooted, at most once an hour (`--no-reboot` never). A machined that still serves its
+  machines' disks is never ended: what else of it stands still is only written down. The guard also sends the server's
   journal to the control plane, from where it left off, so what happened on a server that hung is
   read there.
 - **Slots.** Each machine holds a slot (2–65533, stored): its address is 10.200.x.y from it, its
