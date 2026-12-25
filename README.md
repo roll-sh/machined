@@ -143,6 +143,10 @@ user: each one is a machine running `roll agent up`.
   - A stopped or failed machine takes any valid size (smaller too) at its next start; a
     sleeping one is `invalid_state` (its checkpoint has its old memory). The same size is a
     no-op. The record's `size` is the new one.
+- **A machine's disk grows while it runs** (`resize` with `disk_gb`; `facts.features.resize_disk`,
+  lazy volumes only; docs/lazy.md, "Growing"): the volume, its device and its filesystem in turn,
+  with nothing in the machine paused. A VM's guest grows its own filesystem within three seconds.
+  It never shrinks (`invalid_state`). A stopped machine's grows before its next boot.
 - **A machine can boot another image and keep its disks** (`start` with `image`,
   `agent/commands.rs`): the image (pinned by digest, else `invalid_spec`) is pulled first, and a
   VM's root disk built (`prepare_boot`), so a pull that fails leaves the machine as it was. Then
@@ -158,7 +162,8 @@ user: each one is a machine running `roll agent up`.
     (`features.start_image`); the control plane never sends it to one that doesn't.
 - **A full disk is a warning first, never a dead host** (the control plane decides; machined
   measures):
-  - **Each machine's disk**: about once a minute (`--disk-every-secs`, 60) usage carries each
+  - **Each machine's disk**: about once a minute (`--disk-every-secs`, 60), and in every report
+    (10 s) while it runs low, so that it's given more in time (`disk_runs_low`), usage carries each
     running machine's `disk_used_bytes`, as the machine sees its disk against `disk_gb`: a
     shared machine's ZFS `referenced` (what its `refquota` counts, never its snapshots), a VM's
     zvol's `logicalreferenced` (what its guest wrote and didn't discard, before compression),
@@ -263,6 +268,13 @@ user: each one is a machine running `roll agent up`.
     --iptables=false`: containers on the default network get only `lo`; `--network host` works.
     (Checked by booting the kernel and `machined-init` with `docker:27-dind` as the image under
     QEMU.) A kernel of our own would lift this ("Next").
+- **A guard watches machined** (`machined guard`, `machined-guard.service`, `guard.rs`): machined
+  touches a pulse file only while its own work gets done (`pulse.rs`). When it stops, the guard
+  logs what every thread waits on and what the kernel says is stuck, and ends machined, which
+  starts again under machines that go on running. Only a server that a new machined doesn't bring
+  back is rebooted, at most once an hour (`--no-reboot` never). The guard also sends the server's
+  journal to the control plane, from where it left off, so what happened on a server that hung is
+  read there.
 - **Slots.** Each machine holds a slot (2–65533, stored): its address is 10.200.x.y from it, its
   port on the bridge is a veth `mh<slot>` (shared) or a TAP `mt<slot>` (vm, MAC
   `52:54:0a:c8:<slot>`), and its XFS quota project is 100000 + slot.

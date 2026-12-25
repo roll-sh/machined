@@ -12,7 +12,7 @@
 //! `E2E_QUIET_MOVES` quiet ones (3), `E2E_RELEASED_WAKES` released wakes (6; `E2E_RELEASED_ONLY`
 //! runs only those). `E2E_CPU=1` runs only the CPU contention row ([`cpu_row`]).
 //! `E2E_UPGRADES=<version>=<bundle>,…` runs only machined's updates under running machines
-//! ([`upgrades`]), one after the other.
+//! ([`upgrades`]), one after the other. `E2E_GROW=1` runs only a disk that grows ([`growing`]).
 //!
 //! Then a quiet machine is slept, released and woken again `E2E_RELEASED_WAKES` times, by one
 //! `prepare {run: true}` each, alternately on the host it was released from (which takes back the
@@ -61,6 +61,7 @@ const STREAM_PORT: u16 = 9000;
 const BOOTS_PORT: u16 = 9001;
 const ECHO_PORT: u16 = 9002;
 const LOG_PORT: u16 = 9003;
+const CHECK_PORT: u16 = 9004;
 
 /// A busy machine: a spinning CPU, its boots on 9001, and a counter streamed on 9000 (one
 /// connection, one line every 50 ms).
@@ -79,6 +80,18 @@ const WRITER: &str = "echo boot >> \"$HOME/boots\"; \
       >> \"$HOME/log\"; done) & \
     nc -lk -p 9001 -e cat \"$HOME/boots\" & \
     nc -lk -p 9003 -e cat \"$HOME/log\" & \
+    exec nc -lk -p 9000 -e sh -c 'i=0; while :; do i=$((i+1)); echo $i || exit; sleep 0.05; done'";
+/// A machine that fills its disk: 44 files of 32 MiB, one about every two seconds, each synced and
+/// summed (`ok <n>` or `bad <n>` in `$HOME/log`, read on 9003). On 9004: how many of them don't
+/// read back as they were written, then `df` of its home. Its boots on 9001, the counter on 9000.
+const GROWER: &str = "echo boot >> \"$HOME/boots\"; \
+    (cd \"$HOME\"; n=0; while [ $n -lt 44 ]; do n=$((n+1)); \
+      if head -c 33554432 /dev/urandom > \"g$n\" && sync && sha256sum \"g$n\" >> sums; \
+        then echo \"ok $n\"; else echo \"bad $n\"; fi >> log; sleep 2; done) & \
+    nc -lk -p 9001 -e cat \"$HOME/boots\" & \
+    nc -lk -p 9003 -e cat \"$HOME/log\" & \
+    nc -lk -p 9004 -e sh -c 'cd \"$HOME\"; sha256sum -c sums 2>/dev/null | grep -vc OK; \
+      df -k . | tail -n 1' & \
     exec nc -lk -p 9000 -e sh -c 'i=0; while :; do i=$((i+1)); echo $i || exit; sleep 0.05; done'";
 /// A quiet machine: its boots on 9001 and an echo server on 9002; nothing runs between requests.
 const QUIET: &str = "echo boot >> \"$HOME/boots\"; \
@@ -118,6 +131,25 @@ async fn main() {
             }
         };
         if failed {
+            println!("e2e-moves: control plane: FAIL");
+            std::process::exit(1);
+        }
+        println!("e2e-moves: control plane: PASS");
+        return;
+    }
+    if std::env::var("E2E_GROW").is_ok_and(|v| v == "1") {
+        let mut failed = false;
+        for (tier, addr) in [(Tier::Shared, 30), (Tier::Vm, 31)] {
+            if tier == Tier::Vm && with_vm != "yes" {
+                println!("e2e-moves: a growing VM: SKIPPED (no KVM here)");
+                continue;
+            }
+            if let Err(e) = growing(&fleet, image, tier, Ipv4Addr::new(10, 64, 0, addr)).await {
+                println!("e2e-moves: FAIL: growing ({tier:?}): {e}");
+                failed = true;
+            }
+        }
+        if failed || fleet.leaked() {
             println!("e2e-moves: control plane: FAIL");
             std::process::exit(1);
         }
@@ -898,6 +930,91 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
     Ok(())
 }
 
+/// A machine writes 1.4 GB to a disk of 1 GB. This control plane gives it one more whenever a
+/// report says it runs low, as the real one does, and nothing it writes may fail, nor its stream
+/// stop. Then it's moved, and its files must read back on the other host, on a disk as large.
+async fn growing(fleet: &Fleet, image: &str, tier: Tier, addr: Ipv4Addr) -> Result<(), String> {
+    let id = format!("m_e2egrow{}", addr.octets()[3]);
+    let mut machine = fleet.create(&id, tier, GROWER, image, addr).await?;
+    let stream = Stream::open(addr).await?;
+    stream.mark();
+    let mut seen = fleet.shared.usage.lock().unwrap().len();
+    let until = Instant::now() + Duration::from_secs(400);
+    let mut wrote = 0;
+    while wrote < 44 {
+        if Instant::now() > until {
+            return Err(format!("only {wrote} files in 400 s"));
+        }
+        let (now, _, usage) = next_report(fleet, 0, seen).await;
+        seen = now;
+        let of = usage.machines.iter().find(|m| m.id == id);
+        if let Some(used) = of.and_then(|m| m.disk_used_bytes)
+            && disk_runs_low(used, machine.disk_gb)
+        {
+            let asked = Instant::now();
+            let record = fleet.hosts[0]
+                .command(CommandKind::Resize {
+                    machine: id.clone(),
+                    memory_mb: 256,
+                    disk_gb: Some(machine.disk_gb + 1),
+                })
+                .await?
+                .ok_or("resize: no record")?;
+            machine.disk_gb += 1;
+            if record.size.disk_gb != machine.disk_gb {
+                return Err(format!("its record says {} GB", record.size.disk_gb));
+            }
+            println!(
+                "e2e-moves: {tier:?}: {} MB used: {} GB in {} ms",
+                used >> 20,
+                machine.disk_gb,
+                asked.elapsed().as_millis()
+            );
+        }
+        // Reading its log checks every file so far was written.
+        wrote = writes(addr, 0).await?;
+    }
+    if machine.disk_gb < 2 {
+        return Err("it never ran low".into());
+    }
+    let gap = stream.after_move().await?;
+    let there = |disk_gb: u32| async move {
+        let mut conn = connect(addr, CHECK_PORT).await?;
+        let mut out = String::new();
+        let read = conn.read_to_string(&mut out);
+        match tokio::time::timeout(Duration::from_secs(120), read).await {
+            Ok(Ok(_)) => {}
+            other => return Err(format!("checking its files: {other:?}")),
+        }
+        let kb = out
+            .lines()
+            .nth(1)
+            .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok());
+        // ext4 keeps a little for itself.
+        let size = kb.unwrap_or(0) as f64 / f64::from(disk_gb << 20);
+        if out.lines().next() != Some("0") || !(0.9..=1.0).contains(&size) {
+            return Err(format!("on {disk_gb} GB it says {out:?}"));
+        }
+        Ok(())
+    };
+    there(machine.disk_gb).await?;
+    stream.mark();
+    let report = fleet.move_once(&mut machine, 60).await?;
+    stream.after_move().await?;
+    there(machine.disk_gb).await?;
+    if boots(addr).await? != 1 {
+        return Err("it booted again".into());
+    }
+    println!(
+        "e2e-moves: growing ({tier:?}): {wrote} files written and read back, on {} GB; longest gap \
+         in its stream while it grew {} ms; moved in {} ms",
+        machine.disk_gb,
+        gap.as_millis(),
+        report.pause_ms
+    );
+    fleet.delete(&machine).await
+}
+
 fn key_of(machine: &Placed) -> MachineKey {
     key(&machine.id, machine.generation)
 }
@@ -1283,6 +1400,7 @@ struct Placed {
     id: String,
     tier: Tier,
     vcpus: u32,
+    disk_gb: u32,
     command: String,
     image: String,
     addr: Ipv4Addr,
@@ -1300,7 +1418,7 @@ impl Placed {
             size: Size {
                 vcpus: self.vcpus,
                 memory_mb: 256,
-                disk_gb: 1,
+                disk_gb: self.disk_gb,
             },
             tier: self.tier,
             env: Env::default(),
@@ -1474,6 +1592,7 @@ impl Fleet {
             id: id.into(),
             tier,
             vcpus,
+            disk_gb: 1,
             command: command.into(),
             image: image.into(),
             addr,

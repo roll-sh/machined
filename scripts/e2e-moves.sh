@@ -25,6 +25,7 @@
 # cpu.max, which machined reads as the host's cores), a machine is crowded by busy neighbours, and
 # the run measures load → `starved` → moves → relief (e2e_moves.rs, `cpu_row`).
 # E2E_STARVE_AFTER (30) is machined's --starve-after-secs.
+# E2E_GROW=1 runs only a disk that grows under its machine, then moves (e2e_moves.rs, `growing`).
 # E2E_UPGRADE_FROM=<revision> runs only machined's updates under running machines (e2e_moves.rs,
 # `upgrades`): host a starts as that revision's build and is updated to this tree's, then to this
 # tree's again five times, with E2E_UPGRADE_MACHINES (1) machines writing all the time.
@@ -90,7 +91,7 @@ DOCKERFILE
     -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
     -e IMAGE="$IMAGE" -e GARCH="$garch" -e WITH_VM="$with_vm" -e WITH_ZFS="$with_zfs" \
     -e E2E_MOVES -e E2E_QUIET_MOVES -e E2E_RELEASED_WAKES -e E2E_RELEASED_ONLY -e E2E_RELEASED_RUN \
-    -e E2E_CPU -e E2E_STARVE_AFTER -e E2E_UPGRADE_MACHINES -e E2E_UPGRADE_SKIP_OLD -e E2E_UPGRADE_ASLEEP \
+    -e E2E_CPU -e E2E_GROW -e E2E_STARVE_AFTER -e E2E_UPGRADE_MACHINES -e E2E_UPGRADE_SKIP_OLD -e E2E_UPGRADE_ASLEEP \
     -w /src machined-e2e-moves bash scripts/e2e-moves.sh inside
   exit
 fi

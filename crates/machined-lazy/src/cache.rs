@@ -770,6 +770,7 @@ mod tests {
         let blob = |n: u8| at(n, 1000);
         let entry = 1000 + HEADER as u64;
         let cache = Cache::open(dir.path(), 10 * entry, 10 * entry).unwrap();
+        cache.wait_taken_in();
         for n in 1..=4 {
             cache.put("d_a", &blob(n), &vec![n; 1000]).unwrap();
         }
@@ -797,6 +798,7 @@ mod tests {
         let blob = |n: u8| at(n, 1000);
         let entry = 1000 + HEADER as u64;
         let cache = Cache::open(dir.path(), u64::MAX, u64::MAX).unwrap();
+        cache.wait_taken_in();
         for n in 1..=3 {
             cache.put("d_a", &blob(n), &vec![n; 1000]).unwrap();
         }

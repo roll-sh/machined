@@ -187,6 +187,22 @@ per million at the time of writing) that's about $2.33 a month for a machine tha
 writing, and nothing for one that doesn't write. `--writeback-secs` trades that against the
 window above.
 
+## Growing (`Disks::grow`, `nbd::linux::resize`, `Storage::grow`)
+
+An index page always holds 1,024 entries, so a larger volume is more pages of nothing: no chunk
+moves and no page changes. In order, each step done again harmlessly after a crash:
+
+1. The volume's size and page count, and `state.json` with them. The next flush writes a root of
+   the new size; an older root is padded when it's opened.
+2. The device: `NBD_CMD_RECONFIGURE` with the new size. Reads and writes in flight aren't
+   touched.
+3. The filesystem: `resize2fs` on the mounted ext4 of a shared machine. A VM's disk is given to
+   its VMM (`vm.resize-disk`), and the guest's own init sees the larger device and grows its
+   filesystem (`EXT4_IOC_RESIZE_FS`).
+
+A stopped machine's volumes grow at its next boot. A move's target grows its copy to the source's
+size before it takes any of its state. A disk never shrinks.
+
 ## The host's cache (`cache.rs`)
 
 One per host, on the mirrored pool (`<data>/lazy/cache`), shared by every machine on it,

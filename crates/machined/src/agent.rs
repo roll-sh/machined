@@ -808,14 +808,21 @@ impl<R: Runtime> Agent<R> {
         };
         let mut disk_used: HashMap<String, u64> = HashMap::new();
         let mut disk_total = None;
-        if sample_disk {
+        // One that runs low is in every report, so it's given more before it's full. (Reading a
+        // lazy volume's use is one call; a plain directory's is a walk.)
+        if sample_disk || self.storage.replication() {
             let stored = self.shared().store.machines().unwrap_or_default();
             for m in stored
                 .iter()
                 .filter(|m| sandboxes.iter().any(|s| s.id == m.spec.id))
             {
-                disk_used.insert(m.spec.id.clone(), self.disk_used(m).await);
+                let used = self.disk_used(m).await;
+                if sample_disk || machined_proto::disk_runs_low(used, m.spec.size.disk_gb) {
+                    disk_used.insert(m.spec.id.clone(), used);
+                }
             }
+        }
+        if sample_disk {
             let asked = tokio::time::timeout(Duration::from_secs(10), self.storage.pool_bytes());
             disk_total = Some(asked.await.ok().flatten().unwrap_or(host.disk_total_bytes));
             *self.pool_total.lock().unwrap_or_else(|e| e.into_inner()) = disk_total;

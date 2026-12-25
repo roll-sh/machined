@@ -683,6 +683,13 @@ pub struct PackUrl {
 
 pub const USAGE_INTERVAL_SECS: u64 = 10;
 
+/// Whether a disk of `disk_gb` that uses `used` bytes should be given more: under a quarter of it
+/// free, or under 8 GB of a large one. Early enough for what a build writes until it has it.
+pub fn disk_runs_low(used: u64, disk_gb: u32) -> bool {
+    let size = u64::from(disk_gb) << 30;
+    size.saturating_sub(used) < (size / 4).min(8 << 30)
+}
+
 /// The most [`MemoryHealth::killed`] holds.
 pub const MAX_KILLED: usize = 80;
 
@@ -1381,7 +1388,8 @@ pub struct MachineUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryHealth>,
     /// Bytes its home disk uses, as the machine sees its disk (of `disk_gb`): sampled about
-    /// once a minute, `None` in between. A shared machine's is the host's own reading; a VM's
+    /// once a minute, and in every report while it runs low ([`disk_runs_low`]); `None`
+    /// otherwise. A shared machine's is the host's own reading; a VM's
     /// is what its guest wrote and didn't discard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_used_bytes: Option<u64>,
