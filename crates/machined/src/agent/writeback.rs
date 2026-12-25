@@ -35,6 +35,8 @@ use crate::store::{Kept, Stored};
 const AT_ONCE: usize = 8;
 /// One that has gone on for longer than this doesn't count among them any more.
 const LONG: Duration = Duration::from_secs(120);
+/// How long an update of machined waits for an upload under way before the upload is given up.
+const UPDATE_GRACE: Duration = Duration::from_secs(20);
 /// Backoff for a machine whose write-back failed.
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
 const BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
@@ -162,6 +164,21 @@ impl<R: Runtime> Agent<R> {
                 || kept.resting_seq != Some(m.record.seq))
     }
 
+    /// Resolves once an update has waited [`UPDATE_GRACE`] for the write-backs under way.
+    async fn update_waited(&self) {
+        let mut since: Option<Instant> = None;
+        loop {
+            if self.hold_writebacks.load(Ordering::SeqCst) {
+                if since.get_or_insert_with(Instant::now).elapsed() >= UPDATE_GRACE {
+                    return;
+                }
+            } else {
+                since = None;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     async fn write_back(&self, m: &Stored) -> Result<(), String> {
         let id = m.spec.id.as_str();
         let lock = self.writeback_lock(id);
@@ -214,9 +231,15 @@ impl<R: Runtime> Agent<R> {
             packs = p.packs.len(),
             "sealed; uploading"
         );
-        if let Err(e) = disks.upload(&p).await {
+        // An upload can hang for as long as its connection does. An update never waits for that:
+        // what's given up here is still on this host, and the new machined uploads it.
+        let uploaded = tokio::select! {
+            done = disks.upload(&p) => done.map_err(|e| format!("uploading: {e}")),
+            _ = self.update_waited() => Err("an update of machined is waiting".into()),
+        };
+        if let Err(e) = uploaded {
             disks.abandon(p, &[]);
-            return Err(format!("uploading: {e}"));
+            return Err(e);
         }
         // Whether it rested all along: no command stored a new record since.
         let after = self.shared().store.machine(id).map_err(store_err)?;
