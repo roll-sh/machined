@@ -854,7 +854,8 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
             .objects
             .lock()
             .unwrap()
-            .insert(key.clone(), body);
+            .insert(key.clone(), &body)
+            .map_err(|e| format!("keeping {key}: {e}"))?;
         let before = fleet.hosts[0].facts.machined_version.clone();
         for (_, stream) in &machines {
             stream.mark();
@@ -1457,8 +1458,43 @@ struct Shared {
     seen: Mutex<String>,
     /// The keys and URLs sent down, which must never come back up.
     secrets: Mutex<Vec<String>>,
-    objects: Mutex<HashMap<String, Vec<u8>>>,
+    objects: Mutex<Objects>,
     base_url: String,
+}
+
+/// What the hosts uploaded, on disk: a run writes gigabytes, and held in memory they made the
+/// hosts under test put their machines to sleep for want of it.
+#[derive(Default)]
+struct Objects {
+    dir: std::path::PathBuf,
+    keys: std::collections::HashSet<String>,
+}
+
+impl Objects {
+    fn new(dir: &str) -> std::io::Result<Objects> {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
+        Ok(Objects {
+            dir: dir.into(),
+            ..Objects::default()
+        })
+    }
+
+    fn insert(&mut self, key: String, body: &[u8]) -> std::io::Result<()> {
+        std::fs::write(self.dir.join(&key), body)?;
+        self.keys.insert(key);
+        Ok(())
+    }
+
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        // Only a key it was given: never a path of a caller's.
+        self.keys.get(key)?;
+        std::fs::read(self.dir.join(key)).ok()
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.keys.contains(key)
+    }
 }
 
 struct HostLink {
@@ -1500,6 +1536,7 @@ impl Fleet {
         let (tx, mut links) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             base_url: format!("http://{listen}"),
+            objects: Mutex::new(Objects::new("/srv/e2e/objects").expect("a folder for uploads")),
             ..Shared::default()
         });
         let app = Router::new()
@@ -2006,7 +2043,7 @@ impl HostLink {
                 let uploaded = snapshot.new_packs.iter().all(|p| {
                     objects.get(&p.pack).is_some_and(|body| {
                         body.len() as u64 == p.bytes
-                            && hex::encode(Sha256::digest(body)) == p.sha256
+                            && hex::encode(Sha256::digest(&body)) == p.sha256
                     })
                 });
                 let gone: Vec<String> = snapshot
@@ -2175,8 +2212,8 @@ async fn put_object(
         .objects
         .lock()
         .unwrap()
-        .insert(key, body.to_vec());
-    StatusCode::OK
+        .insert(key, &body)
+        .map_or(StatusCode::INTERNAL_SERVER_ERROR, |()| StatusCode::OK)
 }
 
 /// A pack, or the byte range asked for (`bytes=a-b`, or the last `n` with `bytes=-n`).
@@ -2185,8 +2222,7 @@ async fn get_object(
     Path(key): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let objects = app.shared.objects.lock().unwrap();
-    let Some(body) = objects.get(&key) else {
+    let Some(body) = app.shared.objects.lock().unwrap().get(&key) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(range) = headers
@@ -2194,7 +2230,7 @@ async fn get_object(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("bytes="))
     else {
-        return (StatusCode::OK, body.clone()).into_response();
+        return (StatusCode::OK, body).into_response();
     };
     let len = body.len();
     let (start, end) = match range.split_once('-') {
