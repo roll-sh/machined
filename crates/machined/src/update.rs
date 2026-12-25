@@ -51,7 +51,10 @@ impl Paths {
     /// The two files, each with where its new version is staged (beside it) and its old one
     /// kept (`.prev`).
     fn files(&self) -> [File; 2] {
-        [File::of(&self.init, "machined-init"), File::of(&self.binary, "machined")]
+        [
+            File::of(&self.init, "machined-init"),
+            File::of(&self.binary, "machined"),
+        ]
     }
 }
 
@@ -89,7 +92,11 @@ pub async fn download(
     sha256: &str,
     to: &Path,
 ) -> Result<(), Error> {
-    if sha256.len() != 64 || !sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err("the update's SHA-256 isn't 64 lowercase hex digits".into());
     }
     let result = fetch(http, url, sha256, to).await;
@@ -265,7 +272,7 @@ fn set_executable(path: &Path) -> Result<(), Error> {
 /// Runs the staged `machined --version`: it must start and name `version`.
 pub async fn check_version(paths: &Paths, version: &str) -> Result<(), Error> {
     let staged = &paths.files()[1].staged;
-    let run = tokio::process::Command::new(staged)
+    let run = crate::child::tokio(staged)
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
@@ -475,15 +482,24 @@ mod tests {
             .unwrap();
         // Staged beside the files, which are still the old ones; the bundle is gone.
         assert_eq!(std::fs::read_to_string(&p.binary).unwrap(), "old machined");
-        assert_eq!(names(p.binary.parent().unwrap()), [".machined.update", "machined"]);
+        assert_eq!(
+            names(p.binary.parent().unwrap()),
+            [".machined.update", "machined"]
+        );
         assert!(names(&work).is_empty());
 
         swap(&p).unwrap();
         assert_eq!(std::fs::read(&p.binary).unwrap(), new);
         assert_eq!(std::fs::read_to_string(&p.init).unwrap(), "new init");
-        assert_eq!(std::fs::read_to_string(prev(&p.binary)).unwrap(), "old machined");
+        assert_eq!(
+            std::fs::read_to_string(prev(&p.binary)).unwrap(),
+            "old machined"
+        );
         assert_eq!(std::fs::read_to_string(prev(&p.init)).unwrap(), "old init");
-        assert_eq!(names(p.binary.parent().unwrap()), ["machined", "machined.prev"]);
+        assert_eq!(
+            names(p.binary.parent().unwrap()),
+            ["machined", "machined.prev"]
+        );
         assert_eq!(
             names(p.init.parent().unwrap()),
             ["machined-init", "machined-init.prev"]
@@ -522,7 +538,11 @@ mod tests {
 
         for (f, old) in [(&p.binary, "old machined"), (&p.init, "old init")] {
             assert_eq!(std::fs::read_to_string(f).unwrap(), old);
-            assert_eq!(names(f.parent().unwrap()).len(), 1, "nothing staged or kept");
+            assert_eq!(
+                names(f.parent().unwrap()).len(),
+                1,
+                "nothing staged or kept"
+            );
         }
         assert!(names(&work).is_empty());
     }
@@ -546,7 +566,8 @@ mod tests {
         h.set_entry_type(tar::EntryType::Symlink);
         h.set_size(0);
         h.set_cksum();
-        tar.append_link(&mut h, "machined-init", "/etc/shadow").unwrap();
+        tar.append_link(&mut h, "machined-init", "/etc/shadow")
+            .unwrap();
         tar.into_inner().unwrap().finish().unwrap();
         let err = unpack(&path, &p).unwrap_err();
         assert!(err.contains("isn't a plain file"), "{err}");

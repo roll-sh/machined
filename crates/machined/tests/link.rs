@@ -290,7 +290,10 @@ async fn an_update_replaces_machined_and_exits_and_a_wrong_bundle_replaces_nothi
         })
     };
 
-    link.send(update("u_1", hex::encode(Sha256::digest(b"another bundle"))));
+    link.send(update(
+        "u_1",
+        hex::encode(Sha256::digest(b"another bundle")),
+    ));
     match link.recv().await {
         HostMessage::UpdateFailed { id, error } => {
             assert_eq!(id, "u_1");
@@ -299,7 +302,10 @@ async fn an_update_replaces_machined_and_exits_and_a_wrong_bundle_replaces_nothi
         }
         m => panic!("expected update_failed, got {m:?}"),
     }
-    assert_eq!(std::fs::read_to_string(&paths.binary).unwrap(), "old machined");
+    assert_eq!(
+        std::fs::read_to_string(&paths.binary).unwrap(),
+        "old machined"
+    );
     assert_eq!(std::fs::read_to_string(&paths.init).unwrap(), "old init");
     // Still running commands.
     let created = link.run("c_1", create("m_a")).await;
@@ -314,10 +320,9 @@ async fn an_update_replaces_machined_and_exits_and_a_wrong_bundle_replaces_nothi
     );
     assert_eq!(std::fs::read_to_string(&paths.init).unwrap(), "new init");
     let prev = |f: &std::path::Path| {
-        std::fs::read_to_string(f.with_file_name(format!(
-            "{}.prev",
-            f.file_name().unwrap().to_string_lossy()
-        )))
+        std::fs::read_to_string(
+            f.with_file_name(format!("{}.prev", f.file_name().unwrap().to_string_lossy())),
+        )
         .unwrap()
     };
     assert_eq!(prev(&paths.binary), "old machined");

@@ -90,7 +90,6 @@ mod linux {
     use machined_lazy::nbd::{self, Attached};
     use serde::{Deserialize, Serialize};
     use tokio::io::AsyncWriteExt;
-    use tokio::process::Command;
     use tracing::{info, warn};
 
     use super::Layout;
@@ -130,7 +129,7 @@ mod linux {
     /// Runs `cmd <args>`, feeding `stdin` (a key) when given. Errors carry its stderr, which
     /// never holds the key.
     async fn run(cmd: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<String> {
-        let mut c = Command::new(cmd);
+        let mut c = crate::child::tokio(cmd);
         c.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

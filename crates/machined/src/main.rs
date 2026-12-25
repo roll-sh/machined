@@ -339,7 +339,7 @@ fn become_new(runtime: tokio::runtime::Runtime, binary: &std::path::Path) -> any
     if busy() > 0 {
         tracing::warn!(threads = busy(), "still busy: going on without them");
     }
-    let mut new = std::process::Command::new(binary);
+    let mut new = machined::child::std(binary);
     new.args(std::env::args_os().skip(1));
     #[cfg(target_os = "linux")]
     if let Ok(io) = io_runtime() {
@@ -677,7 +677,7 @@ fn lazy_store(
     std::fs::create_dir_all(&dir)?;
     let fs = nix::sys::statvfs::statvfs(&dir)?;
     let total = fs.blocks() as u64 * fs.fragment_size() as u64;
-    let cache = Arc::new(Cache::open(&dir, total / 100 * 70, total / 100 * 65)?);
+    let cache = Cache::open(&dir, total / 100 * 70, total / 100 * 65)?;
     // Presigned URLs never redirect.
     let http = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))

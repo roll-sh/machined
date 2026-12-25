@@ -159,7 +159,6 @@ mod linux {
     use std::path::{Path, PathBuf};
 
     use anyhow::{Context, bail};
-    use tokio::process::Command;
     use tracing::{info, warn};
 
     const XFS_MAGIC: i64 = 0x5846_5342;
@@ -206,7 +205,7 @@ mod linux {
     }
 
     fn zpool_list(pool: &str) -> Result<String, String> {
-        let out = std::process::Command::new("zpool")
+        let out = crate::child::std("zpool")
             .args(["list", "-v", "-H", "-P", pool])
             .output()
             .map_err(|e| format!("running zpool: {e}"))?;
@@ -263,7 +262,7 @@ mod linux {
     }
 
     async fn xfs_quota(mount: &Path, command: &str) -> anyhow::Result<()> {
-        let out = Command::new("xfs_quota")
+        let out = crate::child::tokio("xfs_quota")
             .arg("-x")
             .arg("-c")
             .arg(command)

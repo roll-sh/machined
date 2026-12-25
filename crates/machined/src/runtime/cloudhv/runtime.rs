@@ -369,7 +369,7 @@ impl CloudHv {
             .map_err(internal("opening the VMM's log"))?;
         let procs = cgroup_prepare(id, machine)?;
         let procs_fd = procs.as_raw_fd();
-        let mut command = std::process::Command::new(&self.opts.binary);
+        let mut command = crate::child::std(&self.opts.binary);
         command
             .args(args)
             .stdin(Stdio::null())
@@ -935,7 +935,7 @@ fn sparse(path: &Path, bytes: u64) -> Result<()> {
 
 /// `mkfs.ext4` on a file: no mount, no root needed.
 async fn mkfs(image: &Path, args: &[&str]) -> Result<()> {
-    let out = tokio::process::Command::new("mkfs.ext4")
+    let out = crate::child::tokio("mkfs.ext4")
         .args(["-q", "-F", "-m", "0", "-t", "ext4"])
         .args(args)
         .arg(image)

@@ -38,7 +38,7 @@ async fn reply(rd: &mut (impl AsyncReadExt + Unpin)) -> (u32, u64) {
 #[tokio::test]
 async fn the_kernel_reads_writes_flushes_and_discards_through_nbd() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = Arc::new(Cache::open(&dir.path().join("c"), u64::MAX, u64::MAX).unwrap());
+    let cache = Cache::open(&dir.path().join("c"), u64::MAX, u64::MAX).unwrap();
     let store = Arc::new(Store {
         fetcher: Arc::new(Fetcher::new(Arc::new(Memory::new()), cache)),
         plain: Arc::new(Plain::new(MIB)),
@@ -107,9 +107,79 @@ async fn the_kernel_reads_writes_flushes_and_discards_through_nbd() {
 }
 
 #[tokio::test]
+async fn a_write_waiting_on_object_storage_holds_up_nothing_else() {
+    let bucket = Arc::new(Memory::new());
+    let key = Arc::new(DomainKey::new(&[1; 32]));
+    let dir = tempfile::tempdir().unwrap();
+    let store = |name: &str| {
+        let cache = Cache::open(&dir.path().join(name), u64::MAX, u64::MAX).unwrap();
+        Arc::new(Store {
+            fetcher: Arc::new(Fetcher::new(bucket.clone(), cache)),
+            plain: Arc::new(Plain::new(MIB)),
+            chunk: 64 << 10,
+            packs_soft: machined_lazy::disks::PACKS_SOFT,
+            boot: Arc::from(name),
+        })
+    };
+    let specs = [VolumeSpec {
+        name: "home".into(),
+        size: 64 * MIB,
+    }];
+    let there = dir.path().join("there");
+    let d = Disks::create(store("a"), "m_1", 1, "d_one", key.clone(), &specs, &there)
+        .await
+        .unwrap();
+    let home = d.volume("home").unwrap();
+    home.write(0, &vec![7; MIB as usize]).await.unwrap();
+    let p = d.prepare(&dir.path().join("spool"), false).await;
+    let p = p.unwrap().unwrap();
+    d.upload(&p).await.unwrap();
+    let here = dir.path().join("here");
+    let woken = Disks::adopt(store("b"), "m_1", 2, "d_one", key, &here, p.root_at)
+        .await
+        .unwrap();
+    let volume = woken.volume("home").unwrap().clone();
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let serving = tokio::spawn(machined_lazy::nbd::serve(volume, server));
+    let (mut rd, mut wr) = tokio::io::split(client);
+
+    // Part of a chunk that's in object storage only, which doesn't answer: this write waits.
+    let forever = std::sync::atomic::Ordering::SeqCst;
+    bucket.fail_gets.store(u64::MAX, forever);
+    wr.write_all(&request(1, 0, 1, 4096, 4096)).await.unwrap();
+    wr.write_all(&[8; 4096]).await.unwrap();
+    // A snapshot of the machine begins meanwhile, and a write elsewhere, its flush and its read
+    // are answered.
+    let at = 32 * MIB;
+    let spool = dir.path().join("spool");
+    let answered = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let p = woken.prepare(&spool, true).await.unwrap().unwrap();
+        woken.abandon(p, &[]);
+        wr.write_all(&request(1, 0, 2, at, 4096)).await.unwrap();
+        wr.write_all(&[9; 4096]).await.unwrap();
+        assert_eq!(reply(&mut rd).await, (0, 2));
+        wr.write_all(&request(3, 0, 3, 0, 0)).await.unwrap();
+        assert_eq!(reply(&mut rd).await, (0, 3));
+        wr.write_all(&request(0, 0, 4, at, 4096)).await.unwrap();
+        assert_eq!(reply(&mut rd).await, (0, 4));
+        let mut got = vec![0u8; 4096];
+        rd.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, [9; 4096]);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), answered)
+        .await
+        .expect("the device stood still");
+    bucket.fail_gets.store(0, forever);
+    assert_eq!(reply(&mut rd).await, (0, 1));
+    wr.write_all(&request(2, 0, 5, 0, 0)).await.unwrap();
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn garbage_ends_the_connection_and_nothing_huge_is_allocated() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = Arc::new(Cache::open(&dir.path().join("c"), u64::MAX, u64::MAX).unwrap());
+    let cache = Cache::open(&dir.path().join("c"), u64::MAX, u64::MAX).unwrap();
     let store = Arc::new(Store {
         fetcher: Arc::new(Fetcher::new(Arc::new(Memory::new()), cache)),
         plain: Arc::new(Plain::new(MIB)),
@@ -164,7 +234,7 @@ async fn a_device_outlives_its_connection() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let cache = Arc::new(Cache::open(&dir.path().join("c"), u64::MAX, u64::MAX).unwrap());
+    let cache = Cache::open(&dir.path().join("c"), u64::MAX, u64::MAX).unwrap();
     let store = Arc::new(Store {
         fetcher: Arc::new(Fetcher::new(Arc::new(Memory::new()), cache)),
         plain: Arc::new(Plain::new(MIB)),

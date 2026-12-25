@@ -125,7 +125,7 @@ pub struct Wg {
 #[cfg(target_os = "linux")]
 impl Wg {
     async fn wg(args: &[String]) -> anyhow::Result<String> {
-        let out = tokio::process::Command::new("wg")
+        let out = crate::child::tokio("wg")
             .args(args)
             .output()
             .await

@@ -172,7 +172,7 @@ while True:
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // The cache keeps everything: what's measured is the first fetch.
-        let cache = Arc::new(Cache::open(&dir.join("cache"), u64::MAX, u64::MAX).unwrap());
+        let cache = Cache::open(&dir.join("cache"), u64::MAX, u64::MAX).unwrap();
         let client = reqwest::Client::builder()
             .pool_max_idle_per_host(64)
             .build()

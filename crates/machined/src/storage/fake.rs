@@ -138,7 +138,7 @@ impl Lazy<FakeMount> {
     /// A host's store: its cache under `dir`, chunks in `objects` (shared by the hosts of a
     /// test, as object storage is).
     pub fn for_tests(dir: &Path, objects: Arc<dyn Objects>) -> Fake {
-        let cache = Arc::new(Cache::open(&dir.join("cache"), u64::MAX, u64::MAX).expect("a cache"));
+        let cache = Cache::open(&dir.join("cache"), u64::MAX, u64::MAX).expect("a cache");
         let store = Arc::new(Store {
             fetcher: Arc::new(Fetcher::new(objects, cache)),
             plain: Arc::new(Plain::new(64 << 20)),

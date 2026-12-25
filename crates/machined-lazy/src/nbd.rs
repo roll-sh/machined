@@ -129,7 +129,7 @@ async fn requests<R: AsyncRead + Unpin>(
     tx: &mpsc::Sender<Reply>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<End> {
-    // Writes in flight: a flush waits for them (it applies to every write answered before it).
+    // Writes in flight, which a connection's end waits for.
     let inflight = Arc::new(tokio::sync::RwLock::new(()));
     let end = until_the_end(volume, rd, tx, &inflight, stop).await;
     // However it ended, its writes are over before it's said to be: the kernel sends a lost
@@ -248,11 +248,11 @@ async fn until_the_end<R: AsyncRead + Unpin>(
                 });
             }
             CMD_FLUSH => {
-                let inflight = inflight.clone();
+                // Every write answered before this flush was sent has finished, and that's all
+                // a flush promises. It never waits for those still running: one of them may be
+                // fetching its chunk's rest from object storage, and everything the device was
+                // asked since would wait with it.
                 tokio::spawn(async move {
-                    // Every write answered before this flush was sent has finished; wait for
-                    // those still running too (harmless, and simpler).
-                    let _all = inflight.write().await;
                     let error = match volume.flush().await {
                         Ok(()) => 0,
                         Err(e) => {
@@ -524,6 +524,9 @@ pub mod linux {
 #[cfg(target_os = "linux")]
 pub use attach::{Attached, attach, free_device, hand_over, inherit, reattach};
 
+#[cfg(target_os = "linux")]
+const PR_SET_IO_FLUSHER: libc::c_int = 57;
+
 /// Marks the calling thread as one that serves block devices (`PR_SET_IO_FLUSHER`, Linux
 /// 5.6): its writes aren't throttled behind the dirty pages of the devices it serves, and its
 /// allocations don't recurse into I/O. Every thread of a runtime that serves NBD needs it
@@ -531,12 +534,19 @@ pub use attach::{Attached, attach, free_device, hand_over, inherit, reattach};
 /// itself under memory pressure. Needs `CAP_SYS_RESOURCE`.
 #[cfg(target_os = "linux")]
 pub fn io_flusher() -> std::io::Result<()> {
-    const PR_SET_IO_FLUSHER: libc::c_int = 57;
     // SAFETY: prctl with integer arguments only.
     if unsafe { libc::prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Takes [`io_flusher`]'s mark off the calling thread. For a process about to `exec`: the mark
+/// is inherited, and a process with it can't swap. Async-signal-safe.
+#[cfg(target_os = "linux")]
+pub fn not_io_flusher() {
+    // SAFETY: prctl with integer arguments only.
+    unsafe { libc::prctl(PR_SET_IO_FLUSHER, 0, 0, 0, 0) };
 }
 
 /// Disconnects every NBD device this host has connected (a test's or a benchmark's leftovers:

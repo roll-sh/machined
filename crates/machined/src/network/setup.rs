@@ -7,12 +7,11 @@ use std::process::Stdio;
 
 use anyhow::{Context, bail};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use super::{BRIDGE, BRIDGE_MAC, FLEET_GATEWAY, GATEWAY, PREFIX, PortNet, host_veth, netns};
 
 async fn run(program: &str, args: &[&str]) -> anyhow::Result<String> {
-    let out = Command::new(program)
+    let out = crate::child::tokio(program)
         .args(args)
         .output()
         .await
@@ -197,7 +196,7 @@ pub async fn run_steps(steps: &[crate::gateway::render::Step]) -> anyhow::Result
 
 /// Replaces machined's nftables tables in one transaction.
 pub async fn apply(ruleset: &str) -> anyhow::Result<()> {
-    let mut child = Command::new("nft")
+    let mut child = crate::child::tokio("nft")
         .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

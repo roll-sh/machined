@@ -79,7 +79,7 @@ impl Runsc {
     fn command(&self, id: &str, boot: Option<&Boot<'_>>) -> (Command, PathBuf) {
         let log = self.logs.join(format!("{id}.log"));
         let _ = std::fs::remove_file(&log);
-        let mut cmd = Command::new("runsc");
+        let mut cmd = crate::child::tokio("runsc");
         cmd.arg(format!("--root={}", self.root.display()))
             .arg(format!("--log={}", log.display()))
             .arg("--platform=systrap")

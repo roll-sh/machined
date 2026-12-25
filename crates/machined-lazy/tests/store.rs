@@ -24,7 +24,7 @@ fn host(bucket: &Arc<Memory>, boot: &str) -> Host {
 }
 
 fn host_in(dir: tempfile::TempDir, bucket: &Arc<Memory>, boot: &str) -> Host {
-    let cache = Arc::new(Cache::open(&dir.path().join("cache"), u64::MAX, u64::MAX).unwrap());
+    let cache = Cache::open(&dir.path().join("cache"), u64::MAX, u64::MAX).unwrap();
     let store = Arc::new(Store {
         fetcher: Arc::new(Fetcher::new(bucket.clone(), cache)),
         plain: Arc::new(Plain::new(4 * MIB)),
@@ -502,7 +502,7 @@ async fn an_outage_of_object_storage_is_a_slow_disk_not_a_broken_one() {
 
     // An outage longer than a read waits is an error, and only while it lasts.
     let c = tempfile::tempdir().unwrap();
-    let cache = Arc::new(Cache::open(&c.path().join("cache"), u64::MAX, u64::MAX).unwrap());
+    let cache = Cache::open(&c.path().join("cache"), u64::MAX, u64::MAX).unwrap();
     let store = Arc::new(Store {
         fetcher: Arc::new(
             Fetcher::new(bucket.clone(), cache).with_patience(std::time::Duration::ZERO),

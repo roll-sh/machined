@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,7 +44,7 @@ const DATA: u8 = 1;
 const ZERO: u8 = 2;
 /// Chunks fetched ahead of a read that missed the host's cache.
 const READ_AHEAD: u32 = 8;
-const STRIPES: usize = 256;
+const STRIPES: usize = 4096;
 /// The live map's first bytes: the boot it was written in.
 const BOOT_LEN: usize = 64;
 
@@ -216,6 +216,9 @@ pub struct Volume {
     broken: AtomicBool,
     /// Why the last request that failed did, for whoever has to say why the machine didn't start.
     trouble: Mutex<Option<(Instant, String)>>,
+    /// Flushes begun, and (held while one runs) the last that finished: see [`Volume::flush`].
+    flushes: AtomicU64,
+    flushed: tokio::sync::Mutex<u64>,
 }
 
 /// This boot's id (Linux), so a live map is trusted only on the boot that wrote it.
@@ -431,6 +434,8 @@ impl Volume {
             stripes: (0..STRIPES).map(|_| RwLock::new(())).collect(),
             broken: AtomicBool::new(false),
             trouble: Mutex::default(),
+            flushes: AtomicU64::new(0),
+            flushed: tokio::sync::Mutex::default(),
         })
     }
 
@@ -516,12 +521,19 @@ impl Volume {
 
     /// The plaintext of a clean chunk (`None`: a hole).
     async fn base_plain(&self, c: u32) -> Result<Option<Arc<Vec<u8>>>> {
-        let Some(at) = self.base(c) else {
-            return Ok(None);
-        };
+        match self.base(c) {
+            Some(at) => self.plain_of(c, at).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The plaintext of chunk `c`'s blob `at`. It may come from object storage, which takes as
+    /// long as it takes: never asked for under a lock a write or a freeze needs, or one chunk
+    /// that's slow to come stops every write of the machine.
+    async fn plain_of(&self, c: u32, at: BlobRef) -> Result<Arc<Vec<u8>>> {
         let ctx = &self.ctx;
         if let Some(p) = ctx.plain.get(&ctx.domain, &at.id) {
-            return Ok(Some(p));
+            return Ok(p);
         }
         let sealed = ctx.fetcher.demand(&ctx.domain, &ctx.machine, &at).await?;
         let plain = match ctx.key.open(&at.id, &sealed, self.chunk as usize) {
@@ -541,7 +553,56 @@ impl Volume {
         }
         let plain = Arc::new(plain);
         ctx.plain.put(&ctx.domain, at.id, plain.clone());
-        Ok(Some(plain))
+        Ok(plain)
+    }
+
+    /// The base blob of a chunk that's clean now.
+    fn clean_base(&self, c: u32) -> Option<BlobRef> {
+        let meta = self.meta();
+        (meta.state[c as usize] == CLEAN)
+            .then(|| meta.base[c as usize])
+            .flatten()
+    }
+
+    /// What a write (or a zeroing) of `len` bytes at `offset` needs of the snapshot: the chunks
+    /// at its ends that it covers only part of, when they're clean and hold data. Fetched here,
+    /// before any lock.
+    async fn ends(&self, offset: u64, len: u64) -> Result<Vec<(BlobRef, Arc<Vec<u8>>)>> {
+        let chunk = u64::from(self.chunk);
+        let end = offset + len;
+        let mut parts = Vec::new();
+        if !offset.is_multiple_of(chunk) || len < chunk {
+            parts.push((offset / chunk) as u32);
+        }
+        if !end.is_multiple_of(chunk) {
+            parts.push((end / chunk) as u32);
+        }
+        parts.dedup();
+        let mut ends = Vec::new();
+        for c in parts {
+            if len > 0
+                && let Some(at) = self.clean_base(c)
+            {
+                ends.push((at, self.plain_of(c, at).await?));
+            }
+        }
+        Ok(ends)
+    }
+
+    /// The plaintext of clean chunk `c`, under its lock: one of `ends`, unless a write-back
+    /// settled the chunk since (and then this host's cache has it).
+    async fn rest_of(
+        &self,
+        c: u32,
+        ends: &[(BlobRef, Arc<Vec<u8>>)],
+    ) -> Result<Option<Arc<Vec<u8>>>> {
+        let Some(at) = self.base(c) else {
+            return Ok(None);
+        };
+        match ends.iter().find(|(e, _)| e.id == at.id) {
+            Some((_, plain)) => Ok(Some(plain.clone())),
+            None => self.plain_of(c, at).await.map(Some),
+        }
     }
 
     /// Reads `buf.len()` bytes at `offset`.
@@ -556,21 +617,39 @@ impl Volume {
             let n = (buf.len() - done).min(self.chunk as usize - within);
             let out = &mut buf[done..done + n];
             self.ctx.recorder.touch(self.index, c);
-            let _r = self.stripe(c).read().await;
-            let state = self.meta().state[c as usize];
-            match state {
-                DATA => self
-                    .data
-                    .read_exact_at(out, at)
-                    .map_err(io("reading a volume"))?,
-                ZERO => out.fill(0),
-                _ => {
-                    self.read_ahead(c);
-                    match self.base_plain(c).await? {
-                        Some(p) => out.copy_from_slice(&p[within..within + n]),
-                        None => out.fill(0),
+            // What the chunk is, at one instant. A clean one's bytes are its blob's, whatever
+            // is written to the chunk after that instant, so they're fetched without the lock.
+            let blob = loop {
+                let lock = self.stripe(c).read().await;
+                let (state, base) = {
+                    let meta = self.meta();
+                    (meta.state[c as usize], meta.base[c as usize])
+                };
+                match (state, base) {
+                    (DATA, _) => {
+                        self.data
+                            .read_exact_at(out, at)
+                            .map_err(io("reading a volume"))?;
+                        break None;
+                    }
+                    (ZERO, _) | (_, None) => {
+                        out.fill(0);
+                        break None;
+                    }
+                    (_, Some(blob)) => {
+                        drop(lock);
+                        self.read_ahead(c);
+                        match self.plain_of(c, blob).await {
+                            Ok(plain) => break Some(plain),
+                            // Written or written back since: what it is now can be read.
+                            Err(_) if self.clean_base(c) != Some(blob) => continue,
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
+            };
+            if let Some(plain) = blob {
+                out.copy_from_slice(&plain[within..within + n]);
             }
             done += n;
         }
@@ -665,6 +744,7 @@ impl Volume {
     /// Writes `bytes` at `offset`.
     pub async fn write(&self, offset: u64, bytes: &[u8]) -> Result<()> {
         self.check(offset, bytes.len() as u64)?;
+        let ends = self.ends(offset, bytes.len() as u64).await?;
         let _barrier = self.ctx.barrier.read().await;
         let chunk = u64::from(self.chunk);
         let mut done = 0usize;
@@ -680,7 +760,7 @@ impl Volume {
             let start = u64::from(c) * chunk;
             if state == CLEAN && n < self.chunk as usize {
                 // The rest of the chunk comes from its base (a hole is already zeros here).
-                if let Some(p) = self.base_plain(c).await? {
+                if let Some(p) = self.rest_of(c, &ends).await? {
                     self.data.write_all_at(&p, start).map_err(|e| {
                         self.undo(c);
                         io("writing a volume")(e)
@@ -703,6 +783,7 @@ impl Volume {
     /// Zeros `len` bytes at `offset` (a discard or write-zeroes): whole chunks become holes.
     pub async fn zero(&self, offset: u64, len: u64) -> Result<()> {
         self.check(offset, len)?;
+        let ends = self.ends(offset, len).await?;
         let _barrier = self.ctx.barrier.read().await;
         let chunk = u64::from(self.chunk);
         let mut done = 0u64;
@@ -721,7 +802,7 @@ impl Volume {
             } else {
                 let state = self.meta().state[c as usize];
                 if state == CLEAN {
-                    match self.base_plain(c).await? {
+                    match self.rest_of(c, &ends).await? {
                         Some(p) => self.data.write_all_at(&p, start).map_err(|e| {
                             self.undo(c);
                             io("writing a volume")(e)
@@ -745,7 +826,23 @@ impl Volume {
     }
 
     /// Makes every write so far survive the host losing power.
+    ///
+    /// One at a time: a second one beside a first finds nothing left to put in the map, and
+    /// would say so before the first has written it. Those that waited share the next one, so
+    /// many callers at once (a build's `fsync`s) cost a flush or two, not one each.
     pub async fn flush(&self) -> Result<()> {
+        let next = self.flushes.load(Ordering::SeqCst) + 1;
+        let mut finished = self.flushed.lock().await;
+        if *finished >= next {
+            return Ok(()); // One begun after this was called is done.
+        }
+        let this = self.flushes.fetch_add(1, Ordering::SeqCst) + 1;
+        self.flush_now().await?;
+        *finished = this;
+        Ok(())
+    }
+
+    async fn flush_now(&self) -> Result<()> {
         // The chunks whose state changed before the data's sync starts: their bytes were
         // written before their state was, so the sync makes them durable, and only then does
         // the durable map say so. A chunk changed meanwhile waits for the next flush.

@@ -491,7 +491,7 @@ pub struct Kernel {
 impl Kernel {
     async fn cmd(argv: &[String]) -> anyhow::Result<String> {
         let (program, args) = argv.split_first().context("an empty command")?;
-        let out = tokio::process::Command::new(program)
+        let out = crate::child::tokio(program)
             .args(args)
             .output()
             .await

@@ -346,21 +346,18 @@ struct Range {
 /// Groups blobs into ranges: same pack, at most [`GAP_MAX`] apart, at most [`RANGE_MAX`] long.
 /// Ranges come in the order of their first blob in `blobs`.
 fn coalesce(blobs: &[BlobRef]) -> Vec<Range> {
-    let mut first: HashMap<PackId, usize> = HashMap::new();
+    // Where each blob comes first: looked up, never searched for (a memory checkpoint is a
+    // hundred thousand of them).
+    let mut first: HashMap<BlobId, usize> = HashMap::with_capacity(blobs.len());
     let mut by_pack: BTreeMap<PackId, Vec<BlobRef>> = BTreeMap::new();
     for (i, b) in blobs.iter().enumerate() {
-        first.entry(b.pack).or_insert(i);
+        first.entry(b.id).or_insert(i);
         by_pack.entry(b.pack).or_default().push(*b);
     }
     let mut ranges: Vec<(usize, Range)> = Vec::new();
     for (pack, mut list) in by_pack {
         list.sort_by_key(|b| b.offset);
-        let order_of = |b: &BlobRef| {
-            blobs
-                .iter()
-                .position(|x| x.id == b.id)
-                .unwrap_or(first[&pack])
-        };
+        let order_of = |b: &BlobRef| first[&b.id];
         let mut current: Option<(usize, Range)> = None;
         for b in list {
             let end = b.offset + u64::from(b.len);

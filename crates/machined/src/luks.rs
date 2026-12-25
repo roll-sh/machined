@@ -162,13 +162,12 @@ async fn open_one(
     format: bool,
 ) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::Context;
-    use tokio::process::Command;
 
     let dev = device.to_string_lossy().into_owned();
     if !device.exists() {
         bail!("no such device");
     }
-    let luks = Command::new("cryptsetup")
+    let luks = crate::child::tokio("cryptsetup")
         .args(["isLuks", &dev])
         .status()
         .await
@@ -181,7 +180,7 @@ async fn open_one(
         // blkid exits 2 when it finds nothing: never format over a filesystem or a header. On a
         // partition, -p alone also reports its partition-table entry (and exits 0) whatever it
         // holds, so --no-part-details: only what's written inside it counts.
-        let found = Command::new("blkid")
+        let found = crate::child::tokio("blkid")
             .args(["-p", "--no-part-details", &dev])
             .output()
             .await?;
@@ -214,7 +213,7 @@ async fn open_one(
         )
         .await?;
     }
-    let uuid = Command::new("cryptsetup")
+    let uuid = crate::child::tokio("cryptsetup")
         .args(["luksUUID", &dev])
         .output()
         .await?;
@@ -254,7 +253,7 @@ async fn cryptsetup(args: &[&str], key: Option<&DiskKey>) -> anyhow::Result<()> 
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
-    let mut child = tokio::process::Command::new("cryptsetup")
+    let mut child = crate::child::tokio("cryptsetup")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

@@ -19,16 +19,21 @@
 //! storage) and the sealed bytes, written to a temporary name and renamed. A torn or damaged
 //! file fails to open (its seal) and is dropped like a miss.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::SystemTime;
 
 use crate::crypto::BlobId;
 use crate::format::{BlobRef, PackId};
 use crate::{Error, Result};
 
 const HEADER: usize = 16 + 8 + 4;
+/// Threads that take in what a previous run left.
+const TAKE_IN: usize = 8;
+/// The first tick of this run (see [`Cache::open`]).
+const LEFT_TICKS: u64 = 1 << 40;
 
 /// A domain name that's safe as a path component.
 pub fn safe_domain(domain: &str) -> bool {
@@ -66,9 +71,51 @@ struct Index {
     keep_order: BTreeMap<u64, String>,
     /// Kept copies trimming dropped, for the host to erase.
     dropped: Vec<String>,
+    /// While a previous run's blobs are taken in: what was dropped meanwhile.
+    gone: Option<Gone>,
+}
+
+/// What left the cache while a previous run's blobs were taken in, so none of it comes back.
+#[derive(Default)]
+struct Gone {
+    blobs: HashSet<Key>,
+    packs: HashSet<(Arc<str>, PackId)>,
+}
+
+impl Gone {
+    fn has(&self, key: &Key, pack: PackId) -> bool {
+        self.blobs.contains(key) || self.packs.contains(&(key.0.clone(), pack))
+    }
 }
 
 impl Index {
+    /// Puts a blob in the index, used now. False when it was there.
+    fn add(&mut self, key: Key, at: BlobRef, bytes: u64) -> bool {
+        if self.entries.contains_key(&key) {
+            return false;
+        }
+        self.tick += 1;
+        self.add_at(self.tick, key, at, bytes);
+        true
+    }
+
+    fn add_at(&mut self, tick: u64, key: Key, at: BlobRef, bytes: u64) {
+        if let Some(gone) = &mut self.gone {
+            gone.blobs.remove(&key);
+        }
+        self.bytes += bytes;
+        self.lru.insert(tick, key.clone());
+        self.entries.insert(
+            key,
+            Entry {
+                at,
+                bytes,
+                tick,
+                pins: 0,
+            },
+        );
+    }
+
     /// Ends a kept copy: its pins go. False when there was none.
     fn unkeep(&mut self, name: &str) -> bool {
         let Some(keep) = self.keeps.remove(name) else {
@@ -126,16 +173,27 @@ pub struct Cache {
     evicted_bytes: AtomicU64,
     /// Rung when trimming drops a kept copy.
     dropped: tokio::sync::Notify,
+    /// Whether what a previous run left is all in the index.
+    taken_in: (Mutex<bool>, Condvar),
 }
 
 impl Cache {
-    /// Opens the cache at `dir`, taking in what a previous run left (oldest file first in its
-    /// order of use).
-    pub fn open(dir: &Path, high: u64, low: u64) -> Result<Cache> {
+    /// Opens the cache at `dir`. What a previous run left is taken in on threads of their own
+    /// (oldest file first in its order of use): it's millions of files after a while, minutes
+    /// of reading after a reboot, and nothing waits for it. Until it's done, a blob that isn't
+    /// known yet is looked for on the disk ([`Cache::known`]), and nothing is evicted.
+    pub fn open(dir: &Path, high: u64, low: u64) -> Result<Arc<Cache>> {
         std::fs::create_dir_all(dir)?;
-        let cache = Cache {
+        let cache = Arc::new(Cache {
             dir: dir.to_path_buf(),
-            index: Mutex::default(),
+            index: Mutex::new(Index {
+                // Ticks under this are for what a previous run left: all of it is older than
+                // anything used from now on.
+                tick: LEFT_TICKS,
+                gone: Some(Gone::default()),
+                ..Index::default()
+            }),
+            taken_in: (Mutex::new(false), Condvar::new()),
             high: AtomicU64::new(high),
             low: AtomicU64::new(low.min(high)),
             hits: AtomicU64::new(0),
@@ -143,70 +201,49 @@ impl Cache {
             evicted_blobs: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
             dropped: tokio::sync::Notify::new(),
-        };
-        let mut found = Vec::new();
-        for domain in std::fs::read_dir(dir)? {
-            let domain = domain?;
-            let name = domain.file_name().to_string_lossy().into_owned();
-            if !safe_domain(&name) || !domain.file_type()?.is_dir() {
-                continue;
-            }
-            for fan in std::fs::read_dir(domain.path())? {
-                let fan = fan?;
-                if !fan.file_type()?.is_dir() {
-                    continue;
-                }
-                for file in std::fs::read_dir(fan.path())? {
-                    let file = file?;
-                    let path = file.path();
-                    let Some(id) = file
-                        .file_name()
-                        .to_str()
-                        .and_then(|n| hex::decode(n).ok())
-                        .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                    else {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    };
-                    let meta = file.metadata()?;
-                    let at = match read_header(&path) {
-                        Ok(h) if meta.len() == HEADER as u64 + u64::from(h.2) => BlobRef {
-                            pack: h.0,
-                            offset: h.1,
-                            len: h.2,
-                            id: BlobId(id),
-                        },
-                        _ => {
-                            let _ = std::fs::remove_file(&path);
-                            continue;
-                        }
-                    };
-                    let used = meta.modified().ok();
-                    found.push((used, Arc::<str>::from(name.as_str()), at, meta.len()));
-                }
-            }
-        }
-        found.sort_by_key(|f| f.0);
-        {
-            let mut index = cache.index.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, domain, at, bytes) in found {
-                index.tick += 1;
-                let tick = index.tick;
-                let key = (domain, at.id);
-                index.bytes += bytes;
-                index.lru.insert(tick, key.clone());
-                index.entries.insert(
-                    key,
-                    Entry {
-                        at,
-                        bytes,
-                        tick,
-                        pins: 0,
-                    },
-                );
-            }
-        }
+        });
+        let taking = Arc::downgrade(&cache);
+        std::thread::Builder::new()
+            .name("machined-cache".into())
+            .spawn(move || take_in(&taking))?;
         Ok(cache)
+    }
+
+    /// Waits until everything a previous run left is taken in.
+    pub fn wait_taken_in(&self) {
+        let (done, rung) = &self.taken_in;
+        let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = rung.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn index(&self) -> std::sync::MutexGuard<'_, Index> {
+        self.index.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the blob is here, putting it in the index when a previous run left it and it
+    /// wasn't taken in yet.
+    fn known(&self, key: &Key) -> bool {
+        {
+            let index = self.index();
+            if index.entries.contains_key(key) {
+                return true;
+            }
+            match &index.gone {
+                Some(gone) if !gone.blobs.contains(key) => {}
+                _ => return false,
+            }
+        }
+        let Some((at, bytes, _)) = left(&self.path(&key.0, &key.1), key.1) else {
+            return false;
+        };
+        let mut index = self.index();
+        if index.gone.as_ref().is_some_and(|g| g.has(key, at.pack)) {
+            return false; // Dropped, or while it was looked at.
+        }
+        index.add(key.clone(), at, bytes);
+        true
     }
 
     pub fn set_watermarks(&self, high: u64, low: u64) {
@@ -221,20 +258,23 @@ impl Cache {
 
     /// Where the blob is in object storage, if it's here (a dedupe candidate).
     pub fn locate(&self, domain: &str, id: &BlobId) -> Option<BlobRef> {
-        let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        index.entries.get(&(Arc::from(domain), *id)).map(|e| e.at)
+        let key: Key = (Arc::from(domain), *id);
+        self.known(&key);
+        self.index().entries.get(&key).map(|e| e.at)
     }
 
     /// Pins the blob (while a write-back references it), if it's here.
     pub fn pin(&self, domain: &str, id: &BlobId) -> Option<BlobRef> {
-        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        let e = index.entries.get_mut(&(Arc::from(domain), *id))?;
+        let key: Key = (Arc::from(domain), *id);
+        self.known(&key);
+        let mut index = self.index();
+        let e = index.entries.get_mut(&key)?;
         e.pins += 1;
         Some(e.at)
     }
 
     pub fn unpin(&self, domain: &str, id: &BlobId) {
-        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = self.index();
         if let Some(e) = index.entries.get_mut(&(Arc::from(domain), *id)) {
             e.pins = e.pins.saturating_sub(1);
         }
@@ -244,12 +284,15 @@ impl Cache {
     /// pinning `ids` of `domain` that are here (what its wake reads first) while it lasts.
     /// Keeping a name again starts it over.
     pub fn keep(&self, name: &str, domain: &str, ids: impl IntoIterator<Item = BlobId>) {
-        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        index.unkeep(name);
         let domain: Arc<str> = Arc::from(domain);
+        let keys: Vec<Key> = ids.into_iter().map(|id| (domain.clone(), id)).collect();
+        for key in &keys {
+            self.known(key);
+        }
+        let mut index = self.index();
+        index.unkeep(name);
         let mut pins = Vec::new();
-        for id in ids {
-            let key = (domain.clone(), id);
+        for key in keys {
             if let Some(e) = index.entries.get_mut(&key) {
                 e.pins += 1;
                 pins.push(key);
@@ -273,11 +316,7 @@ impl Cache {
 
     /// Drops the least recently kept copy now (the host keeps no more than it can serve).
     pub fn drop_oldest_keep(&self) -> Option<String> {
-        let name = self
-            .index
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drop_oldest_keep();
+        let name = self.index().drop_oldest_keep();
         if name.is_some() {
             self.dropped.notify_one();
         }
@@ -304,7 +343,7 @@ impl Cache {
 
     /// Kept copies trimming dropped since the last call: the host erases them.
     pub fn take_dropped(&self) -> Vec<String> {
-        std::mem::take(&mut self.index.lock().unwrap_or_else(|e| e.into_inner()).dropped)
+        std::mem::take(&mut self.index().dropped)
     }
 
     /// Resolves once a kept copy was dropped (maybe before this was called).
@@ -315,15 +354,9 @@ impl Cache {
     /// The sealed bytes of `at`, if they're here.
     pub fn get(&self, domain: &str, at: &BlobRef) -> Option<Vec<u8>> {
         let key: Key = (Arc::from(domain), at.id);
-        let known = {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-            let known = index.entries.contains_key(&key);
-            if known {
-                index.touch(&key);
-            }
-            known
-        };
-        if !known {
+        if self.known(&key) {
+            self.index().touch(&key);
+        } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -350,8 +383,9 @@ impl Cache {
         }
         let key: Key = (Arc::from(domain), at.id);
         let path = self.path(domain, &at.id);
+        self.known(&key);
         {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = self.index();
             if let Some(e) = index.entries.get_mut(&key) {
                 // The same blob, copied to another pack (a repack): later write-backs that
                 // deduplicate against it name where it is now.
@@ -383,27 +417,7 @@ impl Cache {
         std::fs::write(&tmp, &body)?;
         std::fs::rename(&tmp, &path)?;
         let bytes = body.len() as u64;
-        {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-            index.tick += 1;
-            let tick = index.tick;
-            if index
-                .entries
-                .insert(
-                    key.clone(),
-                    Entry {
-                        at: *at,
-                        bytes,
-                        tick,
-                        pins: 0,
-                    },
-                )
-                .is_none()
-            {
-                index.bytes += bytes;
-            }
-            index.lru.insert(tick, key);
-        }
+        self.index().add(key, *at, bytes);
         self.trim();
         Ok(())
     }
@@ -411,8 +425,11 @@ impl Cache {
     /// Drops a blob that turned out damaged or gone.
     pub fn forget(&self, domain: &str, id: &BlobId) {
         let removed = {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = self.index();
             let key: Key = (Arc::from(domain), *id);
+            if let Some(gone) = &mut index.gone {
+                gone.blobs.insert(key.clone());
+            }
             index.entries.remove(&key).map(|e| {
                 index.lru.remove(&e.tick);
                 index.bytes -= e.bytes;
@@ -425,8 +442,13 @@ impl Cache {
 
     /// Blobs in packs that are gone from object storage can't be referenced again.
     pub fn forget_packs(&self, domain: &str, packs: &[PackId]) {
+        if let Some(gone) = &mut self.index().gone {
+            let domain: Arc<str> = Arc::from(domain);
+            gone.packs
+                .extend(packs.iter().map(|p| (domain.clone(), *p)));
+        }
         let ids: Vec<BlobId> = {
-            let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let index = self.index();
             index
                 .entries
                 .iter()
@@ -454,8 +476,8 @@ impl Cache {
         let mut gone = Vec::new();
         let dropped_keeps;
         {
-            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-            if index.bytes <= high {
+            let mut index = self.index();
+            if index.gone.is_some() || index.bytes <= high {
                 return 0;
             }
             let mut skipped = Vec::new();
@@ -505,7 +527,7 @@ impl Cache {
     }
 
     pub fn stats(&self) -> CacheStats {
-        let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let index = self.index();
         CacheStats {
             blobs: index.entries.len() as u64,
             bytes: index.bytes,
@@ -518,17 +540,141 @@ impl Cache {
 
     /// How many of `ids` are here (a machine's warmth).
     pub fn holds(&self, domain: &str, ids: impl IntoIterator<Item = BlobId>) -> (u64, u64) {
-        let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let domain: Arc<str> = Arc::from(domain);
         let mut n = 0;
         let mut here = 0;
         for id in ids {
             n += 1;
-            if index.entries.contains_key(&(domain.clone(), id)) {
+            if self.known(&(domain.clone(), id)) {
                 here += 1;
             }
         }
         (here, n)
+    }
+}
+
+/// A blob a previous run left at `path`: where it is in object storage, its file's size, and
+/// when it was written.
+fn left(path: &Path, id: BlobId) -> Option<(BlobRef, u64, Option<SystemTime>)> {
+    let (pack, offset, len) = read_header(path).ok()?;
+    let meta = std::fs::metadata(path).ok()?;
+    let at = BlobRef {
+        pack,
+        offset,
+        len,
+        id,
+    };
+    (meta.len() == HEADER as u64 + u64::from(len)).then(|| (at, meta.len(), meta.modified().ok()))
+}
+
+/// Takes in what a previous run left, then trims. Gives up when the cache is dropped.
+fn take_in(cache: &Weak<Cache>) {
+    // It takes the lock that serving a volume takes (`nbd::io_flusher`).
+    #[cfg(target_os = "linux")]
+    let _ = crate::nbd::io_flusher();
+    let began = SystemTime::now();
+    let since = std::time::Instant::now();
+    let Some(dir) = cache.upgrade().map(|c| c.dir.clone()) else {
+        return;
+    };
+    let mut fans = Vec::new();
+    for domain in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = domain.file_name().to_string_lossy().into_owned();
+        if !safe_domain(&name) || !domain.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name: Arc<str> = Arc::from(name.as_str());
+        for fan in std::fs::read_dir(domain.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if fan.file_type().is_ok_and(|t| t.is_dir()) {
+                fans.push((name.clone(), fan.path()));
+            }
+        }
+    }
+    let next = AtomicU64::new(0);
+    let mut found: Vec<(Option<SystemTime>, Key, BlobRef, u64)> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..TAKE_IN)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut found = Vec::new();
+                    while let Some((domain, fan)) =
+                        fans.get(next.fetch_add(1, Ordering::Relaxed) as usize)
+                        && cache.strong_count() > 0
+                    {
+                        take_in_fan(domain, fan, began, &mut found);
+                    }
+                    found
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap_or_default())
+            .collect()
+    });
+    found.sort_by_key(|f| f.0);
+    let Some(cache) = cache.upgrade() else {
+        return;
+    };
+    let mut blobs = 0u64;
+    let mut tick = 0;
+    // A little at a time: the lock is every read's.
+    for some in found.chunks(4096) {
+        let mut index = cache.index();
+        for (_, key, at, bytes) in some {
+            if index.entries.contains_key(key) {
+                continue;
+            }
+            if index.gone.as_ref().is_some_and(|g| g.has(key, at.pack)) {
+                let _ = std::fs::remove_file(cache.path(&key.0, &key.1));
+                continue;
+            }
+            tick += 1;
+            blobs += 1;
+            index.add_at(tick, key.clone(), *at, *bytes);
+        }
+    }
+    cache.index().gone = None;
+    *cache.taken_in.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    cache.taken_in.1.notify_all();
+    tracing::info!(
+        blobs,
+        secs = since.elapsed().as_secs(),
+        "the chunk cache a previous run left is taken in"
+    );
+    cache.trim();
+}
+
+fn take_in_fan(
+    domain: &Arc<str>,
+    fan: &Path,
+    began: SystemTime,
+    found: &mut Vec<(Option<SystemTime>, Key, BlobRef, u64)>,
+) {
+    for file in std::fs::read_dir(fan).into_iter().flatten().flatten() {
+        let path = file.path();
+        let id = file
+            .file_name()
+            .to_str()
+            .and_then(|n| hex::decode(n).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b).ok());
+        if let Some(id) = id.map(BlobId)
+            && let Some((at, bytes, used)) = left(&path, id)
+        {
+            found.push((used, (domain.clone(), id), at, bytes));
+            continue;
+        }
+        // Torn, or half written when the last run ended; never one being written now.
+        let old = file
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| m < began);
+        if old {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -640,6 +786,7 @@ mod tests {
         assert_eq!(cache.locate("d_a", &blob(1).id), Some(blob(1)));
         drop(cache);
         let again = Cache::open(dir.path(), 10 * entry, 10 * entry).unwrap();
+        again.wait_taken_in();
         assert_eq!(again.stats().blobs, 2);
         assert_eq!(again.get("d_a", &blob(1)).unwrap(), vec![1; 1000]);
     }
@@ -685,6 +832,50 @@ mod tests {
     }
 
     #[test]
+    fn what_a_previous_run_left_is_served_before_all_of_it_is_taken_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = 1000 + HEADER as u64;
+        let cache = Cache::open(dir.path(), u64::MAX, u64::MAX).unwrap();
+        for n in 1..=6 {
+            cache.put("d_a", &at(n, 1000), &vec![n; 1000]).unwrap();
+        }
+        drop(cache);
+        // A cache whose taking in hasn't begun, as it is for minutes after a reboot.
+        let cache = Arc::new(Cache {
+            dir: dir.path().to_path_buf(),
+            index: Mutex::new(Index {
+                tick: LEFT_TICKS,
+                gone: Some(Gone::default()),
+                ..Index::default()
+            }),
+            taken_in: (Mutex::new(false), Condvar::new()),
+            high: AtomicU64::new(entry),
+            low: AtomicU64::new(entry),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evicted_blobs: AtomicU64::new(0),
+            evicted_bytes: AtomicU64::new(0),
+            dropped: tokio::sync::Notify::new(),
+        });
+        assert_eq!(cache.get("d_a", &at(1, 1000)).unwrap(), vec![1; 1000]);
+        assert_eq!(cache.pin("d_a", &at(2, 1000).id), Some(at(2, 1000)));
+        assert!(cache.get("d_a", &at(9, 1000)).is_none());
+        // Dropped before they were taken in: they don't come back with the rest.
+        cache.forget("d_a", &at(3, 1000).id);
+        cache.forget_packs("d_a", &[at(6, 1000).pack]);
+        assert!(cache.locate("d_a", &at(6, 1000).id).is_none());
+        // Nothing leaves for room until everything is known.
+        assert_eq!((cache.trim(), cache.stats().blobs), (0, 2));
+        take_in(&Arc::downgrade(&cache));
+        assert!(!cache.path("d_a", &at(6, 1000).id).exists());
+        // Then what was left and not used goes first (4 and 5), then 1, and 2 is pinned.
+        assert!(cache.locate("d_a", &at(5, 1000).id).is_none());
+        assert!(cache.locate("d_a", &at(1, 1000).id).is_none());
+        assert!(cache.locate("d_a", &at(2, 1000).id).is_some());
+        assert_eq!(cache.stats().bytes, entry);
+    }
+
+    #[test]
     fn a_damaged_file_is_a_miss_and_leaves() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path(), u64::MAX, u64::MAX).unwrap();
@@ -694,6 +885,7 @@ mod tests {
         std::fs::write(&path, b"short").unwrap();
         drop(cache);
         let cache = Cache::open(dir.path(), u64::MAX, u64::MAX).unwrap();
+        cache.wait_taken_in();
         assert_eq!(cache.stats().blobs, 0);
         assert!(!path.exists());
     }
