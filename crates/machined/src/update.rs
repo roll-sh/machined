@@ -28,6 +28,9 @@ const MAX_UNPACKED: u64 = 2 << 30;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long the new binary may take to say its version.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
+/// Set for the new build's `--version` by one that hands its disks over: it replaces itself
+/// (`takeover.rs`).
+pub const HANDS_OVER: &str = "MACHINED_HANDS_OVER";
 
 /// Where the files an update replaces live.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +82,13 @@ impl File {
             prev: dest.with_file_name(format!("{file}.prev")),
         }
     }
+}
+
+/// The file that `staged` was put beside to replace; `None` for a file that isn't staged.
+pub fn replaces(staged: &Path) -> Option<PathBuf> {
+    let name = staged.file_name()?.to_str()?;
+    let dest = name.strip_prefix('.')?.strip_suffix(".update")?;
+    Some(staged.with_file_name(dest))
 }
 
 /// What failed, for the control plane and the log. Never carries the URL.
@@ -274,6 +284,7 @@ pub async fn check_version(paths: &Paths, version: &str) -> Result<(), Error> {
     let staged = &paths.files()[1].staged;
     let run = crate::child::tokio(staged)
         .arg("--version")
+        .env(HANDS_OVER, "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
@@ -360,7 +371,19 @@ fn keep(dest: &Path, prev: &Path) -> Result<(), Error> {
     std::fs::rename(&tmp, prev).map_err(|e| format!("keeping {}: {e}", dest.display()))
 }
 
-/// Puts `.prev` back as the file (after a failed swap of the other one).
+/// Puts the `.prev` files back: the new machined doesn't work. `machined` goes first, whatever
+/// happens to `machined-init`, which may not have been there before.
+#[cfg(target_os = "linux")]
+pub fn undo(paths: &Paths) -> Result<(), Error> {
+    let [init, binary] = paths.files();
+    restore(&binary)?;
+    if init.prev.exists() {
+        restore(&init)?;
+    }
+    Ok(())
+}
+
+/// Puts `.prev` back as the file.
 fn restore(f: &File) -> Result<(), Error> {
     let tmp = f.dest.with_file_name(format!(
         ".{}.restore",
@@ -369,7 +392,9 @@ fn restore(f: &File) -> Result<(), Error> {
     if std::fs::hard_link(&f.prev, &tmp).is_err() {
         std::fs::copy(&f.prev, &tmp).map_err(|e| e.to_string())?;
     }
-    std::fs::rename(&tmp, &f.dest).map_err(|e| e.to_string())
+    std::fs::rename(&tmp, &f.dest).map_err(|e| e.to_string())?;
+    sync_dir(&f.dest);
+    Ok(())
 }
 
 /// Removes whatever was staged.
@@ -391,6 +416,16 @@ fn sync_dir(path: &Path) {
 mod tests {
     use super::*;
     use machined_proto::Update;
+
+    #[test]
+    fn a_staged_file_names_what_it_replaces() {
+        let paths = Paths::default();
+        for file in paths.files() {
+            assert_eq!(replaces(&file.staged), Some(file.dest.clone()));
+            assert_eq!(replaces(&file.dest), None);
+            assert_eq!(replaces(&file.prev), None);
+        }
+    }
 
     /// A bundle as `deploy/bundle.sh` packs one.
     fn bundle(machined: &[u8], init: &[u8]) -> Vec<u8> {
@@ -509,6 +544,27 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&p.binary).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o755);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_update_that_doesnt_work_is_undone_with_or_without_an_older_machined_init() {
+        for had_init in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = host(dir.path());
+            if !had_init {
+                std::fs::remove_file(&p.init).unwrap();
+            }
+            for f in p.files() {
+                std::fs::write(&f.staged, "new").unwrap();
+            }
+            swap(&p).unwrap();
+            assert_eq!(std::fs::read_to_string(&p.binary).unwrap(), "new");
+            undo(&p).unwrap();
+            assert_eq!(std::fs::read_to_string(&p.binary).unwrap(), "old machined");
+            let init = if had_init { "old init" } else { "new" };
+            assert_eq!(std::fs::read_to_string(&p.init).unwrap(), init);
         }
     }
 

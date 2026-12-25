@@ -24,6 +24,13 @@ use crate::update;
 /// Within the control plane's rollout timeout (`MACHINES_ROLLOUT_TIMEOUT_SECS`, 600).
 const QUIET_WAIT: Duration = Duration::from_secs(300);
 const QUIET_POLL: Duration = Duration::from_millis(500);
+/// The disks' deadline while this machined becomes the new one (longer than that takes: only a
+/// disk that couldn't be handed over should meet it), and how long to wait for the requests that
+/// have the usual one.
+#[cfg(target_os = "linux")]
+const SHORT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const SETTLE: Duration = Duration::from_secs(2);
 
 impl<R: Runtime> Agent<R> {
     pub async fn update(self: Arc<Self>, update: Update) {
@@ -45,6 +52,8 @@ impl<R: Runtime> Agent<R> {
                 self.restart.notify_one();
             }
             Err(e) => {
+                #[cfg(target_os = "linux")]
+                let _ = machined_lazy::nbd::restore_all();
                 self.updating.store(false, Ordering::SeqCst);
                 self.update_failed(&update.id, e);
             }
@@ -67,6 +76,15 @@ impl<R: Runtime> Agent<R> {
                 ));
             }
         };
+        // A disk too busy to be handed over is served again on a new connection: what was lost on
+        // the old one is then sent again within seconds.
+        #[cfg(target_os = "linux")]
+        if let Err(e) = tokio::task::spawn_blocking(|| machined_lazy::nbd::settle(SHORT, SETTLE))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        {
+            warn!(error = %e, "the disks keep their long deadline through this update");
+        }
         let swap_paths = paths.clone();
         tokio::task::spawn_blocking(move || update::swap(&swap_paths))
             .await

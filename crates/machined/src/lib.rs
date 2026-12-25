@@ -23,6 +23,8 @@ pub mod quiet;
 pub mod runtime;
 pub mod storage;
 pub mod store;
+#[cfg(target_os = "linux")]
+pub mod takeover;
 pub mod update;
 pub mod usage;
 pub mod wireguard;

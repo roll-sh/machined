@@ -543,6 +543,79 @@ pub mod linux {
 pub use attach::{Attached, attach, free_device, hand_over, inherit, reattach};
 
 #[cfg(target_os = "linux")]
+pub use patience::{restore_all, served_again, settle};
+
+/// How long the kernel waits for an answer before it sends a request again.
+///
+/// A request a machined read and never answered, because it ended, is only sent to the next one
+/// after its own deadline, [`linux::REQUEST_SECS`]: ten minutes, in which whatever waits on it (a
+/// program, a filesystem's journal) stands still. A deadline is the device's `io_timeout` as it was
+/// when the request started, so with a short one set a little before machined is replaced, what's
+/// lost then is sent again within seconds. Nothing fails either way: with one connection and a
+/// timeout, the kernel's NBD puts a request that ran out of time back in the queue.
+#[cfg(target_os = "linux")]
+mod patience {
+    use std::io;
+    use std::time::Duration;
+
+    fn set(index: u32, patience: Duration) -> io::Result<()> {
+        let path = format!("/sys/block/nbd{index}/queue/io_timeout");
+        match std::fs::write(&path, patience.as_millis().to_string()) {
+            // Taken away meanwhile.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other.map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}"))),
+        }
+    }
+
+    /// Back to [`super::linux::REQUEST_SECS`], for a device that's served again.
+    pub fn restore(index: u32) -> io::Result<()> {
+        set(index, Duration::from_secs(super::linux::REQUEST_SECS))
+    }
+
+    /// The devices connected on this host.
+    fn connected() -> io::Result<Vec<u32>> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/sys/block")? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if let Some(index) = name.strip_prefix("nbd").and_then(|n| n.parse().ok())
+                && std::path::Path::new(&format!("/sys/block/{name}/pid")).exists()
+            {
+                found.push(index);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Gives every connected device the deadline `short`, for a machined about to be replaced, and
+    /// lets what still has the usual one be answered for `wait`. The device's `inflight` can't tell
+    /// when that's over: it leaves out flushes, which take the longest. Answers the devices. An answer that takes longer than `short` costs a new connection and the request
+    /// again, not an error.
+    pub fn settle(short: Duration, wait: Duration) -> io::Result<Vec<u32>> {
+        let devices = connected()?;
+        for &index in &devices {
+            set(index, short)?;
+        }
+        if !devices.is_empty() {
+            std::thread::sleep(wait);
+        }
+        Ok(devices)
+    }
+
+    /// Whether device `index` is served by the machined that came after [`settle`]: it has its
+    /// usual deadline again (`reattach`).
+    pub fn served_again(index: u32) -> bool {
+        std::fs::read_to_string(format!("/sys/block/nbd{index}/queue/io_timeout"))
+            .is_ok_and(|ms| ms.trim() == (super::linux::REQUEST_SECS * 1000).to_string())
+    }
+
+    /// [`restore`] for every connected device: the update [`settle`] was for is over, or never
+    /// came.
+    pub fn restore_all() -> io::Result<()> {
+        connected()?.into_iter().try_for_each(restore)
+    }
+}
+
+#[cfg(target_os = "linux")]
 const PR_SET_IO_FLUSHER: libc::c_int = 57;
 
 /// Marks the calling thread as one that serves block devices (`PR_SET_IO_FLUSHER`, Linux
@@ -606,6 +679,15 @@ mod attach {
         }
     }
 
+    /// Room on the kernel's end for everything it can have in flight on a device (128 requests of
+    /// 128 KiB, each with its overhead), in bytes; it's only allocated for what isn't read yet.
+    ///
+    /// So a send there never waits, and a signal never cuts one short. Before Linux 6.14 (`nbd: fix
+    /// partial sending`, 8337b029f788) a request cut short goes on under another tag: the kernel
+    /// doesn't know the answer, drops the connection, and what was in flight waits out its
+    /// deadline. With the default 208 KiB a busy gVisor machine did that within seconds.
+    const KERNEL_SNDBUF: libc::c_int = 64 << 20;
+
     fn pair() -> io::Result<(OwnedFd, std::os::unix::net::UnixStream)> {
         let mut fds = [0; 2];
         let r = unsafe {
@@ -622,6 +704,21 @@ mod attach {
         let kernel = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let ours = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fds[1]) };
         ours.set_nonblocking(true)?;
+        // The kernel doubles it. `FORCE`: past `net.core.wmem_max`, for root.
+        let half = KERNEL_SNDBUF / 2;
+        // SAFETY: a socket we own, and a c_int with its size.
+        let r = unsafe {
+            libc::setsockopt(
+                kernel.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUFFORCE,
+                (&raw const half).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok((kernel, ours))
     }
 
@@ -834,6 +931,10 @@ mod attach {
                 ours
             }
         };
+        // What an update shortened it to ([`super::settle`]).
+        if let Err(e) = super::patience::restore(index) {
+            tracing::warn!(index, error = %e, "a device keeps its short deadline");
+        }
         let serving = spawn_serving(io, index, volume, ours);
         Ok(Attached { index, serving })
     }

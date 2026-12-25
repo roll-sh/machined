@@ -324,6 +324,8 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
+    #[cfg(target_os = "linux")]
+    machined::takeover::from_an_older_build().map_err(anyhow::Error::msg)?;
     machined::install_crypto();
     match Cli::parse().command {
         Cmd::Run(args) => {

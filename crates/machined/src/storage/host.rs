@@ -327,9 +327,16 @@ mod linux {
             }
         }
 
+        /// A sandbox that was just killed can still hold its disk: a process in a sync ends only
+        /// once that's on the disk.
         async fn unmount(&self, path: &Path) -> Result<()> {
-            if mounted(path) {
-                run("umount", &[&path.to_string_lossy()], None).await?;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while mounted(path) {
+                match run("umount", &[&path.to_string_lossy()], None).await {
+                    Ok(_) => break,
+                    Err(e) if std::time::Instant::now() >= until => return Err(e),
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+                }
             }
             Ok(())
         }

@@ -29,6 +29,10 @@
 # E2E_UPGRADE_FROM=<revision> runs only machined's updates under running machines (e2e_moves.rs,
 # `upgrades`): host a starts as that revision's build and is updated to this tree's, then to this
 # tree's again five times, with E2E_UPGRADE_MACHINES (1) machines writing all the time.
+# Each says how long a program there waited for its disk, and more than E2E_UPGRADE_STALL (6)
+# seconds fails.
+# E2E_UPGRADE_BROKEN=1 never starts the new build: the old one must be put back, with nothing lost.
+# E2E_OPT_LEVEL=2 builds everything optimised, for times like a real host's.
 # E2E_UPGRADE_ASLEEP=1 puts them to sleep for that first update and wakes them after it.
 # E2E_UPGRADE_SKIP_OLD=1 starts it as this tree's build and runs those five only.
 #
@@ -88,10 +92,10 @@ DOCKERFILE
     -v machined-e2e-moves-target:/src/target \
     -v machined-e2e-cargo:/usr/local/cargo/registry \
     -v machined-e2e-moves-data:/srv \
-    -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+    -e CARGO_PROFILE_DEV_DEBUG=line-tables-only -e CARGO_PROFILE_DEV_OPT_LEVEL="${E2E_OPT_LEVEL:-0}" \
     -e IMAGE="$IMAGE" -e GARCH="$garch" -e WITH_VM="$with_vm" -e WITH_ZFS="$with_zfs" \
     -e E2E_MOVES -e E2E_QUIET_MOVES -e E2E_RELEASED_WAKES -e E2E_RELEASED_ONLY -e E2E_RELEASED_RUN \
-    -e E2E_CPU -e E2E_GROW -e E2E_STARVE_AFTER -e E2E_UPGRADE_MACHINES -e E2E_UPGRADE_SKIP_OLD -e E2E_UPGRADE_ASLEEP \
+    -e E2E_CPU -e E2E_GROW -e E2E_STARVE_AFTER -e E2E_UPGRADE_MACHINES -e E2E_UPGRADE_SKIP_OLD -e E2E_UPGRADE_ASLEEP -e E2E_UPGRADE_STALL -e E2E_UPGRADE_BROKEN \
     -w /src machined-e2e-moves bash scripts/e2e-moves.sh inside
   exit
 fi
@@ -286,8 +290,15 @@ for h in "${HOSTS[@]}"; do
       mount -t cgroup2 none /sys/fs/cgroup
       echo $$ > "/sys/fs/cgroup/$0-daemon/cgroup.procs"
       mkdir -p /run/netns && mount -t tmpfs tmpfs /run/netns
-      # Updated, it exits and is started again, as systemd does; its machines keep running.
-      [[ -z ${E2E_UPGRADES:-} ]] || while :; do "$@" || exit; sleep 2; done
+      # Updated, it exits and is started again after 2 s, as systemd does (RestartSec); ended by
+      # the build that takes over (takeover.rs), at once. Its machines keep running.
+      [[ -z ${E2E_UPGRADES:-} ]] || while :; do
+        # A new build that never starts (E2E_UPGRADE_BROKEN).
+        while [[ -n ${E2E_UPGRADE_BROKEN:-} && -e /usr/local/bin/machined-a.prev ]] \
+          && ! cmp -s /usr/local/bin/machined-a.prev /usr/local/bin/machined-a; do sleep 1; done
+        "$@"; how=$?
+        case $how in 0) sleep 2 ;; 137) ;; *) exit $how ;; esac
+      done
       exec "$@"' "e2e-$h" \
     env RUST_LOG=info,machined=debug,machined_lazy=debug "/usr/local/bin/machined-$h" run \
       --control-plane http://127.0.0.1:8080 \
@@ -318,6 +329,14 @@ if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then
   # What the kernel said of the disks while their machined was away.
   if dmesg | tail -n "+$((dmesg_from + 1))" | grep -E "I/O error|EXT4-fs (error|warning)|Remounting"; then
     echo "FAIL: a disk failed"
+    status=1
+  fi
+  # Answers the kernel couldn't match to a request: it drops the connection, and what was in
+  # flight waits out its deadline (nbd.rs, KERNEL_SNDBUF).
+  lost=$(dmesg | tail -n "+$((dmesg_from + 1))" | grep -cE "block nbd[0-9]+: (Double|Unexpected|Suspicious) reply" || true)
+  echo "e2e-moves: $lost answers the kernel didn't know"
+  if [[ $lost -gt 0 && ${E2E_UPGRADE_SKIP_OLD:-} == 1 ]]; then
+    echo "FAIL: disks lost their connection"
     status=1
   fi
 fi

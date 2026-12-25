@@ -62,6 +62,7 @@ const BOOTS_PORT: u16 = 9001;
 const ECHO_PORT: u16 = 9002;
 const LOG_PORT: u16 = 9003;
 const CHECK_PORT: u16 = 9004;
+const DISK_PORT: u16 = 9005;
 
 /// A busy machine: a spinning CPU, its boots on 9001, and a counter streamed on 9000 (one
 /// connection, one line every 50 ms).
@@ -80,6 +81,8 @@ const WRITER: &str = "echo boot >> \"$HOME/boots\"; \
       >> \"$HOME/log\"; done) & \
     nc -lk -p 9001 -e cat \"$HOME/boots\" & \
     nc -lk -p 9003 -e cat \"$HOME/log\" & \
+    nc -lk -p 9005 -e sh -c 'i=0; while :; do i=$((i+1)); echo $i > \"$HOME/beat\" \
+      && sync -d \"$HOME/beat\" && echo $i || exit; sleep 0.05; done' & \
     exec nc -lk -p 9000 -e sh -c 'i=0; while :; do i=$((i+1)); echo $i || exit; sleep 0.05; done'";
 /// A machine that fills its disk: 44 files of 32 MiB, one about every two seconds, each synced and
 /// summed (`ok <n>` or `bad <n>` in `$HOME/log`, read on 9003). On 9004: how many of them don't
@@ -838,11 +841,33 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
         let id = format!("m_e2eupgrade{i}");
         let machine = fleet.create(&id, Tier::Shared, WRITER, image, addr).await?;
         let stream = Stream::open(addr).await?;
-        machines.push((machine, stream));
+        // Every step of this one waits for the machine's disk.
+        let disk = Stream::on(addr, DISK_PORT, 1).await?;
+        machines.push((machine, stream, disk));
     }
-    for (machine, _) in &machines {
+    // How long a program's write to disk may wait through an update.
+    let stall = Duration::from_secs(env_number("E2E_UPGRADE_STALL", 6) as u64);
+    for (machine, ..) in &machines {
         writes(machine.addr, 5).await?;
         fleet.newest(machine).await?;
+    }
+    // What these gaps are with no update at all, to read the others by.
+    for (_, stream, disk) in &machines {
+        stream.mark();
+        disk.mark();
+    }
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    for (machine, stream, disk) in &machines {
+        println!(
+            "e2e-moves: no update, 30 s: {}: longest gap in its stream {} ms, longest wait for its \
+             disk {} ms",
+            machine.id,
+            stream
+                .flowing(1, Duration::from_secs(60))
+                .await?
+                .as_millis(),
+            disk.flowing(1, Duration::from_secs(60)).await?.as_millis()
+        );
     }
     for (n, bundle) in bundles.split(',').enumerate() {
         let (version, path) = bundle.split_once('=').ok_or("E2E_UPGRADES: version=path")?;
@@ -857,14 +882,15 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
             .insert(key.clone(), &body)
             .map_err(|e| format!("keeping {key}: {e}"))?;
         let before = fleet.hosts[0].facts.machined_version.clone();
-        for (_, stream) in &machines {
+        for (_, stream, disk) in &machines {
             stream.mark();
+            disk.mark();
         }
         // The update from a build that still exits: every machine sleeps through it.
         let asleep = n == 0 && std::env::var("E2E_UPGRADE_ASLEEP").is_ok_and(|v| v == "1");
         let paused = Instant::now();
         if asleep {
-            for (machine, _) in &machines {
+            for (machine, ..) in &machines {
                 let slept = fleet.hosts[0]
                     .command(CommandKind::Sleep {
                         machine: machine.id.clone(),
@@ -884,12 +910,16 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
         fleet.relink(0).await?;
         let linked = sent.elapsed();
         let now = fleet.hosts[0].facts.machined_version.clone();
-        if now != version {
+        let broken = std::env::var("E2E_UPGRADE_BROKEN").is_ok_and(|v| v == "1");
+        if now != if broken { &before } else { version } {
             return Err(format!("host a came back as {now}, not {version}"));
         }
-        for (machine, stream) in &mut machines {
+        // All at once, as the control plane does when a host is back.
+        for (machine, ..) in &mut machines {
             machine.since = Instant::now();
             fleet.send_keys(0, key_of(machine));
+        }
+        for (machine, stream, disk) in &mut machines {
             let gap = if asleep {
                 let woke = fleet.hosts[0]
                     .command(CommandKind::Wake {
@@ -901,10 +931,12 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
                     return Err(format!("{} woke {:?}", machine.id, woke.state));
                 }
                 *stream = Stream::open(machine.addr).await?;
+                *disk = Stream::on(machine.addr, DISK_PORT, 1).await?;
                 paused.elapsed()
             } else {
                 stream.after_move().await?
             };
+            let waited = disk.flowing(10, Duration::from_secs(1_000)).await?;
             let wrote = writes(machine.addr, 0).await?;
             // It goes on writing (and reading back) on the new machined, which writes it back.
             let after = writes(machine.addr, wrote + 5).await?;
@@ -914,18 +946,29 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
             }
             println!(
                 "e2e-moves: update {before} -> {version}: {}: {wrote} files checked when it was \
-                 back, {after} after, longest gap in its stream {} ms, written back at {}",
+                 back, {after} after, longest gap in its stream {} ms, longest wait for its disk \
+                 {} ms, written back at {}",
                 machine.id,
                 gap.as_millis(),
+                waited.as_millis(),
                 kept.seq
             );
+            if waited > stall {
+                return Err(format!(
+                    "{}: its disk stood still for {waited:?}",
+                    machine.id
+                ));
+            }
         }
         println!(
             "e2e-moves: update {before} -> {version}: back in {} ms",
             linked.as_millis()
         );
+        if broken {
+            break;
+        }
     }
-    for (machine, _) in &machines {
+    for (machine, ..) in &machines {
         fleet.delete(machine).await?;
     }
     Ok(())
@@ -1279,7 +1322,12 @@ struct StreamState {
 
 impl Stream {
     async fn open(addr: Ipv4Addr) -> Result<Stream, String> {
-        let conn = connect(addr, STREAM_PORT).await?;
+        Stream::on(addr, STREAM_PORT, 10).await
+    }
+
+    /// The counter on `port`, which must give `least` lines soon.
+    async fn on(addr: Ipv4Addr, port: u16, least: u64) -> Result<Stream, String> {
+        let conn = connect(addr, port).await?;
         let state = Arc::new(Mutex::new(StreamState {
             last_at: Instant::now(),
             max_gap: Duration::ZERO,
@@ -1316,15 +1364,20 @@ impl Stream {
             reading.lock().unwrap().broken = Some(why);
         });
         // The stream is flowing before any move.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let s = state.lock().unwrap();
-        if let Some(why) = &s.broken {
-            return Err(why.clone());
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let s = state.lock().unwrap();
+            if let Some(why) = &s.broken {
+                return Err(why.clone());
+            }
+            if s.lines >= least {
+                break;
+            }
+            if Instant::now() > until {
+                return Err(format!("only {} lines in 20 s", s.lines));
+            }
         }
-        if s.lines < 10 {
-            return Err(format!("only {} lines in 2 s", s.lines));
-        }
-        drop(s);
         Ok(Stream(state))
     }
 
@@ -1335,20 +1388,28 @@ impl Stream {
 
     /// After a move: the stream must flow again; the longest gap the client saw in the move.
     async fn after_move(&self) -> Result<Duration, String> {
+        self.flowing(20, Duration::from_secs(15)).await
+    }
+
+    /// The longest gap since [`Stream::mark`], once `more` lines came, `within` this long.
+    async fn flowing(&self, more: u64, within: Duration) -> Result<Duration, String> {
         let lines = self.0.lock().unwrap().lines;
-        let until = Instant::now() + Duration::from_secs(15);
+        let until = Instant::now() + within;
         loop {
             {
                 let s = self.0.lock().unwrap();
                 if let Some(why) = &s.broken {
                     return Err(why.clone());
                 }
-                if s.lines >= lines + 20 {
+                if s.lines >= lines + more {
                     return Ok(s.max_gap);
                 }
             }
             if Instant::now() > until {
-                return Err("it stalled: no lines for 15 s after the move".into());
+                return Err(format!(
+                    "it stalled: not {more} lines in {} s",
+                    within.as_secs()
+                ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -2049,7 +2110,7 @@ impl HostLink {
                 let gone: Vec<String> = snapshot
                     .packs
                     .iter()
-                    .filter(|p| !objects.contains_key(*p))
+                    .filter(|p| !objects.contains_key(p))
                     .cloned()
                     .collect();
                 drop(objects);
