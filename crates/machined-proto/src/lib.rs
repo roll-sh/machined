@@ -30,6 +30,31 @@ pub const ENROLL_PATH: &str = "/v1/hosts/enroll";
 /// Path machined opens its link at (`GET`, upgraded to a WebSocket).
 pub const LINK_PATH: &str = "/v1/hosts/link";
 
+/// Path a host sends its own log to (`POST`, a [`HostLogs`], authorized by its host token).
+pub const HOST_LOGS_PATH: &str = "/v1/hosts/logs";
+/// The longest text of one log line, and the most lines in one [`HostLogs`].
+pub const MAX_LOG_TEXT: usize = 2048;
+pub const MAX_LOG_LINES: usize = 1000;
+
+/// `POST /v1/hosts/logs`: lines of a host's own journal (machined's, its guard's, the kernel's),
+/// oldest first, so what happened on a host that hung can be read without it. A line may come
+/// twice, when the answer to the first try was lost.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct HostLogs {
+    pub lines: Vec<HostLogLine>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct HostLogLine {
+    /// When it was logged, Unix milliseconds.
+    pub at_ms: u64,
+    /// `machined`, `guard` or `kernel`.
+    pub from: String,
+    /// syslog's: 0 the worst, 7 debug.
+    pub priority: u8,
+    pub text: String,
+}
+
 /// A machine id, minted by the control plane (`m_` + 26 lowercase base32 characters).
 pub type MachineId = String;
 /// A command id, minted by the control plane; an idempotency key on the host.

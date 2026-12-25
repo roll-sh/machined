@@ -94,6 +94,11 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 const SILENT_FOR: Duration = Duration::from_secs(60);
 /// A link that lasted this long resets the backoff.
 const STABLE_AFTER: Duration = Duration::from_secs(30);
+/// Each step of connecting, and each message handed to the socket, takes less than this or the
+/// link starts over: a peer that stops answering half way never holds it for good.
+const STEP: Duration = Duration::from_secs(30);
+/// Messages from the control plane waiting for the peer to take them.
+const INBOX: usize = 256;
 /// Messages waiting for the socket; more means the link is stuck, and it's restarted.
 const OUTBOX: usize = 1024;
 
@@ -109,7 +114,7 @@ pub async fn run<P: Peer>(
     let mut attempt = 0;
     loop {
         let started = Instant::now();
-        match connect(url.as_str(), &host, &*peer).await {
+        match connect(url.as_str(), &host, &peer).await {
             Ok(()) => info!("link closed"),
             Err(e) => warn!(error = %e, "link failed"),
         }
@@ -124,7 +129,7 @@ pub async fn run<P: Peer>(
     }
 }
 
-async fn connect<P: Peer>(url: &str, host: &EnrollResponse, peer: &P) -> anyhow::Result<()> {
+async fn connect<P: Peer>(url: &str, host: &EnrollResponse, peer: &Arc<P>) -> anyhow::Result<()> {
     let mut request = url.into_client_request()?;
     let mut auth = HeaderValue::from_str(&format!("Bearer {}", host.host_token))
         .context("the host token isn't a valid header")?;
@@ -133,12 +138,26 @@ async fn connect<P: Peer>(url: &str, host: &EnrollResponse, peer: &P) -> anyhow:
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false)
-        .await
+    let connecting = tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false);
+    let (ws, _) = within("connecting", connecting)
+        .await?
         .context("connecting")?;
     let (mut sink, mut stream) = ws.split();
     let (tx, mut outbox) = mpsc::channel(OUTBOX);
-    peer.connect(tx).await?;
+    within("preparing hello", peer.connect(tx)).await??;
+    // The peer takes messages in order on a task of its own: however long one takes it, what
+    // goes up and the pings go on.
+    let (inbox, mut messages) = mpsc::channel::<ServerMessage>(INBOX);
+    let taker = peer.clone();
+    let mut taking = tokio::task::JoinSet::new();
+    taking.spawn(async move {
+        while let Some(message) = messages.recv().await {
+            taker.receive(message).await?;
+        }
+        anyhow::Ok(())
+    });
+    // One the inbox had no room for: nothing more is read until it has.
+    let mut waiting: Option<ServerMessage> = None;
     info!("link up");
 
     let mut ping = tokio::time::interval(PING_EVERY);
@@ -150,13 +169,28 @@ async fn connect<P: Peer>(url: &str, host: &EnrollResponse, peer: &P) -> anyhow:
                     return Ok(()); // The agent dropped this link.
                 };
                 let json = serde_json::to_string(&message)?;
-                sink.send(Message::Text(Utf8Bytes::from(json))).await?;
+                within("sending", sink.send(Message::Text(Utf8Bytes::from(json)))).await??;
             }
-            frame = stream.next() => {
+            room = inbox.reserve(), if waiting.is_some() => {
+                if let (Ok(room), Some(message)) = (room, waiting.take()) {
+                    room.send(message);
+                }
+            }
+            Some(ended) = taking.join_next() => {
+                ended??;
+                return Ok(());
+            }
+            frame = stream.next(), if waiting.is_none() => {
                 let Some(frame) = frame else { return Ok(()) };
                 heard = Instant::now();
                 match frame? {
-                    Message::Text(text) => receive(&text, peer).await?,
+                    Message::Text(text) => {
+                        if let Some(message) = read(&text)
+                            && let Err(full) = inbox.try_send(message)
+                        {
+                            waiting = Some(full.into_inner());
+                        }
+                    }
                     Message::Close(_) => return Ok(()),
                     Message::Binary(_) => warn!("ignoring a binary frame"),
                     _ => {}
@@ -166,15 +200,21 @@ async fn connect<P: Peer>(url: &str, host: &EnrollResponse, peer: &P) -> anyhow:
                 if heard.elapsed() > SILENT_FOR {
                     anyhow::bail!("the control plane went silent");
                 }
-                sink.send(Message::Ping(Default::default())).await?;
+                within("pinging", sink.send(Message::Ping(Default::default()))).await??;
             }
         }
     }
 }
 
-async fn receive<P: Peer>(text: &str, peer: &P) -> anyhow::Result<()> {
+async fn within<F: Future>(what: &str, step: F) -> anyhow::Result<F::Output> {
+    tokio::time::timeout(STEP, step)
+        .await
+        .map_err(|_| anyhow::anyhow!("{what} took over {} seconds", STEP.as_secs()))
+}
+
+fn read(text: &str) -> Option<ServerMessage> {
     match serde_json::from_str::<ServerMessage>(text) {
-        Ok(message) => peer.receive(message).await?,
+        Ok(message) => return Some(message),
         // serde's message can quote the input, which may hold env values: log only where.
         Err(e) => warn!(
             category = ?e.classify(),
@@ -183,5 +223,5 @@ async fn receive<P: Peer>(text: &str, peer: &P) -> anyhow::Result<()> {
             "ignoring a message machined can't read"
         ),
     }
-    Ok(())
+    None
 }

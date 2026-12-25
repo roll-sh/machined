@@ -97,9 +97,32 @@ pub fn cpus() -> u32 {
 /// The host's memory, load and disk, from /proc and statvfs.
 #[cfg(target_os = "linux")]
 pub fn read_host(data_dir: &Path) -> HostStats {
+    let (disk_total_bytes, disk_free_bytes) = disk(data_dir);
+    read_host_with(
+        disk_total_bytes,
+        disk_free_bytes,
+        crate::disk::project_quotas(data_dir).is_some(),
+    )
+}
+
+/// [`read_host`] without asking the disk: what `last` says of it.
+#[cfg(target_os = "linux")]
+pub fn read_host_but_disk(last: HostStats) -> HostStats {
+    read_host_with(
+        last.disk_total_bytes,
+        last.disk_free_bytes,
+        last.disk_quota_enforced,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_host_with(
+    disk_total_bytes: u64,
+    disk_free_bytes: u64,
+    disk_quota_enforced: bool,
+) -> HostStats {
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let loadavg = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
-    let (disk_total_bytes, disk_free_bytes) = disk(data_dir);
     HostStats {
         memory_total_bytes: meminfo_kib(&meminfo, "MemTotal") * 1024,
         memory_available_bytes: meminfo_kib(&meminfo, "MemAvailable") * 1024,
@@ -111,7 +134,7 @@ pub fn read_host(data_dir: &Path) -> HostStats {
         cpus: cpus(),
         disk_total_bytes,
         disk_free_bytes,
-        disk_quota_enforced: crate::disk::project_quotas(data_dir).is_some(),
+        disk_quota_enforced,
         cpu: crate::cpu::host(cpus()),
         swap: Some(machined_proto::HostSwap {
             total_bytes: meminfo_kib(&meminfo, "SwapTotal") * 1024,

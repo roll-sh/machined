@@ -410,7 +410,8 @@ impl Txn<'_> {
     }
 
     pub fn commit(self) -> anyhow::Result<()> {
-        Ok(self.tx.commit()?)
+        crate::blocking(|| self.tx.commit())?;
+        Ok(())
     }
 }
 

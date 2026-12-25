@@ -23,9 +23,38 @@ enum Cmd {
     /// The egress gateway role: route fleet addresses to their hosts, NAT the fleet's traffic.
     #[command(subcommand)]
     Gateway(GatewayCmd),
+    /// Watch machined on this server: start it again when it stands still (and the server, when
+    /// that doesn't help), and send the server's log to the control plane. machined installs it.
+    Guard(GuardArgs),
     /// The data disks: LUKS2 under the pool, keyed by the control plane.
     #[command(subcommand)]
     Disk(DiskCmd),
+}
+
+#[derive(clap::Args)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct GuardArgs {
+    /// The control plane's base URL.
+    #[arg(long, env = "MACHINED_CONTROL_PLANE")]
+    control_plane: String,
+    /// The host's enrollment.
+    #[arg(
+        long,
+        env = "MACHINED_HOST_FILE",
+        default_value = "/var/lib/machined/host.json"
+    )]
+    host_file: PathBuf,
+    /// The guard's own directory, on the root disk.
+    #[arg(long, default_value = "/var/lib/machined-guard")]
+    dir: PathBuf,
+    /// The pulse machined writes.
+    #[arg(long, default_value = machined::pulse::FILE)]
+    pulse: PathBuf,
+    /// Never start the server again, only machined.
+    #[arg(long)]
+    no_reboot: bool,
+    #[arg(long, default_value_t = 5)]
+    every_secs: u64,
 }
 
 #[derive(Subcommand)]
@@ -166,6 +195,10 @@ struct RunArgs {
     enroll_token_file: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = RuntimeArg::Gvisor)]
     runtime: RuntimeArg,
+    /// Where machined shows it still moves, in memory, for its guard.
+    #[arg(long, default_value = machined::pulse::FILE)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pulse: PathBuf,
     /// Run on a data or state dir that isn't encrypted at rest (development only).
     #[arg(long)]
     allow_unencrypted: bool,
@@ -304,10 +337,31 @@ fn main() -> anyhow::Result<()> {
                     machined_lazy::nbd::inherit(&passed);
                 }
             }
+            // Before anything touches the pool: what hangs on it is what the pulse shows.
+            let pulse = Arc::new(machined::pulse::Pulse::default());
+            #[cfg(target_os = "linux")]
+            {
+                pulse.write_to(args.pulse.clone(), &args.state_dir)?;
+                if let Err(e) = machined::guard::ensure() {
+                    tracing::warn!(error = %format!("{e:#}"), "installing the guard");
+                }
+            }
             let runtime = runtime()?;
-            runtime.block_on(run(*args))?;
+            runtime.block_on(run(*args, pulse.clone()))?;
+            pulse.leave();
             Err(become_new(runtime, &binary))
         }
+        #[cfg(target_os = "linux")]
+        Cmd::Guard(args) => machined::guard::run(machined::guard::Options {
+            control_plane: args.control_plane,
+            host_file: args.host_file,
+            dir: args.dir,
+            pulse: args.pulse,
+            reboot: !args.no_reboot,
+            every: std::time::Duration::from_secs(args.every_secs.max(1)),
+        }),
+        #[cfg(not(target_os = "linux"))]
+        Cmd::Guard(_) => anyhow::bail!("the guard runs on Linux only"),
         Cmd::Gateway(GatewayCmd::Run(args)) => {
             tokio::runtime::Runtime::new()?.block_on(gateway(args))
         }
@@ -385,7 +439,8 @@ fn io_runtime() -> std::io::Result<tokio::runtime::Handle> {
     builder
         .enable_all()
         .thread_name("machined-io")
-        .worker_threads(4);
+        // A thread waits for the pool on every read and write, so more than the CPUs would say.
+        .worker_threads(machined::usage::cpus().clamp(8, 32) as usize);
     flusher(&mut builder);
     let rt = builder.build()?;
     let handle = rt.handle().clone();
@@ -506,7 +561,7 @@ async fn disk_open(args: DiskOpenArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run(args: RunArgs) -> anyhow::Result<()> {
+async fn run(args: RunArgs, pulse: Arc<machined::pulse::Pulse>) -> anyhow::Result<()> {
     let mut config = Config::new(
         args.control_plane.clone(),
         args.state_dir.clone(),
@@ -538,14 +593,18 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         .with_context(|| format!("creating {}", config.data_dir.display()))?;
     match args.runtime {
         RuntimeArg::Fake => machined::run(config, Arc::new(runtime::fake::Fake::new())).await,
-        RuntimeArg::Gvisor => real(config, args).await,
+        RuntimeArg::Gvisor => real(config, args, pulse).await,
     }
 }
 
 /// gVisor for `shared` machines, and Cloud Hypervisor for `vm` ones when the tier is on, over
 /// one network fabric and one image cache.
 #[cfg(target_os = "linux")]
-async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
+async fn real(
+    config: Config,
+    args: RunArgs,
+    pulse: Arc<machined::pulse::Pulse>,
+) -> anyhow::Result<()> {
     use machined::image::registry::Registry;
     use machined::network::fabric::Fabric;
     use machined::runtime::cloudhv::{self, CloudHv};
@@ -568,6 +627,7 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
             machined_lazy::nbd::linux::use_netns(ns)
                 .with_context(|| format!("--nbd-netns {}", ns.display()))?;
         }
+        io_runtime()?.spawn(pulse.clone().beat_on(machined::pulse::Part::Io));
         let hub = Arc::new(machined::packs::Hub::default());
         let store = lazy_store(&config, &args, hub.clone())?;
         let mount = machined::storage::host::HostMount::new(
@@ -649,6 +709,7 @@ async fn real(config: Config, args: RunArgs) -> anyhow::Result<()> {
         storage,
         wireguard,
         hub,
+        pulse,
         ..Parts::plain()
     };
     machined::run_with(config, Arc::new(Tiered::new(shared, vm)), parts).await
@@ -696,6 +757,6 @@ fn lazy_store(
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn real(_: Config, _: RunArgs) -> anyhow::Result<()> {
+async fn real(_: Config, _: RunArgs, _: Arc<machined::pulse::Pulse>) -> anyhow::Result<()> {
     anyhow::bail!("the gvisor and vm runtimes run on Linux only; use --runtime fake")
 }

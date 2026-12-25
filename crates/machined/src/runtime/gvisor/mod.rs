@@ -47,6 +47,8 @@ pub struct Gvisor {
     runsc: Runsc,
     registry: Arc<Registry>,
     fabric: Arc<Fabric>,
+    /// What the host said last, for when the pool takes its time.
+    last_host: std::sync::Mutex<Option<HostStats>>,
 }
 
 fn internal(context: &str) -> impl Fn(std::io::Error) -> RuntimeError + '_ {
@@ -69,6 +71,7 @@ impl Gvisor {
             runsc,
             registry,
             fabric,
+            last_host: std::sync::Mutex::default(),
         })
     }
 
@@ -473,7 +476,22 @@ impl Runtime for Gvisor {
     }
 
     async fn host(&self) -> HostStats {
-        usage::read_host(&self.opts.data_dir)
+        let dir = self.opts.data_dir.clone();
+        let look = tokio::task::spawn_blocking(move || usage::read_host(&dir));
+        let last = *self.last_host.lock().unwrap_or_else(|e| e.into_inner());
+        let now = match last {
+            // Asking the pool how full it is waits when it's busy; what it said last does.
+            Some(last) => tokio::time::timeout(super::HOST_WITHIN, look)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_else(|| usage::read_host_but_disk(last)),
+            None => look
+                .await
+                .unwrap_or_else(|_| usage::read_host(&self.opts.data_dir)),
+        };
+        *self.last_host.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        now
     }
 
     async fn disk_used(&self, machine: Machine<'_>) -> u64 {

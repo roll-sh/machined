@@ -491,6 +491,7 @@ impl Host {
                 .wireguard
                 .clone()
                 .map(|w| w as Arc<dyn machined::wireguard::Wireguard>),
+            pulse: Default::default(),
         };
         self.task = Some(tokio::spawn(machined::run_with(config, runtime, parts)));
     }

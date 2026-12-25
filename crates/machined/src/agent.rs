@@ -50,6 +50,8 @@ pub struct Parts {
     pub wireguard: Option<Arc<dyn crate::wireguard::Wireguard>>,
     /// Object storage as the control plane signs it, for the chunk store.
     pub hub: Option<Arc<crate::packs::Hub>>,
+    /// What this machined's parts show they're alive on.
+    pub pulse: Arc<crate::pulse::Pulse>,
 }
 
 impl Parts {
@@ -61,6 +63,7 @@ impl Parts {
             moves: MoveFacts::default(),
             wireguard: None,
             hub: None,
+            pulse: Arc::default(),
         }
     }
 }
@@ -131,6 +134,8 @@ pub struct Agent<R> {
     updating: AtomicBool,
     /// A new machined is in place: `run_with` returns, for systemd to start it.
     restart: tokio::sync::Notify,
+    /// Shows that this machined still moves ([`crate::pulse`]).
+    pub pulse: Arc<crate::pulse::Pulse>,
 }
 
 /// The store and the link's outbox sit under one lock, so records reach the link in the order
@@ -222,6 +227,7 @@ impl<R: Runtime> Agent<R> {
             gate: Arc::default(),
             updating: AtomicBool::new(false),
             restart: tokio::sync::Notify::new(),
+            pulse: parts.pulse,
         })
     }
 
@@ -403,7 +409,15 @@ impl<R: Runtime> Agent<R> {
     }
 
     fn shared(&self) -> MutexGuard<'_, Shared> {
-        self.shared.lock().unwrap_or_else(|e| e.into_inner())
+        use std::sync::TryLockError;
+        match self.shared.try_lock() {
+            Ok(shared) => shared,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            // Whoever has it may be waiting for the disk.
+            Err(TryLockError::WouldBlock) => {
+                crate::blocking(|| self.shared.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+        }
     }
 
     pub async fn facts(&self) -> HostFacts {
@@ -717,9 +731,22 @@ impl<R: Runtime> Agent<R> {
         Ok(())
     }
 
-    /// Every `usage_interval`: relieve memory pressure, notice machines that exited, and report
-    /// usage.
+    /// Every `usage_interval`: report usage. Nothing else: the control plane takes a host it
+    /// hears no usage from for lost, so nothing that may take minutes comes before it.
     pub async fn usage_loop(self: Arc<Self>) -> anyhow::Result<()> {
+        let mut tick = tokio::time::interval(self.config.usage_interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let usage = self.usage().await;
+            self.shared().send(HostMessage::Usage(usage));
+            self.pulse.beat(crate::pulse::Part::Usage);
+        }
+    }
+
+    /// Every `usage_interval`: relieve memory pressure (sleeping a machine takes as long as
+    /// writing its memory out does) and notice machines that exited.
+    pub async fn care_loop(self: Arc<Self>) -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(self.config.usage_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -730,8 +757,6 @@ impl<R: Runtime> Agent<R> {
             if let Err(e) = self.notice_exits().await {
                 warn!(error = %e, "checking machines");
             }
-            let usage = self.usage().await;
-            self.shared().send(HostMessage::Usage(usage));
         }
     }
 
@@ -790,12 +815,8 @@ impl<R: Runtime> Agent<R> {
             {
                 disk_used.insert(m.spec.id.clone(), self.disk_used(m).await);
             }
-            disk_total = Some(
-                self.storage
-                    .pool_bytes()
-                    .await
-                    .unwrap_or(host.disk_total_bytes),
-            );
+            let asked = tokio::time::timeout(Duration::from_secs(10), self.storage.pool_bytes());
+            disk_total = Some(asked.await.ok().flatten().unwrap_or(host.disk_total_bytes));
             *self.pool_total.lock().unwrap_or_else(|e| e.into_inner()) = disk_total;
         }
         let pool = *self.pool_total.lock().unwrap_or_else(|e| e.into_inner());

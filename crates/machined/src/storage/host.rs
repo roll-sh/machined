@@ -129,6 +129,21 @@ mod linux {
     /// Runs `cmd <args>`, feeding `stdin` (a key) when given. Errors carry its stderr, which
     /// never holds the key.
     async fn run(cmd: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<String> {
+        // One that never ends would hold its machine's lock for good, and nothing could be done
+        // with the machine any more, not even deleting it.
+        match tokio::time::timeout(RUN_WITHIN, run_on(cmd, args, stdin)).await {
+            Ok(result) => result,
+            Err(_) => Err(internal(format!(
+                "{cmd} {}: still running after {} minutes",
+                args.first().copied().unwrap_or(""),
+                RUN_WITHIN.as_secs() / 60
+            ))),
+        }
+    }
+
+    const RUN_WITHIN: Duration = Duration::from_secs(10 * 60);
+
+    async fn run_on(cmd: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<String> {
         let mut c = crate::child::tokio(cmd);
         c.args(args)
             .stdout(Stdio::piped())

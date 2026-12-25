@@ -18,6 +18,9 @@ use machined_proto::{ErrorCode, HostError, MachineSpec, RuntimeKind, Tier};
 /// The control plane reserves the same per VM; the VMM's cgroup caps it at memory plus this.
 pub const VM_OVERHEAD_MIB: u64 = 160;
 
+/// How long the host's stats wait for the pool before they go with what it said last.
+pub const HOST_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A machine as the runtime needs it: the spec (with env) and its slot on this host.
 #[derive(Clone, Copy, Debug)]
 pub struct Machine<'a> {

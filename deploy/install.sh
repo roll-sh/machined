@@ -557,9 +557,12 @@ MACHINED_KSM=$ksm
 ENV
 [[ -n "$luks_disks" ]] && echo "MACHINED_DISKS=$luks_disks" >> /etc/machined/env
 install -m 0644 "$here/machined.service" /etc/systemd/system/machined.service
+install -m 0644 "$here/machined-guard.service" /etc/systemd/system/machined-guard.service
 systemctl daemon-reload
 systemctl enable --now nftables
 [[ $on_zfs -eq 1 ]] && systemctl enable -q machined-disks
 systemctl enable --now machined
 systemctl restart machined
+systemctl enable -q machined-guard
+systemctl restart machined-guard
 echo "machined installed (vm tier: $([[ $vm -eq 1 ]] && echo on || echo off), data: $([[ $on_zfs -eq 1 ]] && echo "ZFS on LUKS" || echo "the data dir as it is"), replication and moves: $([[ $on_zfs -eq 1 && -n "$private_addr" ]] && echo on || echo off)); journalctl -u machined -f"

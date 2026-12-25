@@ -16,8 +16,8 @@
 //! back every machine at once.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -33,6 +33,8 @@ use crate::store::{Kept, Stored};
 
 /// Machines written back at once (all at once when the host is leaving).
 const AT_ONCE: usize = 8;
+/// One that has gone on for longer than this doesn't count among them any more.
+const LONG: Duration = Duration::from_secs(120);
 /// Backoff for a machine whose write-back failed.
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
 const BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
@@ -47,48 +49,75 @@ impl<R: Runtime> Agent<R> {
     /// Every `every` (or sooner when woken), writes back what changed. Never returns but on a
     /// store failure.
     pub async fn writeback_loop(self: std::sync::Arc<Self>, every: Duration) -> anyhow::Result<()> {
-        let failures: Mutex<HashMap<String, (u32, Instant)>> = Mutex::default();
+        let failures: Arc<Mutex<HashMap<String, (u32, Instant)>>> = Arc::default();
+        // Each machine by itself: one that takes long (a large first snapshot, a slow upload, a
+        // disk that doesn't answer) never holds up the others' snapshots.
+        let mut running: tokio::task::JoinSet<String> = tokio::task::JoinSet::new();
+        let mut since: HashMap<String, Instant> = HashMap::new();
+        let mut ended: HashMap<String, Instant> = HashMap::new();
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            // A machine that keeps writing is written back every `every`, not over and over: only
+            // the others take a place that comes free between two rounds.
+            let mut round = true;
             tokio::select! {
                 _ = tick.tick() => {}
                 _ = self.writeback_now.notified() => {}
+                // One ended: another machine that's due may take its place now.
+                Some(done) = running.join_next(), if !running.is_empty() => match done {
+                    Ok(id) => {
+                        since.remove(&id);
+                        ended.insert(id, Instant::now());
+                        round = false;
+                    }
+                    Err(e) => return Err(e.into()),
+                },
             }
             let leaving = self.leaving.load(Ordering::SeqCst);
-            let due = self.due(&failures, leaving)?;
-            let at_once = if leaving { None } else { Some(AT_ONCE) };
-            let this = &*self;
-            futures_util::stream::iter(due)
-                .for_each_concurrent(at_once, |m| {
-                    let failures = &failures;
-                    async move {
-                        if this.hold_writebacks.load(Ordering::SeqCst)
-                            && !this.leaving.load(Ordering::SeqCst)
-                        {
-                            return;
-                        }
-                        let id = m.spec.id.clone();
-                        match this.write_back(&m).await {
-                            Ok(()) => {
-                                failures
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&id);
-                            }
-                            Err(e) => {
-                                let mut failures =
-                                    failures.lock().unwrap_or_else(|e| e.into_inner());
-                                let attempt = failures.get(&id).map_or(0, |(a, _)| *a);
-                                let wait = backoff(BACKOFF_BASE, BACKOFF_CAP, attempt);
-                                warn!(machine = %id, error = %e, retry_in = ?wait, "writing back");
-                                failures.insert(id, (attempt + 1, Instant::now() + wait));
-                            }
-                        }
-                    }
-                })
-                .await;
+            if self.hold_writebacks.load(Ordering::SeqCst) && !leaving {
+                continue;
+            }
+            ended.retain(|_, at| at.elapsed() < every);
+            for m in self.due(&failures, leaving)? {
+                let taken = since.values().filter(|at| at.elapsed() < LONG).count();
+                if !leaving && taken >= AT_ONCE {
+                    break;
+                }
+                let just = ended
+                    .get(&m.spec.id)
+                    .is_some_and(|at| !round && at.elapsed() < every);
+                if just || since.contains_key(&m.spec.id) {
+                    continue;
+                }
+                since.insert(m.spec.id.clone(), Instant::now());
+                let (this, failures) = (self.clone(), failures.clone());
+                running.spawn(async move { this.write_back_one(m, &failures).await });
+            }
         }
+    }
+
+    /// One machine's write-back, its failure noted. Answers the machine's id.
+    async fn write_back_one(
+        &self,
+        m: Stored,
+        failures: &Mutex<HashMap<String, (u32, Instant)>>,
+    ) -> String {
+        let id = m.spec.id.clone();
+        let result = self.write_back(&m).await;
+        let mut failures = failures.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(()) => {
+                failures.remove(&id);
+            }
+            Err(e) => {
+                let attempt = failures.get(&id).map_or(0, |(a, _)| *a);
+                let wait = backoff(BACKOFF_BASE, BACKOFF_CAP, attempt);
+                warn!(machine = %id, error = %e, retry_in = ?wait, "writing back");
+                failures.insert(id.clone(), (attempt + 1, Instant::now() + wait));
+            }
+        }
+        id
     }
 
     /// Machines with something to write back: changed volumes, or resting without a snapshot

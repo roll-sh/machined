@@ -1,0 +1,21 @@
+[Unit]
+Description=machined's guard: starts machined again when it stands still, and sends the server's log to the control plane
+After=network-online.target
+Wants=network-online.target
+# Nothing of the pool: it has to work while the pool doesn't.
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/machined/env
+ExecStart=/usr/local/bin/machined guard --control-plane ${MACHINED_CONTROL_PLANE}
+Restart=always
+RestartSec=5
+# The last thing the kernel ends, and never swapped out.
+OOMScoreAdjust=-1000
+MemorySwapMax=0
+LimitMEMLOCK=infinity
+Nice=-10
+StateDirectory=machined-guard
+
+[Install]
+WantedBy=multi-user.target

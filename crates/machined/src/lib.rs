@@ -9,6 +9,7 @@ pub mod disk;
 pub mod enroll;
 pub mod files;
 pub mod gateway;
+pub mod guard;
 pub mod image;
 pub mod keys;
 pub mod link;
@@ -17,6 +18,7 @@ pub mod memory;
 pub mod moves;
 pub mod network;
 pub mod packs;
+pub mod pulse;
 pub mod quiet;
 pub mod runtime;
 pub mod storage;
@@ -36,6 +38,16 @@ pub use agent::Parts;
 pub const VERSION: &str = env!("MACHINED_VERSION");
 pub use config::Config;
 use runtime::Runtime;
+
+/// Runs what may block for a while (a commit to the state database, waiting for its lock) without
+/// taking a runtime's thread from everything else on it.
+pub(crate) fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
 
 /// Installs aws-lc-rs as rustls' provider; reqwest and tungstenite both use whatever is installed.
 pub fn install_crypto() {
@@ -119,6 +131,8 @@ pub async fn run_with<R: Runtime>(
         }),
     ));
     tasks.spawn(agent.clone().usage_loop());
+    tasks.spawn(agent.clone().care_loop());
+    tasks.spawn(agent.pulse.clone().beat_on(pulse::Part::Main));
     tasks.spawn(agent.clone().parked_loop());
     tasks.spawn(agent.clone().quiet_loop());
     tasks.spawn(agent.clone().warm_loop());
