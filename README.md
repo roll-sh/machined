@@ -554,8 +554,11 @@ the installer bundle, its SHA-256 and the build's version) to a host whose facts
 From a build that can't hand over (before `nbd::hand_over`), step 3 does the rest: the new
 `machined --version`, run by the old one, gives the disks' requests a deadline of a second, puts
 the files in place and restarts the service (`takeover.rs`). It waits for no quiet host: a
-write-back or a command it cuts short is done again, as after a crash. If no disk is served again
-within a minute, it puts the old files back and restarts the service.
+write-back or a command it cuts short is done again, as after a crash. It ends the old machined only
+while none of its threads waits for a disk that machined itself serves: such a thread can't be
+killed, and until it ends no new machined is started. (machined syncs machines' disks in processes
+of their own for the same reason.) If no disk is served again within a minute, it puts the old
+files back and restarts the service; the kernel log says so.
 
 Any failure sends `update_failed` with why (never the URL, which is a credential). Rolling back
 is another update to the old bundle, or by hand: `mv /usr/local/bin/machined.prev
@@ -566,8 +569,7 @@ build in Docker without `.git` sets `MACHINED_GIT_REV`.
 `scripts/e2e-moves.sh` with `E2E_UPGRADE_FROM=<revision>` updates a host back and forth under
 gVisor sandboxes that write and read back all the time. Not verified: an update with VMs running,
 and one on a real host. The first update *from* a revision that still exits (up to `fcc8f56`)
-goes the old way: put the host's machines to sleep first (`E2E_UPGRADE_ASLEEP=1` rehearses that:
-they wake with their processes and files as they were).
+goes through the takeover above; `E2E_UPGRADE_BROKEN=1` rehearses its undo.
 
 ## Running it
 

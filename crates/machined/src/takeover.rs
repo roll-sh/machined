@@ -10,6 +10,7 @@
 //! For the hosts still on such a build; it can go once there's none.
 
 use std::os::unix::process::parent_id;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use machined_lazy::nbd;
@@ -21,6 +22,10 @@ const SHORT: Duration = Duration::from_secs(1);
 /// How long the requests with the old deadline have to be answered: machines run on meanwhile, and
 /// the old machined gives `--version` 20 s.
 const SETTLE: Duration = Duration::from_secs(10);
+/// How long to look for a moment to end the old machined in (see [`Paused`]).
+const LOOKS: Duration = Duration::from_secs(8);
+/// How long a paused machined has to finish what it's in the kernel for.
+const PAUSES: Duration = Duration::from_millis(300);
 /// How long the old machined may take to end.
 const ENDS: Duration = Duration::from_secs(5);
 /// How long the new one has to serve a first disk before the old one is put back: well inside the
@@ -56,8 +61,9 @@ pub fn from_an_older_build() -> Result<(), Error> {
     let replaced = nbd::settle(SHORT, SETTLE)
         .map_err(|e| format!("shortening the disks' deadlines: {e}"))
         .and_then(|disks| {
+            let paused = Paused::new(old)?;
             update::swap(&paths)?;
-            end(old, service.as_deref())?;
+            paused.end(service.as_deref())?;
             Ok(disks)
         });
     let disks = match replaced {
@@ -90,26 +96,98 @@ fn kernel_log(line: String) {
     let _ = std::fs::write("/dev/kmsg", format!("<3>machined: update: {line}\n"));
 }
 
-/// Ends the old machined, for its service to start the new one. Its machines run on
-/// (`KillMode=process`), and so does this.
-fn end(old: u32, service: Option<&str>) -> Result<(), Error> {
-    match service {
-        // At once, not after the service's `RestartSec`.
-        Some(service) => systemctl(&["restart", "--no-block", service])?,
-        None => {
-            // SAFETY: a signal to our parent, which can't have been replaced by another process
-            // while it's our parent.
-            unsafe { libc::kill(old as libc::pid_t, libc::SIGKILL) };
+/// The old machined, stopped with nothing of it waiting in the kernel; it goes on when dropped.
+///
+/// A thread that writes a machine's file system out (`syncfs`, before every write-back) waits for
+/// a disk that only its own process serves. Killed then, the thread never ends, so the process
+/// doesn't either, and no new one is started: the disks stay unserved until their I/O fails.
+/// Stopped first, whoever waits for something else gets there and stops; whoever waits for our
+/// disks doesn't, and then the old machined goes on until another moment.
+struct Paused(libc::pid_t);
+
+impl Paused {
+    fn new(old: u32) -> Result<Paused, Error> {
+        let until = Instant::now() + LOOKS;
+        while Instant::now() < until {
+            if threads(old).any(|t| writes_out(&t)) {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let paused = Paused(old as libc::pid_t);
+            paused.signal(libc::SIGSTOP);
+            let stopping = Instant::now() + PAUSES;
+            while Instant::now() < stopping {
+                if threads(old).all(|t| stopped(&t)) {
+                    return Ok(paused);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(paused);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err("the old machined was writing disks out all the time".into())
+    }
+
+    /// Ends it, for its service to start the new one. Its machines run on (`KillMode=process`),
+    /// and so does this.
+    fn end(self, service: Option<&str>) -> Result<(), Error> {
+        let old = self.0 as u32;
+        self.signal(libc::SIGKILL);
+        let until = Instant::now() + ENDS;
+        while parent_id() == old {
+            if Instant::now() >= until {
+                return Err("the old machined doesn't end".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Some(service) = service {
+            // At once, not after the service's `RestartSec`, which starts it if this doesn't.
+            if let Err(e) = systemctl(&["restart", "--no-block", service]) {
+                kernel_log(format!("starting the new version at once: {e}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: a signal to our parent. It isn't reaped while we're its child, so its id is
+        // nobody else's; once it is, we stop (`end`).
+        unsafe { libc::kill(self.0, signal) };
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        if parent_id() == self.0 as u32 {
+            self.signal(libc::SIGCONT);
         }
     }
-    let until = Instant::now() + ENDS;
-    while parent_id() == old {
-        if Instant::now() >= until {
-            return Err("the old machined doesn't end".into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
+}
+
+/// `/proc/<pid>/task/<thread>` of each of its threads.
+fn threads(pid: u32) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|t| t.path())
+}
+
+/// Whether the thread is in `syncfs`. One that ended meanwhile isn't.
+fn writes_out(thread: &Path) -> bool {
+    std::fs::read_to_string(thread.join("syscall"))
+        .is_ok_and(|s| s.split(' ').next() == Some(&libc::SYS_syncfs.to_string()))
+}
+
+fn stopped(thread: &Path) -> bool {
+    match std::fs::read_to_string(thread.join("stat")) {
+        // `pid (name) state …`, and a name can hold anything.
+        Ok(stat) => stat
+            .rsplit(") ")
+            .next()
+            .is_some_and(|s| s.starts_with(['T', 'Z', 'X'])),
+        Err(_) => true,
     }
-    Ok(())
 }
 
 /// Whether the new machined serves one of `disks` in time. One is enough: a machined that serves
@@ -154,5 +232,22 @@ mod tests {
         );
         assert_eq!(service("0::/e2e-a-daemon\n"), None);
         assert_eq!(service(""), None);
+    }
+
+    #[test]
+    fn a_stopped_process_is_told_from_a_running_one() {
+        let mut child = crate::child::std("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        assert!(!threads(pid).all(|t| stopped(&t)));
+        assert!(!threads(pid).any(|t| writes_out(&t)));
+        // SAFETY: signals to our own child, which isn't reaped yet.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+        let until = Instant::now() + Duration::from_secs(5);
+        while !threads(pid).all(|t| stopped(&t)) {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }

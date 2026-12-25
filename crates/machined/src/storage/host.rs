@@ -215,41 +215,33 @@ mod linux {
         .to_string())
     }
 
-    /// Whether `path` is a mount point now.
     /// `syncfs` on each of the machine's mounted volumes (a shared machine's), and `fsync` on
     /// each device a VM opens: everything written so far reaches the volumes.
-    fn sync_volumes(data: &Path, id: &str) -> Result<()> {
-        use std::os::fd::AsRawFd;
+    ///
+    /// In processes of their own: they wait for disks that this process serves. A thread of ours
+    /// that waits there can't be killed, so if this process ended meanwhile (a crash, the OOM
+    /// killer), it would never quite end, and no new machined would be started to serve them.
+    async fn sync_volumes(data: &Path, id: &str) -> Result<()> {
         let dir = data.join("machines").join(id);
         for path in [
             dir.join("home"),
             dir.join("overlay"),
             data.join("checkpoints").join(id),
         ] {
-            if !mounted(&path) {
-                continue;
-            }
-            let f = std::fs::File::open(&path)
-                .map_err(|e| internal(format!("opening {}: {e}", path.display())))?;
-            // SAFETY: syncfs takes a file descriptor we own for the call's duration.
-            if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
-                let e = std::io::Error::last_os_error();
-                return Err(internal(format!("syncing {}: {e}", path.display())));
+            if mounted(&path) {
+                run("sync", &["-f", &path.to_string_lossy()], None).await?;
             }
         }
         for link in ["home.ext4", "scratch.ext4", "swap.img"] {
             let path = dir.join(link);
-            if std::fs::symlink_metadata(&path).is_err() {
-                continue;
+            if std::fs::symlink_metadata(&path).is_ok() {
+                run("sync", &[&path.to_string_lossy()], None).await?;
             }
-            let f = std::fs::File::open(&path)
-                .map_err(|e| internal(format!("opening {}: {e}", path.display())))?;
-            f.sync_all()
-                .map_err(|e| internal(format!("syncing {}: {e}", path.display())))?;
         }
         Ok(())
     }
 
+    /// Whether `path` is a mount point now.
     fn mounted(path: &Path) -> bool {
         let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
             return false;
@@ -602,13 +594,7 @@ mod linux {
         fn sync<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
                 check(id)?;
-                let data = self.layout.data_dir.clone();
-                let id = id.to_string();
-                // Blocking syscalls the kernel answers by writing to our own NBD devices: on a
-                // blocking thread, never a runtime worker.
-                tokio::task::spawn_blocking(move || sync_volumes(&data, &id))
-                    .await
-                    .map_err(|e| internal(e.to_string()))?
+                sync_volumes(&self.layout.data_dir, id).await
             })
         }
 
