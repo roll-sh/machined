@@ -1,6 +1,7 @@
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,6 +24,8 @@ static HOME: OnceLock<String> = OnceLock::new();
 /// How long the command has between SIGTERM and SIGKILL after the power button. The host
 /// waits longer than this before it kills the VMM.
 const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How often init looks whether the home disk grew.
+const GROW_EVERY: Duration = Duration::from_secs(3);
 const DISKS_TIMEOUT: Duration = Duration::from_secs(10);
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -81,6 +84,7 @@ fn run() -> Result<(String, bool)> {
         return Err("there's no command to run".into());
     }
     mount_root(&disks, &config)?;
+    let home_disk = disks.home.clone();
     switch_root()?;
     late_mounts()?;
     set_hostname(&config.hostname);
@@ -105,6 +109,8 @@ fn run() -> Result<(String, bool)> {
         }
     });
     std::thread::spawn(trim_loop);
+    let home = config.home.clone();
+    std::thread::spawn(move || grow_loop(&home_disk, &home));
     let status = reap_until(child);
     // Killed (SIGKILL) while the OOM killer's count rose: it was the OOM killer.
     let oom = status != -1
@@ -112,6 +118,56 @@ fn run() -> Result<(String, bool)> {
         && libc::WTERMSIG(status) == libc::SIGKILL
         && oom_kills() > kills_before;
     Ok((describe(status), oom))
+}
+
+/// Grows the home's filesystem to its disk: what the disk was given while the VM was stopped,
+/// then whatever it's given as it runs (the kernel sees the new size at once).
+fn grow_loop(disk: &Path, home: &str) {
+    let Some(name) = disk.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let size_file = format!("/sys/class/block/{name}/size");
+    let mut grown = 0;
+    loop {
+        let bytes = fs::read_to_string(&size_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map_or(0, |sectors| sectors * 512);
+        if bytes > grown {
+            match grow_fs(home, bytes) {
+                Ok(true) => say(&format!("{home} is {} MiB now", bytes >> 20)),
+                Ok(false) => {}
+                Err(e) => say(&format!("growing {home}: {e}")),
+            }
+            // Not again for the same size, whatever came of it.
+            grown = bytes;
+        }
+        std::thread::sleep(GROW_EVERY);
+    }
+}
+
+/// Makes the ext4 mounted at `path` fill its disk of `bytes`, as `resize2fs` does on a mounted
+/// one. False when it does already.
+fn grow_fs(path: &str, bytes: u64) -> io::Result<bool> {
+    // `_IOW('f', 16, __u64)`: the filesystem's new size in its blocks.
+    const EXT4_IOC_RESIZE_FS: u64 = 0x4008_6610;
+    let dir = fs::File::open(path)?;
+    let c = CString::new(path)?;
+    let blocks_now = || -> io::Result<(u64, u64)> {
+        // SAFETY: statvfs fills what it's given.
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((s.f_blocks as u64, s.f_frsize as u64))
+    };
+    let (before, block) = blocks_now()?;
+    let blocks: u64 = bytes / block.max(1024);
+    // SAFETY: the ioctl reads one u64.
+    if unsafe { libc::ioctl(dir.as_raw_fd(), EXT4_IOC_RESIZE_FS as _, &blocks) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(blocks_now()?.0 > before)
 }
 
 /// Gives an idle guest's cold file cache back ([`machined_init::trim_bytes`]) through the

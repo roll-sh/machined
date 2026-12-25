@@ -32,6 +32,20 @@ struct Info {
     state: VmState,
 }
 
+/// The id `vm.info` gives the disk with `serial`.
+fn disk_of(body: &[u8], serial: &str) -> Result<String, String> {
+    let info: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("vm.info: {e}"))?;
+    info["config"]["disks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["serial"] == serial)
+        .and_then(|d| d["id"].as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("the VM has no {serial} disk"))
+}
+
 /// `config.memory`'s `size` and `hotplug_size` from a `vm.info` body (no hotplug: 0).
 pub fn memory_of(body: &[u8]) -> Result<(u64, u64), String> {
     let info: serde_json::Value =
@@ -61,6 +75,12 @@ impl Api {
     pub async fn memory(&self, timeout: Duration) -> Result<(u64, u64), String> {
         let body = self.request("GET", "vm.info", None, timeout).await?;
         memory_of(&body)
+    }
+
+    /// What the VMM calls the disk with `serial`.
+    pub async fn disk(&self, serial: &str, timeout: Duration) -> Result<String, String> {
+        let body = self.request("GET", "vm.info", None, timeout).await?;
+        disk_of(&body, serial)
     }
 
     /// `GET /api/v1/<action>`.

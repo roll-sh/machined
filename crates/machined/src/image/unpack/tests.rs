@@ -24,6 +24,8 @@ impl Layer {
         } else {
             0o644
         });
+        header.set_uid(0);
+        header.set_gid(0);
         let old = header.as_old_mut();
         old.name[..name.len()].copy_from_slice(name.as_bytes());
         old.linkname[..link.len()].copy_from_slice(link.as_bytes());

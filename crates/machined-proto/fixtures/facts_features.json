@@ -19,6 +19,7 @@
     "start_image": true,
     "update": true,
     "own_users": true,
-    "copies": true
+    "copies": true,
+    "resize_disk": true
   }
 }

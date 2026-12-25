@@ -109,6 +109,8 @@ fn layer(files: &[(&str, &str)]) -> Vec<u8> {
         let mut header = tar::Header::new_gnu();
         header.set_size(body.len() as u64);
         header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
         header.set_entry_type(tar::EntryType::Regular);
         header.set_cksum();
         tar.append_data(&mut header, path, body.as_bytes()).unwrap();

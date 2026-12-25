@@ -74,6 +74,33 @@ impl Layout {
     }
 }
 
+/// Bytes in a block group of the filesystems made here (4 KiB blocks).
+const EXT4_GROUP: u64 = 128 << 20;
+
+/// The size in bytes of the ext4 this superblock (the 1024 bytes at 1024) is of.
+fn ext4_bytes(superblock: &[u8; 1024]) -> Option<u64> {
+    let u32_at = |at: usize| {
+        u32::from_le_bytes([
+            superblock[at],
+            superblock[at + 1],
+            superblock[at + 2],
+            superblock[at + 3],
+        ])
+    };
+    if superblock[0x38..0x3a] != [0x53, 0xef] {
+        return None;
+    }
+    let log_block = u32_at(0x18);
+    // Block numbers are 64 bits wide with the `64bit` feature.
+    let high = if u32_at(0x60) & 0x80 != 0 {
+        u32_at(0x150)
+    } else {
+        0
+    };
+    let blocks = u64::from(high) << 32 | u64::from(u32_at(0x4));
+    (log_block <= 6).then(|| blocks.saturating_mul(1024 << log_block))
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::HostMount;
 
@@ -247,6 +274,23 @@ mod linux {
         )
         .await
         .map(drop)
+    }
+
+    /// Whether the ext4 on `device` leaves a block group or more of its `size` bytes unused.
+    async fn smaller_than_device(device: &Path, size: u64) -> Result<bool> {
+        let device = device.to_path_buf();
+        // Off the runtime: it reads one of our own devices.
+        let has = tokio::task::spawn_blocking(move || {
+            use std::os::unix::fs::FileExt;
+            let mut superblock = [0u8; 1024];
+            std::fs::File::open(&device)?.read_exact_at(&mut superblock, 1024)?;
+            Ok::<_, std::io::Error>(super::ext4_bytes(&superblock))
+        })
+        .await
+        .map_err(|e| internal(e.to_string()))?
+        .map_err(|e| internal(format!("reading a filesystem's size: {e}")))?;
+        // A last group too small to use is left out by resize2fs too.
+        Ok(has.is_some_and(|has| has + super::EXT4_GROUP <= size))
     }
 
     impl HostMount {
@@ -504,6 +548,46 @@ mod linux {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(id.to_string(), served);
+                Ok(())
+            })
+        }
+
+        fn grown<'a>(
+            &'a self,
+            machine: Machine<'a>,
+            disks: Arc<Disks>,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let id = machine.spec.id.as_str();
+                let devices: HashMap<String, u32> = self.previous(id);
+                let mounts = self.layout.mounts(machine);
+                for v in &disks.volumes {
+                    let Some(&index) = devices.get(&v.name) else {
+                        continue;
+                    };
+                    let size = v.size();
+                    let has = nbd::linux::size(index).map_err(|e| internal(e.to_string()))?;
+                    if has < size {
+                        nbd::linux::resize(index, size)
+                            .map_err(|e| internal(format!("growing {}'s device: {e}", v.name)))?;
+                    }
+                    let Some((_, path)) = mounts.iter().find(|(name, _)| *name == v.name) else {
+                        continue; // The guest's own filesystem: its init grows it.
+                    };
+                    let device = PathBuf::from(format!("/dev/nbd{index}"));
+                    if !mounted(path) || !smaller_than_device(&device, size).await? {
+                        continue;
+                    }
+                    let started = std::time::Instant::now();
+                    run("resize2fs", &[&device.to_string_lossy()], None).await?;
+                    info!(
+                        machine = id,
+                        volume = %v.name,
+                        bytes = size,
+                        ms = started.elapsed().as_millis() as u64,
+                        "a filesystem grew"
+                    );
+                }
                 Ok(())
             })
         }

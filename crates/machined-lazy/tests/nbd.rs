@@ -309,3 +309,102 @@ async fn a_device_outlives_its_connection() {
         .unwrap()
         .ok();
 }
+
+/// A mounted disk gets larger under a program that writes to it all along, and takes more than it
+/// held before. Run by `scripts/e2e-nbd.sh`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root and the kernel's nbd"]
+async fn a_mounted_disk_grows_under_a_program_writing_to_it() {
+    use std::io::Write;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let run = |cmd: &str, args: &[&str]| {
+        let out = Command::new(cmd).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(&dir.path().join("c"), u64::MAX, u64::MAX).unwrap();
+    let store = Arc::new(Store {
+        fetcher: Arc::new(Fetcher::new(Arc::new(Memory::new()), cache)),
+        plain: Arc::new(Plain::new(MIB)),
+        chunk: 64 << 10,
+        packs_soft: machined_lazy::disks::PACKS_SOFT,
+        boot: Arc::from("b"),
+    });
+    let disks = Disks::create(
+        store,
+        "m_1",
+        1,
+        "d_one",
+        Arc::new(DomainKey::new(&[1; 32])),
+        &[VolumeSpec {
+            name: "home".into(),
+            size: 256 * MIB,
+        }],
+        &dir.path().join("m"),
+    )
+    .await
+    .unwrap();
+    let rt = tokio::runtime::Handle::current();
+    let a = machined_lazy::nbd::attach(disks.volume("home").unwrap().clone(), &rt).unwrap();
+    let device = a.device().to_string_lossy().into_owned();
+    let mount = dir.path().join("mnt");
+    std::fs::create_dir(&mount).unwrap();
+    let mounted = mount.to_string_lossy().into_owned();
+    tokio::task::block_in_place(|| {
+        run("mkfs.ext4", &["-q", "-F", "-m", "0", &device]);
+        run("mount", &["-o", "discard", &device, &mounted]);
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let (stop, path) = (stop.clone(), mount.join("log"));
+        move || {
+            let mut f = std::fs::File::create(path).unwrap();
+            let (mut n, mut slowest) = (0u64, Duration::ZERO);
+            while !stop.load(Ordering::Relaxed) {
+                let at = Instant::now();
+                f.write_all(&n.to_le_bytes()).unwrap();
+                f.sync_all().unwrap();
+                slowest = slowest.max(at.elapsed());
+                n += 1;
+            }
+            (n, slowest)
+        }
+    });
+    let started = Instant::now();
+    assert!(disks.grow("home", 1024 * MIB).await.unwrap());
+    tokio::task::block_in_place(|| {
+        machined_lazy::nbd::linux::resize(a.index, 1024 * MIB).unwrap();
+        assert_eq!(
+            machined_lazy::nbd::linux::size(a.index).unwrap(),
+            1024 * MIB
+        );
+        run("resize2fs", &[&device]);
+    });
+    let took = started.elapsed();
+    // More than it held before.
+    let data = vec![7u8; 600 << 20];
+    tokio::task::block_in_place(|| {
+        let mut f = std::fs::File::create(mount.join("large")).unwrap();
+        f.write_all(&data).unwrap();
+        f.sync_all().unwrap();
+    });
+    stop.store(true, Ordering::Relaxed);
+    let (n, slowest) = tokio::task::block_in_place(|| writer.join().unwrap());
+    eprintln!("grew in {took:?}; {n} writes meanwhile, the slowest {slowest:?}");
+    let log = std::fs::read(mount.join("log")).unwrap();
+    assert_eq!(log.len() as u64, n * 8);
+    tokio::task::block_in_place(|| {
+        run("umount", &[&mounted]);
+        run("e2fsck", &["-f", "-n", &device]);
+    });
+    machined_lazy::nbd::linux::disconnect(a.index).unwrap();
+}

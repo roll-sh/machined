@@ -511,6 +511,24 @@ pub mod linux {
         request(&sock, family, NBD_CMD_RECONFIGURE, &a).map(drop)
     }
 
+    /// Makes device `index` `size` bytes, while it's in use: what's mounted on it, or a VM that
+    /// has it, sees a larger disk at once.
+    pub fn resize(index: u32, size: u64) -> io::Result<()> {
+        let sock = socket()?;
+        let family = family(&sock)?;
+        let mut a = Attrs(Vec::new());
+        a.u32(NBD_ATTR_INDEX, index);
+        a.u64(NBD_ATTR_SIZE_BYTES, size);
+        request(&sock, family, NBD_CMD_RECONFIGURE, &a).map(drop)
+    }
+
+    /// Device `index`'s size in bytes, as the kernel has it.
+    pub fn size(index: u32) -> io::Result<u64> {
+        let sectors = std::fs::read_to_string(format!("/sys/block/nbd{index}/size"))?;
+        let sectors: u64 = sectors.trim().parse().map_err(io::Error::other)?;
+        Ok(sectors * 512)
+    }
+
     /// Takes device `index` away.
     pub fn disconnect(index: u32) -> io::Result<()> {
         let sock = socket()?;
@@ -785,7 +803,7 @@ mod attach {
         // Another process can take the device we picked first: try a few.
         for _ in 0..8 {
             let index = free_device()?;
-            match super::linux::connect(kernel.as_raw_fd(), volume.size, Some(index)) {
+            match super::linux::connect(kernel.as_raw_fd(), volume.size(), Some(index)) {
                 Ok(index) => {
                     // What an earlier machined served there is over.
                     handover().inherited.remove(&index);

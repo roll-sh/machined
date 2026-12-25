@@ -201,9 +201,9 @@ pub struct Volume {
     ctx: Arc<Ctx>,
     pub index: u8,
     pub name: String,
-    pub size: u64,
+    /// Bytes, a whole number of chunks. It only grows ([`Volume::grow`]).
+    size: AtomicU64,
     pub chunk: u32,
-    n: u32,
     data: File,
     live: File,
     durable: File,
@@ -415,9 +415,8 @@ impl Volume {
             ctx,
             index,
             name: name.to_string(),
-            size,
+            size: AtomicU64::new(size),
             chunk,
-            n,
             data,
             live,
             durable,
@@ -439,8 +438,52 @@ impl Volume {
         })
     }
 
+    /// Its size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size.load(Ordering::Acquire)
+    }
+
     pub fn chunks(&self) -> u32 {
-        self.n
+        (self.size() / u64::from(self.chunk)) as u32
+    }
+
+    /// Makes it `size` bytes while it's in use: what's past its old end is holes. The caller
+    /// keeps write-backs out ([`crate::Disks::grow`]). A size it already has is nothing to do.
+    pub fn grow(&self, size: u64) -> Result<()> {
+        let was = self.size();
+        if size == was {
+            return Ok(());
+        }
+        let n = u32::try_from(size / u64::from(self.chunk)).ok();
+        let Some(n) = n.filter(|_| {
+            size > was
+                && size.is_multiple_of(u64::from(self.chunk))
+                && size <= crate::format::MAX_VOLUME_BYTES
+        }) else {
+            return Err(Error::Invalid(format!(
+                "volume {} of {was} bytes can't become {size}",
+                self.name
+            )));
+        };
+        // The files first: nobody asks past the old end until the size says so.
+        self.data
+            .set_len(size)
+            .map_err(io("growing a volume's data"))?;
+        self.live
+            .set_len(BOOT_LEN as u64 + u64::from(n))
+            .map_err(io("growing a volume's map"))?;
+        self.durable
+            .set_len(u64::from(n))
+            .map_err(io("growing a volume's map"))?;
+        let mut meta = self.meta();
+        self.capture
+            .set_len(size)
+            .map_err(io("growing a volume's capture"))?;
+        meta.state.resize(n as usize, CLEAN);
+        meta.epoch.resize(n as usize, 0);
+        meta.base.resize(n as usize, None);
+        self.size.store(size, Ordering::Release);
+        Ok(())
     }
 
     /// Whether it stopped serving (a failed write it couldn't undo): open it again.
@@ -496,7 +539,7 @@ impl Volume {
             )));
         }
         match offset.checked_add(len) {
-            Some(end) if end <= self.size => Ok(()),
+            Some(end) if end <= self.size() => Ok(()),
             _ => Err(Error::Invalid(format!(
                 "{len} bytes at {offset} is past volume {}'s end",
                 self.name
@@ -667,7 +710,7 @@ impl Volume {
         {
             return;
         }
-        let end = c.saturating_add(READ_AHEAD).min(self.n);
+        let end = c.saturating_add(READ_AHEAD).min(self.chunks());
         let next = self.blobs_of(c + 1..end);
         if next.is_empty() {
             return;
@@ -885,7 +928,7 @@ impl Volume {
         let mut meta = self.meta();
         let k = meta.epoch_now;
         meta.epoch_now += 1;
-        let member: Vec<u32> = (0..self.n)
+        let member: Vec<u32> = (0..meta.state.len() as u32)
             .filter(|c| meta.state[*c as usize] != CLEAN)
             .collect();
         meta.freeze = Some(Freeze {
@@ -943,7 +986,7 @@ impl Volume {
         let f = self.meta().freeze.take()?;
         if !f.captured.is_empty() {
             let _ = self.capture.set_len(0);
-            let _ = self.capture.set_len(self.size);
+            let _ = self.capture.set_len(self.size());
         }
         Some(f.k)
     }
@@ -997,14 +1040,14 @@ impl Volume {
     /// by the next increment, and the last one is taken with the machine stopped.
     pub fn changed_since(&self, k: u64) -> Vec<u32> {
         let meta = self.meta();
-        (0..self.n)
+        (0..meta.epoch.len() as u32)
             .filter(|c| meta.epoch[*c as usize] > k)
             .collect()
     }
 
     /// Chunk `c`'s bytes now (a hole when they're all zeros).
     pub async fn chunk_now(&self, c: u32) -> Result<Frozen> {
-        if c >= self.n {
+        if c >= self.chunks() {
             return Err(Error::Invalid(format!(
                 "chunk {c} is past volume {}'s end",
                 self.name
@@ -1033,7 +1076,7 @@ impl Volume {
 
     /// Takes a chunk a move's source sent (its bytes, or a hole).
     pub async fn put_chunk(&self, c: u32, chunk: Frozen) -> Result<()> {
-        if c >= self.n {
+        if c >= self.chunks() {
             return Err(Error::Invalid(format!(
                 "chunk {c} is past volume {}'s end",
                 self.name
@@ -1052,14 +1095,14 @@ impl Volume {
         let meta = self.meta();
         chunks
             .into_iter()
-            .filter(|c| *c < self.n && meta.state[*c as usize] == CLEAN)
+            .filter(|c| (*c as usize) < meta.state.len() && meta.state[*c as usize] == CLEAN)
             .filter_map(|c| meta.base[c as usize])
             .collect()
     }
 
     /// Every clean, stored chunk's blob, in order.
     pub fn all_blobs(&self) -> Vec<BlobRef> {
-        self.blobs_of(0..self.n)
+        self.blobs_of(0..self.chunks())
     }
 
     pub fn ids(&self) -> Vec<BlobId> {

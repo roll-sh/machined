@@ -565,6 +565,26 @@ impl Runtime for CloudHv {
         Ok(())
     }
 
+    /// Tells the VMM its home disk's new size: the guest sees a larger disk, and its init grows
+    /// the filesystem ([`machined_init`]). One booted with an init from before that takes the
+    /// room at its next cold boot.
+    async fn grow_disk(&self, machine: Machine<'_>) -> Result<()> {
+        let id = machine.spec.id.as_str();
+        let size = std::fs::File::open(self.layout.home_disk(id))
+            .and_then(|mut f| std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)))
+            .map_err(internal("reading the home disk's size"))?;
+        let api = self.api(id);
+        let disk = api
+            .disk(machined_init::HOME_SERIAL, API)
+            .await
+            .map_err(RuntimeError::internal)?;
+        let body = serde_json::json!({ "id": disk, "desired_size": size });
+        api.put("vm.resize-disk", Some(&body), API)
+            .await
+            .map(drop)
+            .map_err(|e| RuntimeError::internal(format!("vm.resize-disk: {e}")))
+    }
+
     /// Pause, snapshot to the checkpoints dir, end the VMM, then mark the snapshot complete.
     /// A failed snapshot resumes the VM.
     async fn checkpoint(&self, machine: Machine<'_>) -> Result<()> {

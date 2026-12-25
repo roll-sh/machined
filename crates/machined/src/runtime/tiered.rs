@@ -206,6 +206,14 @@ impl<S: Runtime, V: Runtime> Runtime for Tiered<S, V> {
         }
     }
 
+    async fn grow_disk(&self, machine: Machine<'_>) -> Result<()> {
+        match (machine.spec.tier, &self.vm) {
+            (Tier::Vm, Some(vm)) => vm.grow_disk(machine).await,
+            (Tier::Vm, None) => Ok(()),
+            (Tier::Shared, _) => self.shared.grow_disk(machine).await,
+        }
+    }
+
     async fn out_of_memory(&self, machine: Machine<'_>) -> Option<String> {
         match (machine.spec.tier, &self.vm) {
             (Tier::Vm, Some(vm)) => vm.out_of_memory(machine).await,

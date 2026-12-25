@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# The guard against a real machined, in Docker: machined is stopped (SIGSTOP), as a hang would
+# leave it; the guard says so, sends the log to a control plane, and ends it, so systemd would
+# start it again. Never with a reboot: that would be Docker's own machine. Two minutes.
+set -euo pipefail
+if [[ "${1:-}" != inside ]]; then
+  cd "$(dirname "$0")/.."
+  exec docker run --rm --privileged -v "$PWD":/src -v machined-e2e-target:/target \
+    -v machined-e2e-cargo:/usr/local/cargo/registry -e CARGO_TARGET_DIR=/target -w /src \
+    machined-e2e bash scripts/e2e-guard.sh inside
+fi
+cargo build --bin machined
+cargo test -p machined --lib child::
+apt-get install -y -qq --no-install-recommends python3 >/dev/null 2>&1 \
+  || { apt-get update -qq; apt-get install -y -qq --no-install-recommends python3 >/dev/null; }
+work=$(mktemp -d)
+# A journal of two lines, then nothing after its last cursor.
+cat > /usr/local/bin/journalctl <<'J'
+#!/bin/sh
+case "$*" in *--after-cursor=c2*) exit 0 ;; esac
+echo '{"__CURSOR":"c1","__REALTIME_TIMESTAMP":"1766645684000000","_TRANSPORT":"kernel","PRIORITY":"3","MESSAGE":"INFO: task txg_sync blocked"}'
+echo '{"__CURSOR":"c2","__REALTIME_TIMESTAMP":"1766645685000000","_SYSTEMD_UNIT":"machined.service","PRIORITY":"6","MESSAGE":"going on"}'
+J
+chmod +x /usr/local/bin/journalctl
+cat > "$work/cp.py" <<'P'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["content-length"]))
+        open(sys.argv[1], "ab").write(self.path.encode() + b" " + self.headers["authorization"].encode() + b" " + body + b"\n")
+        self.send_response(204); self.end_headers()
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", 8099), H).serve_forever()
+P
+python3 "$work/cp.py" "$work/logs" & 
+echo '{"host_id":"h_e2e","host_token":"mh_e2e"}' > "$work/host.json"
+mkdir -p "$work/state" "$work/data"
+/target/debug/machined run --control-plane http://127.0.0.1:8099 --state-dir "$work/state" \
+  --data-dir "$work/data" --host-file "$work/host.json" --pulse "$work/pulse" --runtime fake \
+  > "$work/machined.log" 2>&1 &
+machined=$!
+for _ in $(seq 30); do [[ -s "$work/pulse" ]] && break; sleep 1; done
+[[ -s "$work/pulse" ]] || { cat "$work/machined.log"; echo "no pulse"; exit 1; }
+/target/debug/machined guard --control-plane http://127.0.0.1:8099 --host-file "$work/host.json" \
+  --dir "$work/guard" --pulse "$work/pulse" --no-reboot --every-secs 1 > "$work/guard.log" 2>&1 &
+sleep 15
+kill -0 $machined || { echo "the guard ended a machined that moves"; exit 1; }
+grep -q "txg_sync" "$work/logs" && grep -q "Bearer mh_e2e" "$work/logs" || { echo "no log came"; exit 1; }
+[[ $(grep -c txg_sync "$work/logs") -eq 1 ]] || { echo "the log came twice"; exit 1; }
+kill -STOP $machined
+started=$SECONDS
+while kill -0 $machined 2>/dev/null; do
+  [[ $((SECONDS - started)) -gt 180 ]] && { cat "$work/guard.log"; echo "never ended"; exit 1; }
+  sleep 1
+done
+echo "ended after $((SECONDS - started)) s"
+cat "$work/pulse"; echo; sed 's/\x1b\[[0-9;]*m//g' "$work/guard.log" | cut -c1-220 | head -40
+echo "e2e-guard: PASS"

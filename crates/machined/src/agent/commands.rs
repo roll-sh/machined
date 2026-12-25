@@ -155,7 +155,9 @@ impl<R: Runtime> Agent<R> {
             CommandKind::Delete { .. } => self.delete(m).await.into(),
             CommandKind::Abort { .. } => self.abort(m).await.into(),
             CommandKind::Release { seq, .. } => self.release(m, seq, releasing).await?.into(),
-            CommandKind::Resize { memory_mb, .. } => self.resize(m, memory_mb).await.into(),
+            CommandKind::Resize {
+                memory_mb, disk_gb, ..
+            } => self.resize(m, memory_mb, disk_gb).await.into(),
             CommandKind::SendTo {
                 target,
                 deadline_secs,
@@ -635,13 +637,17 @@ impl<R: Runtime> Agent<R> {
 
     /// More memory for a running machine now (a VM's plugged in live), any size for a stopped
     /// one at its next boot.
-    async fn resize(&self, mut m: Stored, memory_mb: u64) -> Done {
-        let was = m.spec.size.memory_mb;
-        if memory_mb == was {
+    async fn resize(&self, mut m: Stored, memory_mb: u64, disk_gb: Option<u32>) -> Done {
+        let was = m.spec.size;
+        let mut size = was;
+        size.memory_mb = memory_mb;
+        size.disk_gb = disk_gb.unwrap_or(was.disk_gb);
+        if size == was {
             return unchanged(m);
         }
-        let mut size = m.spec.size;
-        size.memory_mb = memory_mb;
+        if size.disk_gb < was.disk_gb {
+            return refuse(ErrorCode::InvalidState, "a disk only gets larger");
+        }
         if let Err(e) = (MachineSpec {
             size,
             ..m.spec.clone()
@@ -653,37 +659,67 @@ impl<R: Runtime> Agent<R> {
         match m.record.state {
             MachineState::Stopped | MachineState::Failed => {}
             MachineState::Running => {
-                if memory_mb < was {
+                if memory_mb < was.memory_mb {
                     return refuse(
                         ErrorCode::InvalidState,
                         "a running machine's memory only grows; stop it to make it smaller",
                     );
                 }
                 // A VM's memory is reserved: the growth must fit above the host's floor.
-                if m.spec.tier == Tier::Vm {
+                if m.spec.tier == Tier::Vm && memory_mb > was.memory_mb {
                     let host = self.runtime.host().await;
-                    let more = (memory_mb - was) << 20;
+                    let more = (memory_mb - was.memory_mb) << 20;
                     if host.memory_available_bytes < self.config.pressure_available_bytes + more {
                         return refuse(
                             ErrorCode::NoCapacity,
                             format!(
                                 "the host can't fit {} MiB more ({} MiB available)",
-                                memory_mb - was,
+                                memory_mb - was.memory_mb,
                                 host.memory_available_bytes >> 20
                             ),
                         );
                     }
                 }
-                if let Err(e) = self.runtime.resize(m.machine(), memory_mb).await {
+                if memory_mb != was.memory_mb
+                    && let Err(e) = self.runtime.resize(m.machine(), memory_mb).await
+                {
                     return (Change::Unchanged(Some(m.record)), Err(e.into()));
+                }
+                // The memory it has now, whatever becomes of its disk.
+                m.spec.size.memory_mb = memory_mb;
+                m.record.size.memory_mb = memory_mb;
+                let mut grown = m.clone();
+                grown.spec.size = size;
+                if size.disk_gb != was.disk_gb
+                    && let Err(e) = self.grow_disk(&grown).await
+                {
+                    warn!(machine = %m.spec.id, error = %e, "making its disk larger");
+                    let error = Err(e.into());
+                    return if memory_mb == was.memory_mb {
+                        (Change::Unchanged(Some(m.record)), error)
+                    } else {
+                        (Change::Put(Box::new(m)), error)
+                    };
                 }
             }
             _ => return invalid(&m, "resize"),
         }
-        info!(machine = %m.spec.id, from_mib = was, to_mib = memory_mb, "resized");
-        m.spec.size.memory_mb = memory_mb;
-        m.record.size.memory_mb = memory_mb;
+        info!(
+            machine = %m.spec.id,
+            from_mib = was.memory_mb, to_mib = memory_mb,
+            from_gb = was.disk_gb, to_gb = size.disk_gb,
+            "resized"
+        );
+        m.spec.size = size;
+        m.record.size = size;
         (Change::Put(Box::new(m)), Ok(()))
+    }
+
+    /// Makes a running machine's disk as large as `m`'s spec says: its volume, what serves it,
+    /// and the filesystem on it, or its VM is told.
+    async fn grow_disk(&self, m: &Stored) -> Result<(), RuntimeError> {
+        self.storage.grow(m.machine()).await?;
+        self.runtime.grow_disk(m.machine()).await
     }
 
     async fn delete(&self, m: Stored) -> Done {

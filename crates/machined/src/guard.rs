@@ -462,7 +462,7 @@ mod linux {
             loop {
                 match self.once() {
                     // More where that came from.
-                    Ok(sent) if sent == BATCH_LINES => wait = Duration::from_millis(200),
+                    Ok(sent) if sent == BATCH_LINES => wait = Duration::from_secs(1),
                     Ok(_) => wait = SHIP_EVERY,
                     Err(e) => {
                         wait = (wait.max(SHIP_EVERY) * 2).min(Duration::from_secs(300));

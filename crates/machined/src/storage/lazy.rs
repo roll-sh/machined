@@ -62,6 +62,11 @@ pub trait Mount: Send + Sync + 'static {
         disks: Arc<Disks>,
         fresh: bool,
     ) -> BoxFuture<'a, Result<()>>;
+    /// The attached volumes may have grown: their devices take the volumes' sizes, and the
+    /// filesystems the host has mounted on them grow to fill them. Safe to repeat.
+    fn grown<'a>(&'a self, _machine: Machine<'a>, _disks: Arc<Disks>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Takes the volumes from where the runtime looks. Unknown ids succeed.
     fn detach<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>>;
     /// Takes away volumes no one serves any more (a previous machined's, whose key is gone)
@@ -261,6 +266,25 @@ impl<M: Mount> Lazy<M> {
         Ok(())
     }
 
+    /// Makes each volume as large as the machine's size asks now (its disk, its checkpoints'
+    /// room for its memory), served and mounted ones too. None gets smaller.
+    async fn grow_to_size(&self, machine: Machine<'_>, disks: &Disks) -> Result<()> {
+        for spec in volume_specs(machine, self.overlay_bytes, self.store.chunk) {
+            // One made by an earlier version may lack a volume.
+            if disks.volume(&spec.name).is_none() {
+                continue;
+            }
+            if disks
+                .grow(&spec.name, spec.size)
+                .await
+                .map_err(lazy_err("growing a volume"))?
+            {
+                info!(machine = %machine.spec.id, volume = %spec.name, bytes = spec.size, "a volume grew");
+            }
+        }
+        Ok(())
+    }
+
     /// The delta stream of `id` from `since` (marks per volume), with `root` to adopt first.
     fn stream(disks: Arc<Disks>, header: Header, since: Vec<u64>) -> Result<Sending> {
         let mut head = MAGIC.to_vec();
@@ -388,10 +412,19 @@ impl<M: Mount> Lazy<M> {
                 h.disks.clone()
             }
         };
+        // The source's may have grown since the snapshot this began with.
+        for (name, size, _) in &header.volumes {
+            if disks.volume(name).is_some() {
+                disks
+                    .grow(name, *size)
+                    .await
+                    .map_err(lazy_err("growing a volume"))?;
+            }
+        }
         let shape: Vec<(String, u64, u32)> = disks
             .volumes
             .iter()
-            .map(|v| (v.name.clone(), v.size, v.chunk))
+            .map(|v| (v.name.clone(), v.size(), v.chunk))
             .collect();
         if shape != header.volumes {
             return Err(internal("the source's volumes aren't shaped like these"));
@@ -492,7 +525,17 @@ impl<M: Mount> Storage for Lazy<M> {
                 disks = self.load(machine, key).await?;
             }
             Self::take_generation(&disks, machine.spec.generation)?;
-            self.mount.attach(machine, disks, false).await
+            self.grow_to_size(machine, &disks).await?;
+            self.mount.attach(machine, disks.clone(), false).await?;
+            self.mount.grown(machine, disks).await
+        })
+    }
+
+    fn grow<'a>(&'a self, machine: Machine<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let disks = self.require(&machine.spec.id)?;
+            self.grow_to_size(machine, &disks).await?;
+            self.mount.grown(machine, disks).await
         })
     }
 
@@ -698,7 +741,7 @@ impl<M: Mount> Storage for Lazy<M> {
                 volumes: disks
                     .volumes
                     .iter()
-                    .map(|v| (v.name.clone(), v.size, v.chunk))
+                    .map(|v| (v.name.clone(), v.size(), v.chunk))
                     .collect(),
             };
             Self::stream(disks, header, since)
@@ -738,7 +781,7 @@ impl<M: Mount> Storage for Lazy<M> {
             let disks = self.disks(&machine.spec.id)?;
             let home = disks.volume("home")?;
             let chunks = home.ids().len() as u64 + u64::from(home.dirty_chunks());
-            Some((chunks * u64::from(home.chunk)).min(home.size))
+            Some((chunks * u64::from(home.chunk)).min(home.size()))
         })
     }
 

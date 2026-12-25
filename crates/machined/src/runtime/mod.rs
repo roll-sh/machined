@@ -225,6 +225,13 @@ pub trait Runtime: Send + Sync + 'static {
         }
     }
 
+    /// A running machine's home disk is as large as its spec says now: the runtime passes that
+    /// on to whoever has to know.
+    fn grow_disk(&self, machine: Machine<'_>) -> impl Future<Output = Result<()>> + Send {
+        let _ = machine;
+        async { Ok(()) }
+    }
+
     /// Why a machine that stopped on its own did, when it was the OOM killer: a message for
     /// its owner. Asked before the machine's sandbox or VMM is cleaned up.
     fn out_of_memory(&self, machine: Machine<'_>) -> impl Future<Output = Option<String>> + Send {

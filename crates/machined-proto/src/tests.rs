@@ -529,6 +529,18 @@ fn the_wire_matches_the_fixtures() {
             kind: CommandKind::Resize {
                 machine: "m_0123456789abcdefghijklmnop".into(),
                 memory_mb: 8192,
+                disk_gb: None,
+            },
+        }),
+    );
+    check(
+        "command_resize_disk",
+        ServerMessage::Command(Command {
+            id: "c_11".into(),
+            kind: CommandKind::Resize {
+                machine: "m_0123456789abcdefghijklmnop".into(),
+                memory_mb: 8192,
+                disk_gb: Some(64),
             },
         }),
     );

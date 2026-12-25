@@ -321,7 +321,17 @@ impl Disks {
                 if root.volumes.len() != local.volumes.len() {
                     return Err(Error::Corrupt("a root with other volumes".into()));
                 }
-                (view_of(&root, Some(at)), Some(bases))
+                let mut view = view_of(&root, Some(at));
+                let mut bases = bases;
+                // Volumes made larger since that snapshot: holes past its end.
+                for (i, (name, size, chunk)) in local.volumes.iter().enumerate() {
+                    if root.volumes[i].size > *size || root.volumes[i].chunk != *chunk {
+                        return Err(Error::Corrupt(format!("a root with another {name}")));
+                    }
+                    bases[i].resize((size / u64::from(*chunk)) as usize, None);
+                    view.pages[i].resize(VolumeRoot::page_count(*size, *chunk), None);
+                }
+                (view, Some(bases))
             }
             None => (
                 View {
@@ -493,6 +503,28 @@ impl Disks {
             .unwrap_or_else(|e| e.into_inner())
             .generation = generation;
         self.save()
+    }
+
+    /// Makes volume `name` at least `size` bytes, while it's in use, and says whether it grew.
+    /// What serves it still has to be told, and the filesystem on it. The next snapshot carries
+    /// the new size; until then a restart here reads it from `state.json`.
+    pub async fn grow(&self, name: &str, size: u64) -> Result<bool> {
+        let _guard = self.writeback.lock().await;
+        let i = self
+            .volumes
+            .iter()
+            .position(|v| v.name == name)
+            .ok_or_else(|| Error::Invalid(format!("no volume {name}")))?;
+        let v = &self.volumes[i];
+        if v.size() >= size {
+            return Ok(false);
+        }
+        v.grow(size)?;
+        self.view.lock().unwrap_or_else(|e| e.into_inner()).pages[i]
+            .resize(VolumeRoot::page_count(size, v.chunk), None);
+        self.local.lock().unwrap_or_else(|e| e.into_inner()).volumes[i].1 = size;
+        self.save()?;
+        Ok(true)
     }
 
     /// Whether anything isn't in the settled snapshot yet.
@@ -773,7 +805,7 @@ impl Disks {
             packs.extend(pages.iter().flatten().map(|b| b.pack));
             volumes.push(VolumeRoot {
                 name: v.name.clone(),
-                size: v.size,
+                size: v.size(),
                 chunk: v.chunk,
                 pages: pages.clone(),
             });
@@ -1011,6 +1043,10 @@ impl Disks {
             view.root_generation = p.generation;
             view.seq = p.seq;
             view.pages = p.pages.clone();
+            // One made larger since this snapshot was taken stays that.
+            for (pages, v) in view.pages.iter_mut().zip(&self.volumes) {
+                pages.resize(VolumeRoot::page_count(v.size(), v.chunk), None);
+            }
             view.hot = p.root.hot.clone();
         }
         for id in &p.pins {

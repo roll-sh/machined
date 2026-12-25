@@ -174,6 +174,10 @@ pub struct Features {
     /// host refuses it as a corrupt one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copies: bool,
+    /// A [`CommandKind::Resize`] makes a machine's disk larger too, while it runs. An older host
+    /// ignores the disk it asks for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resize_disk: bool,
 }
 
 impl Features {
@@ -184,6 +188,7 @@ impl Features {
             update: true,
             own_users: true,
             copies: true,
+            resize_disk: true,
         }
     }
 
@@ -846,13 +851,22 @@ pub enum CommandKind {
     /// back. Never touches a machine the host holds (that's `delete`), so it's safe in any order
     /// with other commands. Answers `ok` without a record, whatever the host had.
     Forget { machine: MachineId, seq: u64 },
-    /// Change the machine's memory. A running machine only grows, and at once: a shared
+    /// Change the machine's memory, and make its disk larger. A running machine only grows, and at once: a shared
     /// machine's limit rises; a VM's memory is plugged in live (virtio-mem) up to four times
     /// what it last cold-booted with (past that it's `invalid_state`: stop it, resize, start).
     /// A stopped or failed machine takes any size at its next boot. A sleeping one is
     /// `invalid_state` (wake it). Growing past what the host can fit is `no_capacity`. The
     /// same size is a no-op success.
-    Resize { machine: MachineId, memory_mb: u64 },
+    ///
+    /// The disk (`disk_gb`, unset: as it is) only ever grows, at once and with the machine
+    /// running: what's in it stays, and nothing in the machine has to do anything. A stopped
+    /// machine's is larger at its next boot.
+    Resize {
+        machine: MachineId,
+        memory_mb: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk_gb: Option<u32>,
+    },
 }
 
 /// What a `prepare` leaves the machine as.

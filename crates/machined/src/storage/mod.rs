@@ -58,6 +58,16 @@ pub trait Storage: Send + Sync + 'static {
     /// Puts the volumes held here where the runtime looks (after a restart, what an adoption
     /// or a move brought). Safe to repeat.
     fn open<'a>(&'a self, machine: Machine<'a>, key: &'a DiskKey) -> BoxFuture<'a, Result<()>>;
+    /// Makes the volumes held here as large as the machine's size asks, while they're in use.
+    /// (What isn't held here grows when it's opened.) A host without lazy volumes can't.
+    fn grow<'a>(&'a self, _: Machine<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(RuntimeError::new(
+                machined_proto::ErrorCode::InvalidState,
+                "this host can't make a disk larger while it's in use",
+            ))
+        })
+    }
     /// The machine's volumes as snapshot `at` holds them (a wake or a restore from object
     /// storage): only its root and index pages are fetched. Whatever was here is replaced.
     /// Not yet where the runtime looks: [`Storage::open`] does that.

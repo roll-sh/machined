@@ -27,6 +27,7 @@ pub enum Op {
     MigrateSend,
     MigrateReceive,
     Resize,
+    GrowDisk,
     Warm,
 }
 
@@ -40,6 +41,8 @@ const MAX_MIGRATION: u64 = 64 << 20;
 
 #[derive(Clone, Debug, Default)]
 struct FakeMachine {
+    /// Its disk after it was made larger live.
+    disk_gb: Option<u32>,
     /// Its memory after a live resize.
     memory_mb: Option<u64>,
     running: bool,
@@ -174,6 +177,11 @@ impl Fake {
         if let Some(m) = self.lock().machines.get_mut(id) {
             m.broken_checkpoint = true;
         }
+    }
+
+    /// A running machine's disk after it was made larger, if it was.
+    pub fn disk_grown(&self, id: &str) -> Option<u32> {
+        self.lock().machines.get(id).and_then(|m| m.disk_gb)
     }
 
     /// A running machine's memory after a live resize, if it had one.
@@ -429,6 +437,17 @@ impl Runtime for Fake {
             .filter(|m| m.running)
             .ok_or_else(|| RuntimeError::internal("no running machine to resize"))?;
         m.memory_mb = Some(memory_mb);
+        Ok(())
+    }
+
+    async fn grow_disk(&self, machine: Machine<'_>) -> Result<()> {
+        let mut state = self.enter(Op::GrowDisk)?;
+        let m = state
+            .machines
+            .get_mut(&machine.spec.id)
+            .filter(|m| m.running)
+            .ok_or_else(|| RuntimeError::internal("no running machine to resize"))?;
+        m.disk_gb = Some(machine.spec.size.disk_gb);
         Ok(())
     }
 

@@ -430,6 +430,7 @@ impl<R: Runtime> Agent<R> {
                 update: self.config.update.is_some(),
                 own_users: true,
                 copies: true,
+                resize_disk: self.storage.replication(),
             },
             ..usage::facts(
                 &self.runtime.host().await,

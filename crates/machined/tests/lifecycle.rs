@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use common::*;
 use machined::runtime::fake::{Fake, Op};
+use machined::storage::Storage as _;
 use machined_proto::{
     Cause, CommandKind, ErrorCode, HostMessage, MachineState, MemoryHealth, Outcome, ServerMessage,
     Tier, WakeKind,
@@ -300,7 +301,8 @@ async fn usage_says_when_a_machine_is_throttled_swapping_or_thrashing() {
 async fn usage_says_when_a_machine_is_starved_of_cpu_but_not_when_it_uses_all_it_bought() {
     let mut cp = ControlPlane::start().await;
     let mut host = Host::new(&cp);
-    host.config.usage_interval = Duration::from_millis(50);
+    // Long enough that a late tick of the counters below hardly shows.
+    host.config.usage_interval = Duration::from_millis(200);
     host.config.starve_after = Duration::from_millis(300);
     host.start();
     let mut link = cp.next_link().await;
@@ -437,6 +439,7 @@ async fn a_running_machine_grows_its_memory_live_and_a_stopped_one_takes_any_siz
     let resize = |m: &str, memory_mb| CommandKind::Resize {
         machine: m.into(),
         memory_mb,
+        disk_gb: None,
     };
     let refused = |reply: &machined_proto::Reply| match &reply.outcome {
         Outcome::Error { error } => error.clone(),
@@ -482,6 +485,67 @@ async fn a_running_machine_grows_its_memory_live_and_a_stopped_one_takes_any_siz
         host.runtime.resized("m_a"),
         None,
         "a cold boot at its new size"
+    );
+}
+
+#[tokio::test]
+async fn a_disk_grows_under_its_running_machine_and_at_the_next_start_of_a_stopped_one() {
+    let mut cp = ControlPlane::start().await;
+    let mut host = Host::replicating(&cp);
+    host.start();
+    let mut link = cp.next_link().await;
+    assert!(link.hello_full().await.facts.features.resize_disk);
+    link.send(ServerMessage::Keys {
+        keys: vec![key("m_a", 1)],
+    });
+    let created = link.run("c_1", create("m_a")).await;
+    let size = ok_record(&created).size;
+    host.disks().write("m_a", "notes", b"kept").await;
+    let resize = |disk_gb| CommandKind::Resize {
+        machine: "m_a".into(),
+        memory_mb: size.memory_mb,
+        disk_gb: Some(disk_gb),
+    };
+    let volume = |host: &Host| {
+        host.disks()
+            .disks("m_a")
+            .unwrap()
+            .volume("home")
+            .unwrap()
+            .size()
+    };
+
+    let grown = link.run("c_2", resize(size.disk_gb + 8)).await;
+    assert_eq!(ok_record(&grown).size.disk_gb, size.disk_gb + 8);
+    assert_eq!(volume(&host), u64::from(size.disk_gb + 8) << 30);
+    assert_eq!(host.runtime.disk_grown("m_a"), Some(size.disk_gb + 8));
+    let smaller = link.run("c_3", resize(size.disk_gb)).await;
+    match &smaller.outcome {
+        Outcome::Error { error } => assert_eq!(error.code, ErrorCode::InvalidState),
+        o => panic!("a disk got smaller: {o:?}"),
+    }
+
+    link.run(
+        "c_4",
+        CommandKind::Stop {
+            machine: "m_a".into(),
+        },
+    )
+    .await;
+    link.run("c_5", resize(size.disk_gb + 16)).await;
+    link.run(
+        "c_6",
+        CommandKind::Start {
+            machine: "m_a".into(),
+            env: None,
+            image: None,
+        },
+    )
+    .await;
+    assert_eq!(volume(&host), u64::from(size.disk_gb + 16) << 30);
+    assert_eq!(
+        host.disks().read("m_a", "notes").await.as_deref(),
+        Some(&b"kept"[..])
     );
 }
 

@@ -824,3 +824,56 @@ async fn a_wake_records_its_working_set_and_the_next_wake_prefetches_it_first() 
     .unwrap();
     assert_eq!(again.first_warmth(), (3, 3));
 }
+
+#[tokio::test]
+async fn a_volume_grows_in_use_whatever_its_write_back_is_doing() {
+    let bucket = Arc::new(Memory::new());
+    let k = key(1);
+    let h = host(&bucket, "boot");
+    let d = h.create("m_1", "d_one", &k).await;
+    let home = d.volume("home").unwrap().clone();
+    let old = pattern(1, MIB as usize);
+    home.write(15 * MIB, &old).await.unwrap();
+    // A snapshot of the old size is on its way up as it grows, past its last index page.
+    let p = d.prepare(&h.spool(), false).await.unwrap().unwrap();
+    assert!(d.grow("home", 96 * MIB).await.unwrap());
+    assert!(!d.grow("home", 96 * MIB).await.unwrap(), "it's that size");
+    assert!(!d.grow("home", 32 * MIB).await.unwrap(), "never smaller");
+    assert_eq!(home.size(), 96 * MIB);
+    let new = pattern(2, MIB as usize);
+    home.write(90 * MIB, &new).await.unwrap();
+    d.upload(&p).await.unwrap();
+    d.settle(p).await.unwrap();
+    let good = async |d: &Disks, when: &str| {
+        assert_eq!(d.volume("home").unwrap().size(), 96 * MIB, "{when}");
+        assert_eq!(read(d, "home", 15 * MIB, old.len()).await, old, "{when}");
+        assert_eq!(read(d, "home", 90 * MIB, new.len()).await, new, "{when}");
+        assert_eq!(read(d, "home", 40 * MIB, 4096).await, [0; 4096], "{when}");
+    };
+    good(&d, "settled").await;
+    assert!(home.write(96 * MIB - 1, &[1; 2]).await.is_err());
+    d.flush().await.unwrap();
+    drop((home, d));
+
+    // The power goes: its newest snapshot is still the smaller one.
+    let Host { dir, .. } = h;
+    let h = host_in(dir, &bucket, "another boot");
+    let d = Disks::open(h.store.clone(), "m_1", k.clone(), &h.machine_dir("m_1"))
+        .await
+        .unwrap();
+    good(&d, "after a power loss").await;
+    let at = h.write_back(&d).await;
+    let other = host(&bucket, "boot3");
+    let e = Disks::adopt(
+        other.store.clone(),
+        "m_1",
+        2,
+        "d_one",
+        k.clone(),
+        &other.machine_dir("m_1"),
+        at,
+    )
+    .await
+    .unwrap();
+    good(&e, "elsewhere").await;
+}

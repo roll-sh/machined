@@ -575,6 +575,7 @@ impl Run {
                 CommandKind::Resize {
                     machine: ID.into(),
                     memory_mb: 512,
+                    disk_gb: None,
                 },
             )
             .await?
