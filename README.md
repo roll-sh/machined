@@ -533,33 +533,27 @@ the installer bundle, its SHA-256 and the build's version) to a host whose facts
    a link, a device or a repeated name is refused), beside the files they replace:
    `/usr/local/bin/machined` (the binary that's running, `current_exe`) and `--vm-init`
    (`/usr/local/lib/machined/machined-init`, put there on a server without KVM too).
-3. The new `machined --version` must run and name the version asked for (the git revision,
-   by its first 7 or more characters).
-4. machined waits for a quiet host: no command running (every command holds a gate shared; the
+3. machined waits for a quiet host: no command running (every command holds a gate shared; the
    update takes it alone, and commands that arrive meanwhile wait and are resent by the control
    plane after the restart), no move in flight on either side, no write-back running (none
    starts while it waits). Not quiet within 5 minutes: the update fails and nothing is replaced.
-5. Each old file is kept as `<name>.prev` (a hard link), then the new one is renamed over it, so
-   whoever opens the path gets the old file or the new one. machined-init goes first; if
-   machined can't follow, machined-init is put back.
-6. machined becomes the new one in the same process (`exec`), and hands it the connections the
-   kernel reads and writes volumes on (`nbd::hand_over`, `MACHINED_DEVICES`): every request is
-   answered first, so none is lost. A disk still busy after 30 s isn't handed over but served
-   again on a new connection; requests get a deadline of 10 s before the change
-   (`nbd::settle`), so what it lost is sent again by then, not after the usual 600 s. Sandboxes and VMs keep running and the new
-   machined finds them again, as after any restart; their volumes are served again once their
-   keys come over the link, side by side, and until then nothing that needs a machine's disk
-   touches it. Its hello's `machined_version` is the new revision. If the `exec` fails, machined
-   exits and systemd starts the new one (`Restart=always`).
+4. It runs the new `machined --version`, which takes over (`takeover.rs`): it waits for a moment in
+   which no thread of the old machined waits for a disk that machined itself serves (such a thread
+   can't be killed, and until it ends no new machined is started; machined syncs machines' disks
+   in processes of their own for the same reason), puts the files in place, ends the old machined
+   and restarts the service. Each old file is kept as `<name>.prev` (a hard link), and the new one
+   is renamed over it, so whoever opens the path gets the old file or the new one.
+5. Sandboxes and VMs keep running and the new machined finds them again, as after any restart;
+   their volumes are served again once their keys come over the link, side by side, and until then
+   nothing that needs a machine's disk touches it. What the old machined left unanswered the
+   kernel sends to the new one within about a second (docs/lazy.md). Its hello's
+   `machined_version` is the new revision.
+6. If no disk is served again within a minute, the new build puts the old files back and restarts
+   the service; the kernel log says so.
 
-From a build that can't hand over (before `nbd::hand_over`), step 3 does the rest: the new
-`machined --version`, run by the old one, gives the disks' requests a deadline of a second, puts
-the files in place and restarts the service (`takeover.rs`). It waits for no quiet host: a
-write-back or a command it cuts short is done again, as after a crash. It ends the old machined only
-while none of its threads waits for a disk that machined itself serves: such a thread can't be
-killed, and until it ends no new machined is started. (machined syncs machines' disks in processes
-of their own for the same reason.) If no disk is served again within a minute, it puts the old
-files back and restarts the service; the kernel log says so.
+The new build does all of this itself from step 4 on, so a build is only ever as hard to update
+*from* as its first three steps. A machined that crashes comes back the same way: systemd starts
+it, and a disk waits for that and up to 5 s more.
 
 Any failure sends `update_failed` with why (never the URL, which is a credential). Rolling back
 is another update to the old bundle, or by hand: `mv /usr/local/bin/machined.prev
@@ -568,9 +562,8 @@ build is from (`build.rs`: `MACHINED_GIT_REV`, else `git rev-parse --short=12 HE
 build in Docker without `.git` sets `MACHINED_GIT_REV`.
 
 `scripts/e2e-moves.sh` with `E2E_UPGRADE_FROM=<revision>` updates a host back and forth under
-gVisor sandboxes that write and read back all the time. Not verified: an update with VMs running,
-and one on a real host. The first update *from* a revision that still exits (up to `fcc8f56`)
-goes through the takeover above; `E2E_UPGRADE_BROKEN=1` rehearses its undo.
+gVisor sandboxes that write and read back all the time, and kills it in between;
+`E2E_UPGRADE_BROKEN=1` rehearses the undo. Not verified: an update with VMs running.
 
 ## Running it
 

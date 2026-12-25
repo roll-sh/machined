@@ -70,8 +70,14 @@ by machined (`machined_lazy::nbd`).
     host, not a redesign. NBD's netlink interface has what we need meanwhile: a dead-connection
     timeout so the kernel holds I/O while machined restarts (`DEAD_CONN_SECS`, 300 s) and
     `NBD_CMD_RECONFIGURE` to hand the same device a new socket.
-  - *A request the kernel loses stands still for ten minutes* (`REQUEST_SECS`), and so does what
-    waits on it: a journal commit, a save, a sleep. Before Linux 6.14 (`nbd: fix partial
+  - *A request nobody answers stands still, and so does what waits on it*: a journal commit, a
+    save, a sleep. A machined that ends (an update, a crash) takes what it had read off the
+    connection with it. The devices have no NBD timeout (0): the kernel then never drops a
+    connection for being slow, but looks at each waiting request every 5 s (`RESEND_SECS`) and
+    sends it again if the connection it went out on was replaced since. So a crash costs a disk
+    machined's restart and at most those 5 s; until 2026-12-25 the timeout was 600 s, and it cost
+    ten minutes.
+  - *The kernel can lose one by itself.* Before Linux 6.14 (`nbd: fix partial
     sending`, 8337b029f788; Ubuntu 24.04's 6.8 lacks it) the driver lost them by itself: a signal
     that cut a send to a full socket short made the request go on under another tag, the answer
     was a "Double reply" or "Unexpected reply" (`dmesg`), and the connection dropped with

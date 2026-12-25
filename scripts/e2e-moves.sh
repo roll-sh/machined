@@ -28,7 +28,8 @@
 # E2E_GROW=1 runs only a disk that grows under its machine, then moves (e2e_moves.rs, `growing`).
 # E2E_UPGRADE_FROM=<revision> runs only machined's updates under running machines (e2e_moves.rs,
 # `upgrades`): host a starts as that revision's build and is updated to this tree's, then to this
-# tree's again five times, with E2E_UPGRADE_MACHINES (1) machines writing all the time.
+# tree's again five times, with E2E_UPGRADE_MACHINES (1) machines writing all the time. In between
+# its machined is killed four times, as a crash would, and at the end it stands still for a while.
 # Each says how long a program there waited for its disk, and more than E2E_UPGRADE_STALL (6)
 # seconds fails.
 # E2E_UPGRADE_BROKEN=1 never starts the new build: the old one must be put back, with nothing lost.
@@ -138,10 +139,10 @@ if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then
     E2E_UPGRADES="00000000b001=/tmp/00000000b001.tar.gz,"
   fi
   # Back and forth, so what an update leaves behind meets the next one.
-  for rev in 00000000b002 00000000b001 00000000b002 00000000b001 00000000b002; do
-    E2E_UPGRADES+="$rev=/tmp/$rev.tar.gz,"
+  for rev in 00000000b002 00000000b001 00000000b002 00000000b001; do
+    E2E_UPGRADES+="$rev=/tmp/$rev.tar.gz,crash,"
   done
-  E2E_UPGRADES=${E2E_UPGRADES%,}
+  E2E_UPGRADES+="00000000b002=/tmp/00000000b002.tar.gz"
   dmesg_from=$(dmesg | wc -l)
 fi
 
@@ -333,7 +334,7 @@ if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then
   fi
   # Answers the kernel couldn't match to a request: it drops the connection, and what was in
   # flight waits out its deadline (nbd.rs, KERNEL_SNDBUF).
-  lost=$(dmesg | tail -n "+$((dmesg_from + 1))" | grep -cE "block nbd[0-9]+: (Double|Unexpected|Suspicious) reply" || true)
+  lost=$(dmesg | tail -n "+$((dmesg_from + 1))" | grep -cE "block nbd[0-9]+: (Double|Unexpected|Suspicious) reply|Connection timed out" || true)
   echo "e2e-moves: $lost answers the kernel didn't know"
   if [[ $lost -gt 0 && ${E2E_UPGRADE_SKIP_OLD:-} == 1 ]]; then
     echo "FAIL: disks lost their connection"

@@ -35,8 +35,7 @@ pub const GAP_MAX: u64 = 256 << 10;
 
 /// How long a demand read waits out object storage, or the link to the control plane, failing.
 /// The machine sees a slow disk meanwhile; past it, a read that failed (its filesystem may stop
-/// at one). Well inside the kernel's own limit on a request ([`crate::nbd`]'s `REQUEST_SECS`),
-/// twice over: a read that joined a failed fetch makes one of its own.
+/// at one). The kernel itself waits for as long as it takes ([`crate::nbd`]).
 pub const PATIENCE: Duration = Duration::from_secs(240);
 const RETRY_FIRST: Duration = Duration::from_millis(100);
 const RETRY_MAX: Duration = Duration::from_secs(5);

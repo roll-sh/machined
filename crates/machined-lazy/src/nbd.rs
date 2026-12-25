@@ -67,27 +67,10 @@ pub enum End {
     /// The connection went without a word (a request ran past its time): the kernel still holds
     /// the device and its I/O, and waits for another one ([`linux::reconfigure`]).
     Lost,
-    /// Told to stop: everything read off the connection is answered, and what the kernel sent
-    /// since waits in it for whoever serves it next.
-    Stopped,
 }
 
 /// Serves `volume` on `stream` until the kernel disconnects (or the stream ends).
 pub async fn serve<S>(volume: Arc<Volume>, stream: S) -> std::io::Result<End>
-where
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    let (_never, stop) = tokio::sync::watch::channel(false);
-    serve_until(volume, stream, stop).await.map(|(end, _)| end)
-}
-
-/// [`serve`], until `stop` turns true: then ([`End::Stopped`]) the connection comes back, between
-/// two requests and with none unanswered.
-pub async fn serve_until<S>(
-    volume: Arc<Volume>,
-    stream: S,
-    stop: tokio::sync::watch::Receiver<bool>,
-) -> std::io::Result<(End, Option<S>)>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -105,33 +88,34 @@ where
             }
         }
         wr.flush().await?;
-        Ok::<_, std::io::Error>(wr)
+        Ok::<_, std::io::Error>(())
     });
-    let result = requests(&volume, &mut rd, &tx, stop).await;
+    let result = requests(&volume, &mut rd, &tx).await;
     drop(tx);
+    let end = match result {
+        Ok(End::Disconnected) => End::Disconnected,
+        // Nobody reads the answers any more: a read still waiting for object storage must not
+        // keep the kernel from its next connection.
+        other => {
+            writer.abort();
+            return other;
+        }
+    };
     // Ends once every request in flight has answered (each holds a sender).
-    let written = writer
+    writer
         .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-    let end = result?;
-    match written {
-        Ok(wr) if end == End::Stopped => Ok((end, Some(rd.unsplit(wr)))),
-        // Answers nobody was left to read are what a lost connection is.
-        Err(_) if end == End::Stopped => Ok((End::Lost, None)),
-        Err(e) if end == End::Disconnected => Err(e),
-        _ => Ok((end, None)),
-    }
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))?;
+    Ok(end)
 }
 
 async fn requests<R: AsyncRead + Unpin>(
     volume: &Arc<Volume>,
     rd: &mut R,
     tx: &mpsc::Sender<Reply>,
-    stop: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<End> {
     // Writes in flight, which a connection's end waits for.
     let inflight = Arc::new(tokio::sync::RwLock::new(()));
-    let end = until_the_end(volume, rd, tx, &inflight, stop).await;
+    let end = until_the_end(volume, rd, tx, &inflight).await;
     // However it ended, its writes are over before it's said to be: the kernel sends a lost
     // connection's unanswered writes again on the next one, and an old one finishing late would
     // undo whatever was written there since.
@@ -144,16 +128,10 @@ async fn until_the_end<R: AsyncRead + Unpin>(
     rd: &mut R,
     tx: &mpsc::Sender<Reply>,
     inflight: &Arc<tokio::sync::RwLock<()>>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<End> {
     loop {
         let mut head = [0u8; 28];
-        // Stops only between requests: a `read` dropped here took nothing off the connection.
-        let first = tokio::select! {
-            biased;
-            Ok(_) = stop.wait_for(|stop| *stop) => return Ok(End::Stopped),
-            n = rd.read(&mut head) => n?,
-        };
+        let first = rd.read(&mut head).await?;
         if first == 0 {
             return Ok(End::Lost);
         }
@@ -321,8 +299,12 @@ pub mod linux {
 
     /// How long the kernel holds I/O while no server is connected (a machined restart).
     pub const DEAD_CONN_SECS: u64 = 300;
-    /// How long one request may take before the kernel gives up on it.
-    pub const REQUEST_SECS: u64 = 600;
+    /// How often the kernel looks at a request that isn't answered yet: one sent on a connection
+    /// that was replaced since is sent again.
+    pub const RESEND_SECS: u64 = 5;
+    /// What the kernel's NBD calls a request's timeout. 0: a request may take as long as it does,
+    /// and never costs the device its connection.
+    const NO_TIMEOUT: u64 = 0;
 
     struct Attrs(Vec<u8>);
 
@@ -488,7 +470,7 @@ pub mod linux {
         }
         a.u64(NBD_ATTR_SIZE_BYTES, size);
         a.u64(NBD_ATTR_BLOCK_SIZE_BYTES, 4096);
-        a.u64(NBD_ATTR_TIMEOUT, REQUEST_SECS);
+        a.u64(NBD_ATTR_TIMEOUT, NO_TIMEOUT);
         a.u64(NBD_ATTR_DEAD_CONN_TIMEOUT, DEAD_CONN_SECS);
         a.u64(NBD_ATTR_SERVER_FLAGS, super::SERVER_FLAGS);
         a.u64(NBD_ATTR_CLIENT_FLAGS, 0);
@@ -506,8 +488,20 @@ pub mod linux {
         let family = family(&sock)?;
         let mut a = Attrs(Vec::new());
         a.u32(NBD_ATTR_INDEX, index);
+        a.u64(NBD_ATTR_TIMEOUT, NO_TIMEOUT);
         a.u64(NBD_ATTR_DEAD_CONN_TIMEOUT, DEAD_CONN_SECS);
         a.nested(NBD_ATTR_SOCKETS, sockets(fd));
+        request(&sock, family, NBD_CMD_RECONFIGURE, &a).map(drop)
+    }
+
+    /// Device `index`'s requests may take as long as they do ([`NO_TIMEOUT`]): a machined before
+    /// this one gave them ten minutes.
+    pub fn no_timeout(index: u32) -> io::Result<()> {
+        let sock = socket()?;
+        let family = family(&sock)?;
+        let mut a = Attrs(Vec::new());
+        a.u32(NBD_ATTR_INDEX, index);
+        a.u64(NBD_ATTR_TIMEOUT, NO_TIMEOUT);
         request(&sock, family, NBD_CMD_RECONFIGURE, &a).map(drop)
     }
 
@@ -540,36 +534,51 @@ pub mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use attach::{Attached, attach, free_device, hand_over, inherit, reattach};
+pub use attach::{Attached, attach, free_device, reattach};
 
 #[cfg(target_os = "linux")]
 pub use patience::{restore_all, served_again, settle};
 
-/// How long the kernel waits for an answer before it sends a request again.
+/// What becomes of a request a machined read and never answered, because it ended.
 ///
-/// A request a machined read and never answered, because it ended, is only sent to the next one
-/// after its own deadline, [`linux::REQUEST_SECS`]: ten minutes, in which whatever waits on it (a
-/// program, a filesystem's journal) stands still. A deadline is the device's `io_timeout` as it was
-/// when the request started, so with a short one set a little before machined is replaced, what's
-/// lost then is sent again within seconds. Nothing fails either way: with one connection and a
-/// timeout, the kernel's NBD puts a request that ran out of time back in the queue.
+/// With no NBD timeout ([`linux::no_timeout`]) the kernel looks at each unanswered request every
+/// `io_timeout` of its device, as that was when the request started. While the connection it was
+/// sent on is the device's, it goes on waiting: a read may wait minutes for object storage. Once
+/// there's a new connection (`reattach`), the request is sent again on it. So what a machined
+/// takes with it is done [`linux::RESEND_SECS`] after the next one serves the disk, whether it was
+/// updated or crashed.
+///
+/// With an NBD timeout (ten minutes, before this) the kernel drops the connection of a request
+/// that takes longer, so it can't be short, and what a crash loses waits all of it.
 #[cfg(target_os = "linux")]
 mod patience {
     use std::io;
     use std::time::Duration;
 
-    fn set(index: u32, patience: Duration) -> io::Result<()> {
-        let path = format!("/sys/block/nbd{index}/queue/io_timeout");
-        match std::fs::write(&path, patience.as_millis().to_string()) {
+    const RESEND: Duration = Duration::from_secs(super::linux::RESEND_SECS);
+
+    fn path(index: u32) -> String {
+        format!("/sys/block/nbd{index}/queue/io_timeout")
+    }
+
+    /// `None` for a device that was taken away.
+    fn get(index: u32) -> Option<Duration> {
+        let ms = std::fs::read_to_string(path(index)).ok()?;
+        ms.trim().parse().ok().map(Duration::from_millis)
+    }
+
+    fn set(index: u32, every: Duration) -> io::Result<()> {
+        let path = path(index);
+        match std::fs::write(&path, every.as_millis().to_string()) {
             // Taken away meanwhile.
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             other => other.map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}"))),
         }
     }
 
-    /// Back to [`super::linux::REQUEST_SECS`], for a device that's served again.
+    /// Every [`super::linux::RESEND_SECS`], for a device that's served.
     pub fn restore(index: u32) -> io::Result<()> {
-        set(index, Duration::from_secs(super::linux::REQUEST_SECS))
+        set(index, RESEND)
     }
 
     /// The devices connected on this host.
@@ -586,30 +595,38 @@ mod patience {
         Ok(found)
     }
 
-    /// Gives every connected device the deadline `short`, for a machined about to be replaced, and
-    /// lets what still has the usual one be answered for `wait`. The device's `inflight` can't tell
-    /// when that's over: it leaves out flushes, which take the longest. Answers the devices. An answer that takes longer than `short` costs a new connection and the request
-    /// again, not an error.
+    /// Has the kernel look at every connected device's requests every `short`, for a machined
+    /// about to be replaced. Answers the devices.
+    ///
+    /// Requests from a machined that gave them minutes keep those, so they get `wait` to be
+    /// answered in (a device's `inflight` can't tell when that's over: it leaves out flushes, which
+    /// take the longest); the others are sent again soon enough.
     pub fn settle(short: Duration, wait: Duration) -> io::Result<Vec<u32>> {
         let devices = connected()?;
+        let mut long = false;
         for &index in &devices {
+            if get(index).is_some_and(|now| now > RESEND) {
+                long = true;
+                // Without it, an answer that takes longer than `short` costs the device a new
+                // connection and its requests are sent again: slower, not wrong.
+                if let Err(e) = super::linux::no_timeout(index) {
+                    tracing::warn!(index, error = %e, "a device keeps its timeout");
+                }
+            }
             set(index, short)?;
         }
         if !devices.is_empty() {
-            std::thread::sleep(wait);
+            std::thread::sleep(if long { wait } else { short });
         }
         Ok(devices)
     }
 
-    /// Whether device `index` is served by the machined that came after [`settle`]: it has its
-    /// usual deadline again (`reattach`).
+    /// Whether device `index` is served by the machined that came after [`settle`] (`reattach`).
     pub fn served_again(index: u32) -> bool {
-        std::fs::read_to_string(format!("/sys/block/nbd{index}/queue/io_timeout"))
-            .is_ok_and(|ms| ms.trim() == (super::linux::REQUEST_SECS * 1000).to_string())
+        get(index) == Some(RESEND)
     }
 
-    /// [`restore`] for every connected device: the update [`settle`] was for is over, or never
-    /// came.
+    /// [`restore`] for every connected device: the update [`settle`] was for never came.
     pub fn restore_all() -> io::Result<()> {
         connected()?.into_iter().try_for_each(restore)
     }
@@ -726,80 +743,6 @@ mod attach {
     /// apart: well inside the time it holds the device's I/O ([`super::linux::DEAD_CONN_SECS`]).
     const AGAIN: u32 = 120;
 
-    /// Every device served here, and the connections handed over by a machined before this one.
-    struct Handover {
-        stop: tokio::sync::watch::Sender<bool>,
-        serving: std::collections::HashSet<u32>,
-        stopped: Vec<(u32, std::os::unix::net::UnixStream)>,
-        inherited: std::collections::HashMap<u32, std::os::unix::net::UnixStream>,
-    }
-
-    fn handover() -> std::sync::MutexGuard<'static, Handover> {
-        static HANDOVER: std::sync::OnceLock<std::sync::Mutex<Handover>> =
-            std::sync::OnceLock::new();
-        HANDOVER
-            .get_or_init(|| {
-                std::sync::Mutex::new(Handover {
-                    stop: tokio::sync::watch::Sender::new(false),
-                    serving: Default::default(),
-                    stopped: Vec::new(),
-                    inherited: Default::default(),
-                })
-            })
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Stops serving every device here, each once what it was asked is answered, and leaves their
-    /// connections open for the process this one becomes (`exec`): what it passes to
-    /// [`inherit`]. The kernel never sees one drop, so no request is lost: one unanswered on a
-    /// connection that closes is only sent again after [`super::linux::REQUEST_SECS`]. A device
-    /// still busy after `within` isn't in it: the next process gives the kernel a new connection.
-    pub async fn hand_over(within: std::time::Duration) -> String {
-        let _ = handover().stop.send(true);
-        let until = std::time::Instant::now() + within;
-        while !handover().serving.is_empty() && std::time::Instant::now() < until {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-        let mut handover = handover();
-        if !handover.serving.is_empty() {
-            tracing::warn!(devices = ?handover.serving, "devices still busy: not handed over");
-        }
-        let mut passed = Vec::new();
-        for (index, stream) in std::mem::take(&mut handover.stopped) {
-            use std::os::fd::IntoRawFd;
-            // SAFETY: a descriptor we own.
-            if unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_SETFD, 0) } == 0 {
-                passed.push(format!("{index}:{}", stream.into_raw_fd()));
-            }
-        }
-        passed.join(",")
-    }
-
-    /// Takes the connections [`hand_over`] left open in the process this one was: each serves its
-    /// device again at [`reattach`].
-    ///
-    /// # Safety
-    /// `passed` must come from [`hand_over`] in this same process, before its `exec`, and be taken
-    /// once: the descriptors it names become ours.
-    pub unsafe fn inherit(passed: &str) {
-        let mut handover = handover();
-        for one in passed.split(',') {
-            let Some((index, fd)) = one.split_once(':') else {
-                continue;
-            };
-            let (Ok(index), Ok(fd)) = (index.parse::<u32>(), fd.parse::<i32>()) else {
-                continue;
-            };
-            // Closed on the next exec, as every descriptor here (and never one that isn't open).
-            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-                continue;
-            }
-            let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
-            handover.inherited.insert(index, stream);
-        }
-    }
-
     /// Serves `volume`, device `index`, on `ours` on `io`: the runtime that does nothing but
     /// volumes' I/O, so no blocking call elsewhere in the process (a `stat` of a path on this
     /// very device) can stand between the kernel and its answer. A connection the kernel gave up
@@ -811,30 +754,18 @@ mod attach {
         volume: Arc<Volume>,
         ours: std::os::unix::net::UnixStream,
     ) -> tokio::task::JoinHandle<io::Result<()>> {
-        let stop = {
-            let mut handover = handover();
-            handover.serving.insert(index);
-            handover.stop.subscribe()
-        };
         io.spawn(async move {
-            let _serving = Serving(index);
             let name = volume.name.clone();
             let mut ours = ours;
             loop {
                 // Registered with the serving runtime's reactor, not the caller's.
                 let stream = tokio::net::UnixStream::from_std(ours)?;
-                match super::serve_until(volume.clone(), stream, stop.clone()).await {
-                    Ok((super::End::Stopped, stream)) => {
-                        if let Some(stream) = stream {
-                            handover().stopped.push((index, stream.into_std()?));
-                        }
-                        return Ok(());
-                    }
-                    Ok((super::End::Disconnected, _)) => {
+                match super::serve(volume.clone(), stream).await {
+                    Ok(super::End::Disconnected) => {
                         tracing::debug!(volume = %name, "serving a volume ended");
                         return Ok(());
                     }
-                    Ok((super::End::Lost, _)) => {
+                    Ok(super::End::Lost) => {
                         tracing::warn!(volume = %name, index, "the kernel dropped a volume's connection: serving it again");
                     }
                     Err(e) => {
@@ -846,12 +777,10 @@ mod attach {
         })
     }
 
-    /// A device being served, until this drops.
-    struct Serving(u32);
-
-    impl Drop for Serving {
-        fn drop(&mut self) {
-            handover().serving.remove(&self.0);
+    /// After each new connection, which sets the kernel's own 30 s.
+    fn resend(index: u32) {
+        if let Err(e) = super::patience::restore(index) {
+            tracing::warn!(index, error = %e, "a device's lost requests are sent again later");
         }
     }
 
@@ -864,7 +793,10 @@ mod attach {
             }
             let (kernel, ours) = pair()?;
             match super::linux::reconfigure(index, kernel.as_raw_fd()) {
-                Ok(()) => return Ok(ours),
+                Ok(()) => {
+                    resend(index);
+                    return Ok(ours);
+                }
                 Err(e) => last = e,
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -902,8 +834,7 @@ mod attach {
             let index = free_device()?;
             match super::linux::connect(kernel.as_raw_fd(), volume.size(), Some(index)) {
                 Ok(index) => {
-                    // What an earlier machined served there is over.
-                    handover().inherited.remove(&index);
+                    resend(index);
                     let serving = spawn_serving(io, index, volume, ours);
                     return Ok(Attached { index, serving });
                 }
@@ -914,27 +845,17 @@ mod attach {
         Err(last.unwrap_or_else(|| io::Error::other("no free NBD device")))
     }
 
-    /// Serves `volume` again on device `index`, which a previous machined served: on the
-    /// connection it handed over ([`inherit`]), else on a new one. The kernel held the device's I/O
-    /// meanwhile.
+    /// Serves `volume` again on device `index`, which a previous machined served, on a new
+    /// connection. The kernel held the device's I/O meanwhile, and sends again what that one left
+    /// unanswered.
     pub fn reattach(
         index: u32,
         volume: Arc<Volume>,
         io: &tokio::runtime::Handle,
     ) -> io::Result<Attached> {
-        let inherited = handover().inherited.remove(&index);
-        let ours = match inherited {
-            Some(ours) => ours,
-            None => {
-                let (kernel, ours) = pair()?;
-                super::linux::reconfigure(index, kernel.as_raw_fd())?;
-                ours
-            }
-        };
-        // What an update shortened it to ([`super::settle`]).
-        if let Err(e) = super::patience::restore(index) {
-            tracing::warn!(index, error = %e, "a device keeps its short deadline");
-        }
+        let (kernel, ours) = pair()?;
+        super::linux::reconfigure(index, kernel.as_raw_fd())?;
+        resend(index);
         let serving = spawn_serving(io, index, volume, ours);
         Ok(Attached { index, serving })
     }

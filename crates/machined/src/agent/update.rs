@@ -1,7 +1,6 @@
 //! [`ServerMessage::Update`](machined_proto::ServerMessage::Update): a new machined from the
 //! control plane. [`crate::update`] downloads, checks and stages it; this waits for a quiet
-//! host, swaps the files and has `run_with` return, for `main` to become the new one with the
-//! volumes' connections.
+//! host and has the new build take over (`takeover.rs`).
 //!
 //! Quiet: no command running (the gate, which every command holds shared), no move in flight on
 //! either side, and no write-back running (none starts while it waits). Commands that arrive
@@ -24,13 +23,6 @@ use crate::update;
 /// Within the control plane's rollout timeout (`MACHINES_ROLLOUT_TIMEOUT_SECS`, 600).
 const QUIET_WAIT: Duration = Duration::from_secs(300);
 const QUIET_POLL: Duration = Duration::from_millis(500);
-/// The disks' deadline while this machined becomes the new one (longer than that takes: only a
-/// disk that couldn't be handed over should meet it), and how long to wait for the requests that
-/// have the usual one.
-#[cfg(target_os = "linux")]
-const SHORT: Duration = Duration::from_secs(10);
-#[cfg(target_os = "linux")]
-const SETTLE: Duration = Duration::from_secs(2);
 
 impl<R: Runtime> Agent<R> {
     pub async fn update(self: Arc<Self>, update: Update) {
@@ -52,8 +44,6 @@ impl<R: Runtime> Agent<R> {
                 self.restart.notify_one();
             }
             Err(e) => {
-                #[cfg(target_os = "linux")]
-                let _ = machined_lazy::nbd::restore_all();
                 self.updating.store(false, Ordering::SeqCst);
                 self.update_failed(&update.id, e);
             }
@@ -76,23 +66,23 @@ impl<R: Runtime> Agent<R> {
                 ));
             }
         };
-        // A disk too busy to be handed over is served again on a new connection: what was lost on
-        // the old one is then sent again within seconds.
-        #[cfg(target_os = "linux")]
-        if let Err(e) = tokio::task::spawn_blocking(|| machined_lazy::nbd::settle(SHORT, SETTLE))
-            .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-        {
-            warn!(error = %e, "the disks keep their long deadline through this update");
+        // On a host the new build ends this process in there.
+        let replaced = match update::check_version(paths, &update.version).await {
+            Ok(()) => {
+                let swap_paths = paths.clone();
+                tokio::task::spawn_blocking(move || update::swap(&swap_paths))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("replacing the files: {e}")))
+            }
+            Err(e) => Err(e),
+        };
+        if replaced.is_err() {
+            self.hold_writebacks.store(false, Ordering::SeqCst);
+        } else {
+            // No command starts again in this process: it exits next.
+            std::mem::forget(gate);
         }
-        let swap_paths = paths.clone();
-        tokio::task::spawn_blocking(move || update::swap(&swap_paths))
-            .await
-            .unwrap_or_else(|e| Err(format!("replacing the files: {e}")))
-            .inspect_err(|_| self.hold_writebacks.store(false, Ordering::SeqCst))?;
-        // No command starts again in this process: it exits next.
-        std::mem::forget(gate);
-        Ok(())
+        replaced
     }
 
     /// The gate alone, once nothing is in flight; `None` past `wait`.

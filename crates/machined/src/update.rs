@@ -28,9 +28,6 @@ const MAX_UNPACKED: u64 = 2 << 30;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long the new binary may take to say its version.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
-/// Set for the new build's `--version` by one that hands its disks over: it replaces itself
-/// (`takeover.rs`).
-pub const HANDS_OVER: &str = "MACHINED_HANDS_OVER";
 
 /// Where the files an update replaces live.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,12 +276,21 @@ fn set_executable(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Runs the staged `machined --version`: it must start and name `version`.
+/// Runs the staged `machined --version`: it must start and name `version`. On a host, that's where
+/// it takes over from this process (`takeover.rs`), which this then doesn't return to.
+/// On any failure nothing stays staged.
 pub async fn check_version(paths: &Paths, version: &str) -> Result<(), Error> {
+    let result = says(paths, version).await;
+    if result.is_err() {
+        discard(paths);
+    }
+    result
+}
+
+async fn says(paths: &Paths, version: &str) -> Result<(), Error> {
     let staged = &paths.files()[1].staged;
     let run = crate::child::tokio(staged)
         .arg("--version")
-        .env(HANDS_OVER, "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
@@ -310,9 +316,8 @@ pub async fn check_version(paths: &Paths, version: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Everything before the swap: the bundle downloaded into `work` and checked, both files staged
-/// beside the ones they replace, and the new machined's version checked. On any failure nothing
-/// stays staged and no file is replaced.
+/// Everything that needs no quiet host: the bundle downloaded into `work` and checked, and both
+/// files staged beside the ones they replace. On any failure nothing stays staged.
 pub async fn prepare(
     http: &reqwest::Client,
     update: &machined_proto::Update,
@@ -326,12 +331,7 @@ pub async fn prepare(
         .await
         .unwrap_or_else(|e| Err(format!("unpacking the bundle: {e}")));
     let _ = tokio::fs::remove_file(&bundle).await;
-    unpacked?;
-    if let Err(e) = check_version(paths, &update.version).await {
-        discard(paths);
-        return Err(e);
-    }
-    Ok(())
+    unpacked
 }
 
 /// Puts the staged files in place: each old file is kept as `<name>.prev` (a hard link, or a
@@ -515,6 +515,7 @@ mod tests {
         prepare(&reqwest::Client::new(), &update, &work, &p)
             .await
             .unwrap();
+        check_version(&p, "0123456789ab").await.unwrap();
         // Staged beside the files, which are still the old ones; the bundle is gone.
         assert_eq!(std::fs::read_to_string(&p.binary).unwrap(), "old machined");
         assert_eq!(
@@ -588,8 +589,8 @@ mod tests {
 
         // The right bundle, but its machined isn't the build asked for.
         update.sha256 = sha256(&bytes);
-        update.version = "fedcba987654".into();
-        let err = prepare(&http, &update, &work, &p).await.unwrap_err();
+        prepare(&http, &update, &work, &p).await.unwrap();
+        let err = check_version(&p, "fedcba987654").await.unwrap_err();
         assert!(err.contains("not fedcba987654"), "{err}");
 
         for (f, old) in [(&p.binary, "old machined"), (&p.init, "old init")] {

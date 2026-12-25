@@ -828,10 +828,30 @@ async fn diagnose(addr: Ipv4Addr, port: u16) {
     }
 }
 
-/// How many times the machine booted (its `$HOME/boots`, over TCP 9001).
-/// One wake of a released machine.
+/// Sends host a's machined a signal in the middle of whatever it does.
+fn signal_host_a(signal: i32) -> Result<(), String> {
+    for entry in std::fs::read_dir("/proc")
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let runs = std::fs::read_link(entry.path().join("exe"))
+            .is_ok_and(|exe| exe == std::path::Path::new("/usr/local/bin/machined-a"))
+            && std::fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|args| args.split(|b| *b == 0).nth(1) == Some(b"run"));
+        if runs {
+            // SAFETY: a signal to the machined this test started.
+            unsafe { libc::kill(pid, signal) };
+            return Ok(());
+        }
+    }
+    Err("host a's machined isn't running".into())
+}
+
 /// machined replaced under `E2E_UPGRADE_MACHINES` (1) machines that write all the time, by the
-/// update the control plane really sends: each keeps its process and its open connection, reads
+/// update the control plane really sends, or ended by force (`crash`): each keeps its process and its open connection, reads
 /// back what it wrote before, during and after, and is written back by the new machined.
 async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), String> {
     let count = env_number("E2E_UPGRADE_MACHINES", 1);
@@ -870,18 +890,26 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
         );
     }
     for (n, bundle) in bundles.split(',').enumerate() {
-        let (version, path) = bundle.split_once('=').ok_or("E2E_UPGRADES: version=path")?;
-        let body = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        let sha256 = hex::encode(Sha256::digest(&body));
-        let key = format!("bundle-{n}");
-        fleet
-            .shared
-            .objects
-            .lock()
-            .unwrap()
-            .insert(key.clone(), &body)
-            .map_err(|e| format!("keeping {key}: {e}"))?;
         let before = fleet.hosts[0].facts.machined_version.clone();
+        let crash = bundle == "crash";
+        let (version, path) = match bundle.split_once('=') {
+            Some(named) => named,
+            None if crash => (before.as_str(), ""),
+            None => return Err("E2E_UPGRADES: version=path, or crash".into()),
+        };
+        let key = format!("bundle-{n}");
+        let mut sha256 = String::new();
+        if !crash {
+            let body = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            sha256 = hex::encode(Sha256::digest(&body));
+            fleet
+                .shared
+                .objects
+                .lock()
+                .unwrap()
+                .insert(key.clone(), &body)
+                .map_err(|e| format!("keeping {key}: {e}"))?;
+        }
         for (_, stream, disk) in &machines {
             stream.mark();
             disk.mark();
@@ -901,16 +929,24 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
             }
         }
         let sent = Instant::now();
-        fleet.hosts[0].send(&ServerMessage::Update(Update {
-            id: format!("u_{n}"),
-            url: Secret(format!("{}/o/{key}", fleet.shared.base_url)),
-            sha256,
-            version: version.into(),
-        }));
+        if crash {
+            signal_host_a(libc::SIGKILL)?;
+        } else {
+            fleet.hosts[0].send(&ServerMessage::Update(Update {
+                id: format!("u_{n}"),
+                url: Secret(format!("{}/o/{key}", fleet.shared.base_url)),
+                sha256,
+                version: version.into(),
+            }));
+        }
         fleet.relink(0).await?;
         let linked = sent.elapsed();
         let now = fleet.hosts[0].facts.machined_version.clone();
         let broken = std::env::var("E2E_UPGRADE_BROKEN").is_ok_and(|v| v == "1");
+        let what = match crash {
+            true => format!("crash of {before}"),
+            false => format!("update {before} -> {version}"),
+        };
         if now != if broken { &before } else { version } {
             return Err(format!("host a came back as {now}, not {version}"));
         }
@@ -945,7 +981,7 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
                 return Err(format!("{} booted again", machine.id));
             }
             println!(
-                "e2e-moves: update {before} -> {version}: {}: {wrote} files checked when it was \
+                "e2e-moves: {what}: {}: {wrote} files checked when it was \
                  back, {after} after, longest gap in its stream {} ms, longest wait for its disk \
                  {} ms, written back at {}",
                 machine.id,
@@ -960,12 +996,31 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
                 ));
             }
         }
-        println!(
-            "e2e-moves: update {before} -> {version}: back in {} ms",
-            linked.as_millis()
-        );
+        println!("e2e-moves: {what}: back in {} ms", linked.as_millis());
         if broken {
             break;
+        }
+    }
+    // Answers that take several of the kernel's looks at them (`RESEND_SECS`) are waited for: the
+    // disks keep their connection (the script reads the kernel's log).
+    for (_, _, disk) in &machines {
+        disk.mark();
+    }
+    let slow = Duration::from_secs(17);
+    signal_host_a(libc::SIGSTOP)?;
+    tokio::time::sleep(slow).await;
+    signal_host_a(libc::SIGCONT)?;
+    for (machine, _, disk) in &machines {
+        let waited = disk.flowing(10, Duration::from_secs(60)).await?;
+        let wrote = writes(machine.addr, 0).await?;
+        writes(machine.addr, wrote + 5).await?;
+        println!(
+            "e2e-moves: slow answers: {}: longest wait for its disk {} ms",
+            machine.id,
+            waited.as_millis()
+        );
+        if waited > slow + Duration::from_secs(5) {
+            return Err(format!("{}: its disk lost a slow answer", machine.id));
         }
     }
     for (machine, ..) in &machines {

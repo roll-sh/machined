@@ -1,13 +1,12 @@
-//! An update from a build that can't hand its disks over, under machines that run on.
+//! A new machined taking over from the one that runs, under machines that run on.
 //!
-//! A machined from before [`machined_lazy::nbd::hand_over`] ends to be updated: what the kernel
-//! asked of a disk and it hadn't answered is then sent again only after ten minutes, and it only
-//! ends once no machine is being written back, which never comes while several write all the time.
-//! It does run the new build's `machined --version` first. That's where this takes over: the new
-//! build makes the old one's end short and safe itself, and replaces it. If it then doesn't serve
-//! the disks, it puts the old one back.
+//! An update runs the new build's `machined --version` (`update::check_version`), and that's where
+//! the new build takes over: it ends the old one, puts itself in its place, and has the service
+//! start it. What the kernel had asked of a disk is sent again to the new one within seconds
+//! ([`nbd::settle`]). If the new one then doesn't serve the disks, the old one is put back.
 //!
-//! For the hosts still on such a build; it can go once there's none.
+//! All of it is the new build's, so an update is as good as the build it brings, not as the one
+//! it replaces.
 
 use std::os::unix::process::parent_id;
 use std::path::{Path, PathBuf};
@@ -15,12 +14,12 @@ use std::time::{Duration, Instant};
 
 use machined_lazy::nbd;
 
-use crate::update::{self, Error, HANDS_OVER};
+use crate::update::{self, Error};
 
-/// The disks' deadline while the old machined ends: how long a lost request waits, about.
+/// How long a request the old machined takes with it waits once the new one serves its disk.
 const SHORT: Duration = Duration::from_secs(1);
-/// How long the requests with the old deadline have to be answered: machines run on meanwhile, and
-/// the old machined gives `--version` 20 s.
+/// How long requests from a machined that let them wait for minutes have to be answered: machines
+/// run on meanwhile, and the old machined gives `--version` 20 s.
 const SETTLE: Duration = Duration::from_secs(10);
 /// How long to look for a moment to end the old machined in (see [`Paused`]).
 const LOOKS: Duration = Duration::from_secs(8);
@@ -33,13 +32,10 @@ const ENDS: Duration = Duration::from_secs(5);
 const STARTS: Duration = Duration::from_secs(60);
 
 /// Does nothing unless this is a staged machined, run with `--version` by the one it replaces, and
-/// that one doesn't hand over. An error is the update's: `--version` fails, and the old one goes on.
-pub fn from_an_older_build() -> Result<(), Error> {
+/// then replaces it. An error is the update's: `--version` fails, and the old one goes on.
+pub fn if_staged() -> Result<(), Error> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some("--version".as_ref())
-        || args.next().is_some()
-        || std::env::var_os(HANDS_OVER).is_some()
-    {
+    if args.next().as_deref() != Some("--version".as_ref()) || args.next().is_some() {
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| format!("finding this machined: {e}"))?;
@@ -59,7 +55,7 @@ pub fn from_an_older_build() -> Result<(), Error> {
         .ok()
         .and_then(|c| service(&c).map(str::to_string));
     let replaced = nbd::settle(SHORT, SETTLE)
-        .map_err(|e| format!("shortening the disks' deadlines: {e}"))
+        .map_err(|e| format!("preparing the disks: {e}"))
         .and_then(|disks| {
             let paused = Paused::new(old)?;
             update::swap(&paths)?;
