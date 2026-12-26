@@ -301,7 +301,7 @@ pub mod linux {
     pub const DEAD_CONN_SECS: u64 = 300;
     /// How often the kernel looks at a request that isn't answered yet: one sent on a connection
     /// that was replaced since is sent again.
-    pub const RESEND_SECS: u64 = 5;
+    pub const RESEND_SECS: u64 = 30;
     /// What the kernel's NBD calls a request's timeout. 0: a request may take as long as it does,
     /// and never costs the device its connection.
     const NO_TIMEOUT: u64 = 0;
