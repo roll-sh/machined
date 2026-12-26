@@ -1059,6 +1059,8 @@ impl Run {
         expect(!snapshot.exists(), "wake: the restored snapshot is dropped")?;
 
         // A snapshot that can't be restored: the VM boots fresh on the same disks.
+        // (What its guest hadn't written to them yet is lost, as when a computer loses power.)
+        vm_sh(&ip, "sync").await;
         self.command("c_sleep2", CommandKind::Sleep { machine: ID.into() })
             .await?;
         for entry in std::fs::read_dir(&snapshot).map_err(|e| e.to_string())? {
