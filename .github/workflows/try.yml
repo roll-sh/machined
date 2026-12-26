@@ -1,0 +1,19 @@
+name: try
+on:
+  push:
+    branches: ['tmp/unit']
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          docker run --rm -v "$PWD":/src:ro -v /tmp/target:/target -e CARGO_TARGET_DIR=/target -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_PROFILE_DEV_DEBUG=0 -w /src rust:1.99-bookworm bash -c '
+            set -e
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake protobuf-compiler e2fsprogs >/dev/null
+            rustup component add clippy >/dev/null 2>&1
+            cargo clippy --locked -p machined --all-targets -- -D warnings
+            cargo test --locked -p machined'
