@@ -965,6 +965,13 @@ impl Run {
             hello.facts.tiers.contains(&Tier::Vm),
             "hello: the host runs vm machines",
         )?;
+        let only = std::env::var("E2E_VM_ONLY").unwrap_or_default();
+        if only != "none" {
+            self.idle_vm(image).await?;
+        }
+        if only == "idle" {
+            return Ok(());
+        }
         let ip = vm_ip(2);
         let home = data.join("machines").join(ID).join("home.ext4");
         let snapshot = data.join("checkpoints").join(ID);
@@ -1092,6 +1099,94 @@ impl Run {
 
         self.network_vm(image).await?;
         self.out_of_memory_vm(image).await
+    }
+
+    /// A VM whose work is over gives the host back what the work took: the memory its processes
+    /// had and the file cache they left. Before and after a sleep.
+    async fn idle_vm(&mut self, image: &str) -> Result<(), String> {
+        const IDLE: &str = "m_e2evmidle00000000000000000";
+        // Files read again and again (the kernel counts them as in use) and memory of its own.
+        const WORK: &str = "cd \"$HOME\"; dd if=/dev/urandom of=big bs=1M count=1100 2>/dev/null; \
+            cat big > /dev/null; cat big > /dev/null; cat big > /dev/null; \
+            x=$(head -c 300000000 /dev/zero | tr '\\000' a); echo ${#x}; echo E2E-YES";
+        let ip = vm_ip(2);
+        let mut spec = vm_spec(IDLE, image, NetworkPolicy::None, Env::default());
+        spec.size = Size {
+            vcpus: 2,
+            memory_mb: 2048,
+            disk_gb: 4,
+        };
+        let record = self
+            .command(
+                "c_idle_create",
+                CommandKind::Create {
+                    spec: Box::new(spec),
+                },
+            )
+            .await?
+            .ok_or("no record")?;
+        expect(record.state == MachineState::Running, "vm idle: running")?;
+        expect(vm_ready(&ip).await, "vm idle: it answers")?;
+        for round in ["after a boot", "after a wake"] {
+            let done = vm_sh(&ip, WORK).await.unwrap_or_default();
+            expect(done.contains("E2E-YES"), "vm idle: it worked")?;
+            let started = std::time::Instant::now();
+            let mut most = 0;
+            loop {
+                let HostMessage::Usage(u) = self.recv().await? else {
+                    continue;
+                };
+                let Some(m) = u.machines.iter().find(|m| m.id == IDLE) else {
+                    continue;
+                };
+                let held = m.memory_bytes >> 20;
+                most = most.max(held);
+                let secs = started.elapsed().as_secs();
+                println!("control plane: vm idle {round}: {secs:>4}s holds {held} MiB");
+                if held < 500 && most > 1200 {
+                    println!(
+                        "control plane: vm idle {round}: gave back {} MiB in {secs} s",
+                        most - held
+                    );
+                    break;
+                }
+                if secs > 480 {
+                    let inside = vm_sh(&ip, "cat /proc/meminfo; cat /sys/kernel/debug/page_reporting/* ; grep -i balloon /proc/vmstat; uptime").await;
+                    println!("{}", inside.unwrap_or_default());
+                    return Err(format!("vm idle {round}: still holds {held} MiB of {most}"));
+                }
+            }
+            if round == "after a boot" {
+                self.command(
+                    "c_idle_sleep",
+                    CommandKind::Sleep {
+                        machine: IDLE.into(),
+                    },
+                )
+                .await?;
+                let record = self
+                    .command(
+                        "c_idle_wake",
+                        CommandKind::Wake {
+                            machine: IDLE.into(),
+                        },
+                    )
+                    .await?
+                    .ok_or("no record")?;
+                expect(
+                    record.last_wake == Some(WakeKind::Restored),
+                    "vm idle: woke from its snapshot",
+                )?;
+            }
+        }
+        self.command(
+            "c_idle_delete",
+            CommandKind::Delete {
+                machine: IDLE.into(),
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     /// A VM whose command allocates 1 GiB with 256 MiB of memory: its guest swaps (zram, then
