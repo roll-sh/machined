@@ -28,9 +28,9 @@ const LOOKS: Duration = Duration::from_secs(8);
 const PAUSES: Duration = Duration::from_millis(300);
 /// How long the old machined may take to end.
 const ENDS: Duration = Duration::from_secs(5);
-/// How long the new one has to serve a first disk before the old one is put back: well inside the
-/// time the kernel holds the disks' I/O ([`nbd::linux::DEAD_CONN_SECS`]).
-const STARTS: Duration = Duration::from_secs(60);
+/// How long the new one has to serve a first disk before the old one is put back: machines wait
+/// for their disks meanwhile, and one that starts takes a few seconds.
+const STARTS: Duration = Duration::from_secs(30);
 
 /// Does nothing unless this is a staged machined, run with `--version` by the one it replaces, and
 /// then replaces it. An error is the update's: `--version` fails, and the old one goes on.
@@ -82,7 +82,7 @@ pub fn if_staged() -> Result<(), Error> {
     // The old machined is gone, and nobody reads what this prints any more.
     let undone = update::undo(&paths);
     kernel_log(match &undone {
-        Ok(()) => "the new version served no disk within a minute: the old one is put back".into(),
+        Ok(()) => "the new version served no disk in time: the old one is put back".into(),
         Err(e) => format!("the new version served no disk, and the old one can't be put back: {e}"),
     });
     if let Some(service) = &service {

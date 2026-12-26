@@ -550,7 +550,7 @@ the installer bundle, its SHA-256 and the build's version) to a host whose facts
    nothing that needs a machine's disk touches it. What the old machined left unanswered the
    kernel sends to the new one within about a second (docs/lazy.md). Its hello's
    `machined_version` is the new revision.
-6. If no disk is served again within a minute, the new build puts the old files back and restarts
+6. If no disk is served again within 30 s, the new build puts the old files back and restarts
    the service; the kernel log says so.
 
 The new build does all of this itself from step 4 on, so a build is only ever as hard to update

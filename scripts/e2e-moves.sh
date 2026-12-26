@@ -31,7 +31,7 @@
 # tree's again five times, with E2E_UPGRADE_MACHINES (1) machines writing all the time. In between
 # its machined is killed four times, as a crash would, and at the end it stands still for a while.
 # Each says how long a program there waited for its disk, and more than E2E_UPGRADE_STALL (6)
-# seconds fails.
+# seconds fails (5 more after a crash, 30 more for a build that never starts).
 # E2E_UPGRADE_BROKEN=1 never starts the new build: the old one must be put back, with nothing lost.
 # E2E_OPT_LEVEL=2 builds everything optimised, for times like a real host's.
 # E2E_UPGRADE_ASLEEP=1 puts them to sleep for that first update and wakes them after it.

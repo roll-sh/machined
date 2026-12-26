@@ -37,7 +37,12 @@ pub async fn bridge() -> anyhow::Result<()> {
     if run("ip", &["link", "show", BRIDGE]).await.is_err() {
         run("ip", &["link", "add", BRIDGE, "type", "bridge"]).await?;
     }
-    run("ip", &["link", "set", BRIDGE, "address", BRIDGE_MAC]).await?;
+    // Only when it's another: set again, even to what it is, the kernel forgets every neighbour on
+    // the bridge, and running machines lose packets and wait for their resends (30 s seen).
+    let link = run("ip", &["-o", "link", "show", BRIDGE]).await?;
+    if !link.contains(BRIDGE_MAC) {
+        run("ip", &["link", "set", BRIDGE, "address", BRIDGE_MAC]).await?;
+    }
     let addrs = run("ip", &["-4", "-o", "addr", "show", "dev", BRIDGE]).await?;
     for cidr in [format!("{GATEWAY}/{PREFIX}"), format!("{FLEET_GATEWAY}/32")] {
         if !addrs.contains(&format!(" {cidr} ")) {

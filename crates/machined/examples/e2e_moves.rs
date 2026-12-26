@@ -989,7 +989,14 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
                 waited.as_millis(),
                 kept.seq
             );
-            if waited > stall {
+            // What a crash takes with it, the kernel asks for again 5 s later (`RESEND_SECS`), and
+            // a build that doesn't start has 30 s to (`takeover::STARTS`).
+            let longer = match (crash, broken) {
+                (true, _) => 5,
+                (_, true) => 30,
+                _ => 0,
+            };
+            if waited > stall + Duration::from_secs(longer) {
                 return Err(format!(
                     "{}: its disk stood still for {waited:?}",
                     machine.id
