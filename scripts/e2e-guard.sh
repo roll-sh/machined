@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The guard against a real machined, in Docker: machined is stopped (SIGSTOP), as a hang would
 # leave it; the guard says so, sends the log to a control plane, and ends it, so systemd would
-# start it again. Never with a reboot: that would be Docker's own machine. Two minutes.
+# start it again. Then a guard whose own drive stops taking writes, with whoever reads its log
+# stopped too: it still says so to the control plane, with what waits on that drive. Never with a
+# reboot: that would be Docker's own machine. Six minutes.
 set -euo pipefail
 if [[ "${1:-}" != inside ]]; then
   cd "$(dirname "$0")/.."
@@ -54,5 +56,39 @@ while kill -0 $machined 2>/dev/null; do
   sleep 1
 done
 echo "ended after $((SECONDS - started)) s"
-cat "$work/pulse"; echo; sed 's/\x1b\[[0-9;]*m//g' "$work/guard.log" | cut -c1-220 | head -40
+cat "$work/pulse"; echo; sed 's/\x1b\[[0-9;]*m//g' "$work/guard.log" | cut -c1-220 | sed -n 1,40p
+
+echo "== the guard's own drive stops"
+command -v dmsetup >/dev/null || apt-get install -y -qq --no-install-recommends dmsetup e2fsprogs >/dev/null
+truncate -s 64M "$work/drive.img"
+loop=$(losetup -f --show "$work/drive.img")
+name=e2e-guard-drive
+dmsetup create --noudevrules --noudevsync $name --table "0 $(blockdev --getsz "$loop") linear $loop 0"
+dmsetup mknodes $name
+mkfs.ext4 -q "/dev/mapper/$name"
+mkdir -p "$work/drive" && mount "/dev/mapper/$name" "$work/drive"
+undo() {
+  dmsetup resume --noudevrules --noudevsync $name || true
+  kill "${guard:-}" "${reader:-}" 2>/dev/null || true
+  umount -l "$work/drive" || true
+  dmsetup remove -f $name || true
+  losetup -d "$loop" || true
+}
+trap undo EXIT
+: > "$work/logs"
+mkfifo "$work/says"
+# A reader that takes nothing, as a journal on that drive.
+sleep 1000 < "$work/says" & reader=$!
+/target/debug/machined guard --control-plane http://127.0.0.1:8099 --host-file "$work/host.json" \
+  --dir "$work/drive/guard" --pulse "$work/no-pulse" --no-reboot --every-secs 1 2> "$work/says" & guard=$!
+sleep 12
+dmsetup suspend --noudevsync --nolockfs $name
+started=$SECONDS
+until grep -q "own drive takes no writes" "$work/logs" && grep -q "blocked (" "$work/logs"; do
+  [[ $((SECONDS - started)) -gt 260 ]] && { cut -c1-2000 "$work/logs"; echo "the guard said nothing"; exit 1; }
+  sleep 1
+done
+echo "said so after $((SECONDS - started)) s, with:"
+grep -o '"text":"[0-9]* blocked ([^"]*"' "$work/logs" | cut -c1-240 | sed -n 1,8p
+kill -0 $guard || { echo "the guard ended"; exit 1; }
 echo "e2e-guard: PASS"

@@ -316,12 +316,20 @@ enum RuntimeArg {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Logs on stderr: stdout is for what a command answers (`disk open`'s mapped devices).
+    let mut to = tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr);
+    // The guard's own never wait for the journal. (The arguments aren't parsed yet: a staged
+    // machined takes over first, whatever it was asked.)
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "guard") {
+        let log = machined::guard::Log::to_stderr()?;
+        to = tracing_subscriber::fmt::writer::BoxMakeWriter::new(move || log.clone());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
-        // Logs on stderr: stdout is for what a command answers (`disk open`'s mapped devices).
-        .with_writer(std::io::stderr)
+        .with_writer(to)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
     #[cfg(target_os = "linux")]

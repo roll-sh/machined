@@ -274,10 +274,13 @@ user: each one is a machine running `roll agent up`.
   touches a pulse file only while its own work gets done (`pulse.rs`). When it stops, the guard
   logs what every thread waits on and what the kernel says is stuck, and ends machined, which
   starts again under machines that go on running. Only a server that a new machined doesn't bring
-  back is rebooted, at most once an hour (`--no-reboot` never). A machined that still serves its
-  machines' disks is never ended: what else of it stands still is only written down. The guard also sends the server's
-  journal to the control plane, from where it left off, so what happened on a server that hung is
-  read there.
+  back is rebooted, at most once an hour (`--no-reboot` never), or one whose own drive takes no
+  writes for three minutes, at once: nothing on it goes on. A machined that still serves its
+  machines' disks is never ended while the pool takes writes: what else of it stands still is only
+  written down. The guard needs no drive for any of this, and sends what it saw (every blocked
+  thread, the drives' open requests, the kernel's newest messages) to the control plane from
+  memory. It also sends the server's journal there, from where it left off, so what happened on a
+  server that hung is read there.
 - **Slots.** Each machine holds a slot (2–65533, stored): its address is 10.200.x.y from it, its
   port on the bridge is a veth `mh<slot>` (shared) or a TAP `mt<slot>` (vm, MAC
   `52:54:0a:c8:<slot>`), and its XFS quota project is 100000 + slot.
