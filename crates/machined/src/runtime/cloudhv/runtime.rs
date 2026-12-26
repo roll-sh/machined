@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,8 @@ pub struct CloudHv {
     reports: Arc<Mutex<HashMap<String, GuestReport>>>,
     /// The task listening for each VM's reports.
     listeners: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// Some VM's disk cache is being dropped.
+    dropping: Arc<AtomicBool>,
 }
 
 /// How long a guest has to send its report on a connection.
@@ -123,7 +126,29 @@ impl CloudHv {
             images: Mutex::default(),
             reports: Arc::default(),
             listeners: Mutex::default(),
+            dropping: Arc::default(),
         })
+    }
+
+    /// Drops the host's own cache of a VM's disks (a VM started before they went past it, and its
+    /// image): the guest has what it read in its memory. Nothing of the guest's memory goes: its
+    /// cgroup has no swap.
+    fn drop_disk_cache(&self, id: &str) {
+        const WORTH_IT: u64 = 256 << 20;
+        let dir = crate::memory::cgroup_dir(&layout::cgroup(id));
+        let cached = std::fs::read_to_string(dir.join("memory.stat"))
+            .ok()
+            .and_then(|stat| crate::memory::counter(&stat, "file"))
+            .unwrap_or(0);
+        if cached < WORTH_IT || self.dropping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let dropping = self.dropping.clone();
+        tokio::task::spawn_blocking(move || {
+            // EAGAIN: some of it is being written; the next look asks again.
+            let _ = std::fs::write(dir.join("memory.reclaim"), cached.to_string());
+            dropping.store(false, Ordering::SeqCst);
+        });
     }
 
     /// Listens for the VM's guest reports, unless that's already so (a restarted machined
@@ -747,6 +772,7 @@ impl Runtime for CloudHv {
             .filter_map(|o| {
                 let (memory_bytes, cpu_total_ms) = usage::cgroup_stats(&layout::cgroup(&o.id))?;
                 self.listen(&o.id);
+                self.drop_disk_cache(&o.id);
                 let memory = self
                     .reports
                     .lock()
