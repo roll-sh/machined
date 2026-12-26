@@ -131,6 +131,7 @@ if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then
   export E2E_UPGRADES=""
   [[ ${E2E_UPGRADE_BUSY:-} != 1 ]] || export E2E_UPGRADE_STALL="${E2E_UPGRADE_STALL:-40}"
   echo init > /tmp/machined-init
+  mkdir -p /usr/local/lib/machined; cp /tmp/machined-init /usr/local/lib/machined/
   for rev in 00000000b001 00000000b002; do
     from=/src; [[ $PAIR != $([[ $rev == *1 ]] && echo 'l?' || echo '?l') ]] || from=/old
     (cd $from && MACHINED_GIT_REV=$rev cargo build --bin machined)

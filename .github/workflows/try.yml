@@ -1,7 +1,7 @@
 name: try
 on:
   push:
-    branches: ['tmp/**']
+    branches: ['tmp/since']
 permissions:
   contents: read
 jobs:
@@ -11,10 +11,10 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 7
       matrix:
         n: [1, 2, 3]
-        v: [ll, ln, nl, nn]
+        v: [ca8cf67c4ad1, ccd40e7, c2d8aee, '941116a', 73eda2a, b2209d2]
     steps:
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
       - uses: actions/checkout@v5
@@ -24,4 +24,4 @@ jobs:
           sudo apt-get update -qq; sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
           sudo modprobe nbd nbds_max=64; sudo modprobe zfs || true; sudo modprobe dm-delay
           uname -r; nproc
-      - run: PAIR=${{ matrix.v }} E2E_UPGRADE_SKIP_OLD=1 E2E_UPGRADE_WATCH=8 E2E_UPGRADE_FROM=ca8cf67c4ad1 E2E_UPGRADE_MACHINES=3 E2E_UPGRADE_BUSY=1 E2E_OPT_LEVEL=2 scripts/e2e-moves.sh
+      - run: PAIR=ll E2E_UPGRADE_SKIP_OLD=1 E2E_UPGRADE_WATCH=8 E2E_UPGRADE_FROM=${{ matrix.v }} E2E_UPGRADE_MACHINES=3 E2E_UPGRADE_BUSY=1 E2E_OPT_LEVEL=2 scripts/e2e-moves.sh
