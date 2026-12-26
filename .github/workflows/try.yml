@@ -1,0 +1,17 @@
+name: try
+on:
+  push:
+    branches: ['tmp/**']
+permissions:
+  contents: read
+jobs:
+  swap:
+    name: ${{ matrix.v }} ${{ matrix.n }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: { v: [server, direct, extents, none], n: [1, 2] }
+    steps:
+      - uses: actions/checkout@v5
+      - run: bash run.sh ${{ matrix.v }}
