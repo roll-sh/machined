@@ -1972,6 +1972,9 @@ impl Fleet {
         );
         self.shared.secrets.lock().unwrap().push(token.clone());
         self.send_keys(to, key(&machine.id, generation));
+        // The target may write the machine back before all of this is over, and then have nothing
+        // more to write.
+        let since = Instant::now();
         let record = self.hosts[to]
             .command(CommandKind::Prepare {
                 spec: Box::new(machine.spec(generation)),
@@ -2031,7 +2034,7 @@ impl Fleet {
             .await?;
         machine.holder = to;
         machine.generation = generation;
-        machine.since = Instant::now();
+        machine.since = since;
         Ok(report)
     }
 }
