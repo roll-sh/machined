@@ -238,8 +238,8 @@ user: each one is a machine running `roll agent up`.
     inflated (`size=0`), and deflates if the guest runs out. machined-init drops an
     idle guest's page cache (`memory.reclaim`, `swappiness=0`: file pages only): idle for two minutes (under 5 % of its CPUs),
     then half of what's past 5 % of its memory every 30 s, whatever the kernel thinks of it.
-    Then it joins its free memory up once (`vm.compact_memory`), because only whole 2 MiB blocks
-    are reported: 0.3 GiB of a 2 GiB VM stayed on the host in smaller pieces.
+    What it reported stays off the host through a sleep: the snapshot's zeros are made holes, which
+    a restore leaves untouched (the guest's kernel wouldn't report the same pages again).
     Its own disks go past the host's page cache (`direct=on`), which kept a second copy. A 2 GiB
     VM that had filled its memory held 0.5 GiB five minutes after its work ended
     (`scripts/e2e-vm.sh`, 2026-12-26); until then it kept all of it for good.

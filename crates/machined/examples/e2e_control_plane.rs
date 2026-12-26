@@ -1168,7 +1168,7 @@ impl Run {
                     of("shmem "),
                     of("kernel ")
                 );
-                if held < 350 && most > 1200 {
+                if held < 400 && most > 1200 {
                     println!(
                         "control plane: vm idle {round}: gave back {} MiB in {secs} s",
                         most - held

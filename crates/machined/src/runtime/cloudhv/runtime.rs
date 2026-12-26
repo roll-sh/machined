@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use machined_init::{GuestReport, MAX_REPORT};
 use machined_proto::{ErrorCode, RuntimeKind, Tier};
 use tokio::io::AsyncReadExt;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::api::{Api, VmState};
 use super::layout::{self, Boot, Layout};
@@ -650,6 +650,13 @@ impl Runtime for CloudHv {
         }
         self.end_vmm(id).await;
         self.release_net(machine).await;
+        let memory = dir.clone();
+        match tokio::task::spawn_blocking(move || snapshot::drop_zeros(&memory)).await {
+            Ok(Ok(dropped)) => debug!(machine = id, dropped, "memory it had given back isn't kept"),
+            // It can be restored all the same: the VM holds more of the host's memory then.
+            Ok(Err(e)) => warn!(machine = id, error = %e, "looking for zeros in a snapshot"),
+            Err(e) => warn!(machine = id, error = %e, "looking for zeros in a snapshot"),
+        }
         snapshot::seal(&dir).map_err(internal("marking the snapshot"))
     }
 
