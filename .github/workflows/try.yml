@@ -21,8 +21,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: here, dataset: '-o compression=lz4 -o recordsize=32K', data: '-o compression=lz4 -o recordsize=1M', every: 5 }
-          - { name: here-minute, dataset: '-o compression=lz4 -o recordsize=32K', data: '-o compression=lz4 -o recordsize=1M', every: 60 }
+          - { name: trim, dataset: '-o compression=lz4 -o recordsize=32K', data: '-o compression=lz4 -o recordsize=1M', every: 5 }
+          - { name: trim-minute, dataset: '-o compression=lz4 -o recordsize=32K', data: '-o compression=lz4 -o recordsize=1M', every: 60 }
     name: ${{ matrix.name }}
     env:
       DATASET: ${{ matrix.dataset }}
