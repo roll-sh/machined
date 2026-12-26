@@ -5,6 +5,15 @@ on:
 permissions:
   contents: read
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          rustup toolchain install 1.99 --profile minimal -c clippy && rustup default 1.99
+          cargo test --locked -p machined-lazy
+          cargo clippy --locked --workspace --all-targets -- -D warnings
   cost:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -12,11 +21,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: live, dataset: '-o compression=zstd', data: '', every: 5 }
-          - { name: lz4, dataset: '-o compression=lz4 -o recordsize=32K', data: '', every: 5 }
-          - { name: lz4-both, dataset: '-o compression=lz4 -o recordsize=32K', data: '-o compression=lz4 -o recordsize=1M', every: 5 }
-          - { name: lz4-both-minute, dataset: '-o compression=lz4 -o recordsize=32K', data: '-o compression=lz4 -o recordsize=1M', every: 60 }
-          - { name: nothing, dataset: '-o compression=lz4 -o recordsize=32K', data: '-o compression=lz4 -o recordsize=1M', every: 100000 }
+          - { name: here, dataset: '-o compression=lz4 -o recordsize=32K', data: '-o compression=lz4 -o recordsize=1M', every: 5 }
+          - { name: here-minute, dataset: '-o compression=lz4 -o recordsize=32K', data: '-o compression=lz4 -o recordsize=1M', every: 60 }
     name: ${{ matrix.name }}
     env:
       DATASET: ${{ matrix.dataset }}
