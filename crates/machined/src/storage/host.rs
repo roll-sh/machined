@@ -74,6 +74,25 @@ impl Layout {
     }
 }
 
+/// How a machine's own data is kept: a disk's writes are mostly a few KiB, each synced, and a
+/// block is read, compressed, encrypted and written again whole for each. With ZFS' own 128 KiB
+/// and zstd, six times the cores went to the same saves, and a host with busy processors did less
+/// than a third as many. Smaller blocks than these cost big files more than they save.
+const DATASET: [(&str, &str); 2] = [("compression", "lz4"), ("recordsize", "32K")];
+
+/// What to set on which dataset for all under a root to be kept as [`DATASET`] says, from
+/// `zfs get -H -o name,property,value` of its properties.
+fn unlike(got: &str, root: &str) -> Vec<(String, String)> {
+    let line = |l: &str| {
+        let mut f = l.split('\t');
+        let (name, property, value) = (f.next()?, f.next()?, f.next()?);
+        let wanted = DATASET.iter().find(|(p, _)| *p == property)?.1;
+        (name != root && value != wanted)
+            .then(|| (format!("{property}={wanted}"), name.to_string()))
+    };
+    got.lines().filter_map(line).collect()
+}
+
 /// Bytes in a block group of the filesystems made here (4 KiB blocks).
 const EXT4_GROUP: u64 = 128 << 20;
 
@@ -285,6 +304,32 @@ mod linux {
         Ok(has.is_some_and(|has| has + super::EXT4_GROUP <= size))
     }
 
+    /// Has the datasets made before [`super::DATASET`] kept like the new ones: what's written from
+    /// now on is compressed so, and files made from now on have the new size of blocks.
+    async fn lighten(root: String) {
+        let properties = super::DATASET.map(|(p, _)| p).join(",");
+        let args = ["get", "-H", "-r", "-d", "1", "-t", "filesystem", "-o"];
+        let args = [&args[..], &["name,property,value", &properties, &root]].concat();
+        let got = match run("zfs", &args, None).await {
+            Ok(got) => got,
+            Err(e) => return warn!(error = %e, "reading how machines' data is kept"),
+        };
+        let unlike = super::unlike(&got, &root);
+        // One by one: each waits for the pool to write out.
+        for (setting, dataset) in &unlike {
+            if let Err(e) = run("zfs", &["set", setting, dataset], None).await {
+                // Its machine may have been deleted meanwhile.
+                warn!(%dataset, %setting, error = %e, "a machine's data is kept as before");
+            }
+        }
+        if !unlike.is_empty() {
+            info!(
+                settings = unlike.len(),
+                "machines' data is kept the lighter way"
+            );
+        }
+    }
+
     impl HostMount {
         /// Checks the ZFS root exists, when there's one.
         pub async fn new(layout: Layout, io: tokio::runtime::Handle) -> anyhow::Result<HostMount> {
@@ -293,6 +338,7 @@ mod linux {
                     .await
                     .map_err(|e| anyhow::anyhow!("the ZFS root {root}: {e}"))?;
                 info!(%root, "machines' own data is in encrypted ZFS datasets");
+                tokio::spawn(lighten(root.clone()));
             }
             std::fs::create_dir_all(layout.data_dir.join("lazy").join("m"))?;
             Ok(HostMount {
@@ -347,27 +393,20 @@ mod linux {
                 };
                 let path = dir.to_string_lossy().into_owned();
                 if zfs_get("type", &ds).await.is_err() {
-                    run(
-                        "zfs",
-                        &[
-                            "create",
-                            "-o",
-                            "encryption=aes-256-gcm",
-                            "-o",
-                            "keyformat=raw",
-                            "-o",
-                            "keylocation=prompt",
-                            "-o",
-                            "compression=zstd",
-                            "-o",
-                            "canmount=noauto",
-                            "-o",
-                            &format!("mountpoint={path}"),
-                            &ds,
-                        ],
-                        Some(key.bytes()),
-                    )
-                    .await?;
+                    let mountpoint = format!("mountpoint={path}");
+                    let kept = super::DATASET.map(|(p, v)| format!("{p}={v}"));
+                    let options = [
+                        "encryption=aes-256-gcm",
+                        "keyformat=raw",
+                        "keylocation=prompt",
+                        "canmount=noauto",
+                        &mountpoint,
+                    ];
+                    let options = options.into_iter().chain(kept.iter().map(String::as_str));
+                    let mut args = vec!["create"];
+                    args.extend(options.flat_map(|o| ["-o", o]));
+                    args.push(&ds);
+                    run("zfs", &args, Some(key.bytes())).await?;
                 } else if zfs_get("keystatus", &ds).await? != "available" {
                     run("zfs", &["load-key", "-L", "prompt", &ds], Some(key.bytes())).await?;
                 }
@@ -719,5 +758,25 @@ mod linux {
             // Never left behind to serve a device that's someone else's by now.
             serving.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_kept_another_way_is_set() {
+        let got = "fleet/m\tcompression\tzstd\n\
+            fleet/m\trecordsize\t128K\n\
+            fleet/m/m_a\tcompression\tzstd\n\
+            fleet/m/m_a\trecordsize\t128K\n\
+            fleet/m/m_b\tcompression\tlz4\n\
+            fleet/m/m_b\trecordsize\t32K\n";
+        let set = |setting: &str| (setting.to_string(), "fleet/m/m_a".to_string());
+        assert_eq!(
+            unlike(got, "fleet/m"),
+            [set("compression=lz4"), set("recordsize=32K")]
+        );
     }
 }

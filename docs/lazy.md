@@ -162,7 +162,9 @@ ciphertext, so its blobs can't be compared with ours. Keys live in machined's me
 them serves nothing until the control plane sends them again.
 
 On the host, what a machine wrote since its last snapshot is in its own encrypted ZFS dataset
-(`--zfs-root`: AES-256-GCM, its own key, fed on stdin). The chunk cache holds only sealed blobs.
+(`--zfs-root`: AES-256-GCM, its own key, fed on stdin), in blocks of 32 KiB with lz4: a disk's
+writes are small, and ZFS' 128 KiB with zstd took several times the cores for the same saves. The
+chunk cache holds only sealed blobs.
 
 ## Write-back (`disks.rs`, `agent/writeback.rs`)
 
