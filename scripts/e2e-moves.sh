@@ -33,6 +33,8 @@
 # Each says how long a program there waited for its disk, and more than E2E_UPGRADE_STALL (6)
 # seconds fails (5 more after a crash, 30 more for a build that never starts).
 # E2E_UPGRADE_BROKEN=1 never starts the new build: the old one must be put back, with nothing lost.
+# E2E_UPGRADE_BUSY=1 keeps host a's processors and drives busy all along: its machined always waits
+# for a drive somewhere, and must be replaced all the same (E2E_UPGRADE_STALL is 40 then).
 # E2E_OPT_LEVEL=2 builds everything optimised, for times like a real host's.
 # E2E_UPGRADE_ASLEEP=1 puts them to sleep for that first update and wakes them after it.
 # E2E_UPGRADE_SKIP_OLD=1 starts it as this tree's build and runs those five only.
@@ -96,7 +98,7 @@ DOCKERFILE
     -e CARGO_PROFILE_DEV_DEBUG=line-tables-only -e CARGO_PROFILE_DEV_OPT_LEVEL="${E2E_OPT_LEVEL:-0}" \
     -e IMAGE="$IMAGE" -e GARCH="$garch" -e WITH_VM="$with_vm" -e WITH_ZFS="$with_zfs" \
     -e E2E_MOVES -e E2E_QUIET_MOVES -e E2E_RELEASED_WAKES -e E2E_RELEASED_ONLY -e E2E_RELEASED_RUN \
-    -e E2E_CPU -e E2E_GROW -e E2E_STARVE_AFTER -e E2E_UPGRADE_MACHINES -e E2E_UPGRADE_SKIP_OLD -e E2E_UPGRADE_ASLEEP -e E2E_UPGRADE_STALL -e E2E_UPGRADE_BROKEN \
+    -e E2E_CPU -e E2E_GROW -e E2E_STARVE_AFTER -e E2E_UPGRADE_MACHINES -e E2E_UPGRADE_SKIP_OLD -e E2E_UPGRADE_ASLEEP -e E2E_UPGRADE_STALL -e E2E_UPGRADE_BROKEN -e E2E_UPGRADE_BUSY \
     -w /src machined-e2e-moves bash scripts/e2e-moves.sh inside
   exit
 fi
@@ -124,6 +126,7 @@ for h in a b; do cp target/debug/machined "/usr/local/bin/machined-$h"; done
 if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then
   echo "== build (updates)"
   export E2E_UPGRADES=""
+  [[ ${E2E_UPGRADE_BUSY:-} != 1 ]] || export E2E_UPGRADE_STALL="${E2E_UPGRADE_STALL:-40}"
   echo init > /tmp/machined-init
   for rev in 00000000b001 00000000b002; do
     MACHINED_GIT_REV=$rev cargo build --bin machined
@@ -317,6 +320,15 @@ for h in "${HOSTS[@]}"; do
       "${vm_args[@]}" >"/tmp/machined-$h.log" 2>&1 &
   pids+=("$!")
 done
+
+if [[ ${E2E_UPGRADE_BUSY:-} == 1 ]]; then
+  for i in $(seq 6); do
+    while :; do
+      dd if=/dev/urandom of="/srv/e2e/a/busy$i" bs=1M count=48 conv=fsync,notrunc 2>/dev/null || sleep 1
+    done &
+    pids+=("$!")
+  done
+fi
 
 status=0
 # Whichever ends first: the control plane's verdict, or a machined dying.

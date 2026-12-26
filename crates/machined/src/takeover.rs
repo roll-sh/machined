@@ -9,6 +9,7 @@
 //! it replaces.
 
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::parent_id;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,8 +27,9 @@ const SETTLE: Duration = Duration::from_secs(10);
 const LOOKS: Duration = Duration::from_secs(8);
 /// How long a paused machined has to finish what it's in the kernel for.
 const PAUSES: Duration = Duration::from_millis(300);
-/// How long the old machined may take to end.
-const ENDS: Duration = Duration::from_secs(5);
+/// How long the old machined may take to end: what it was asking of the host's own drives then
+/// finishes first, seconds on a busy host. Nobody waits for `--version` any more by then.
+const ENDS: Duration = Duration::from_secs(30);
 /// How long the new one has to serve a first disk before the old one is put back: machines wait
 /// for their disks meanwhile, and one that starts takes a few seconds.
 const STARTS: Duration = Duration::from_secs(30);
@@ -105,14 +107,18 @@ fn kernel_log(line: String) {
 /// a disk that only its own process serves. Killed then, the thread never ends, so the process
 /// doesn't either, and no new one is started: the disks stay unserved until their I/O fails.
 /// Stopped first, whoever waits for something else gets there and stops; whoever waits for our
-/// disks doesn't, and then the old machined goes on until another moment.
+/// disks doesn't, and then the old machined goes on until another moment. Whoever waits for the
+/// host's own drives ([`HostFiles`]) may be let end instead: on a busy host somebody always does.
 struct Paused(libc::pid_t);
 
 impl Paused {
     fn new(old: u32) -> Result<Paused, Error> {
         let until = Instant::now() + LOOKS;
+        let host = HostFiles::of(old);
+        let mut waited_for = String::new();
         while Instant::now() < until {
             if threads(old).any(|t| writes_out(&t)) {
+                waited_for = "syncfs".into();
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
@@ -125,10 +131,19 @@ impl Paused {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
+            // Nobody begins anything new now.
+            let others = |t: &PathBuf| !stopped(t) && !host.waits(t);
+            match threads(old).find(others) {
+                None => return Ok(paused),
+                Some(t) => waited_for = call(&t).unwrap_or_default(),
+            }
             drop(paused);
             std::thread::sleep(Duration::from_millis(200));
         }
-        Err("the old machined was writing disks out all the time".into())
+        Err(format!(
+            "the old machined was waiting for something all the time, the last: {}",
+            waited_for.trim()
+        ))
     }
 
     /// Ends it, for its service to start the new one. Its machines run on (`KillMode=process`),
@@ -176,10 +191,85 @@ fn threads(pid: u32) -> impl Iterator<Item = PathBuf> {
         .map(|t| t.path())
 }
 
+/// The system call a thread waits in: its number and arguments.
+fn call(thread: &Path) -> Option<String> {
+    std::fs::read_to_string(thread.join("syscall")).ok()
+}
+
 /// Whether the thread is in `syncfs`. One that ended meanwhile isn't.
 fn writes_out(thread: &Path) -> bool {
-    std::fs::read_to_string(thread.join("syscall"))
-        .is_ok_and(|s| s.split(' ').next() == Some(&libc::SYS_syncfs.to_string()))
+    call(thread).is_some_and(|s| s.split(' ').next() == Some(&libc::SYS_syncfs.to_string()))
+}
+
+/// The file systems on the host's own drives, by their device: not a machine's, which is on a disk
+/// that machined itself serves, nor one that could be on top of a machine's.
+struct HostFiles {
+    pid: u32,
+    devices: Vec<(u32, u32)>,
+}
+
+impl HostFiles {
+    fn of(pid: u32) -> HostFiles {
+        let mounts = std::fs::read_to_string(format!("/proc/{pid}/mountinfo"));
+        HostFiles {
+            pid,
+            devices: mounts.map(|m| own_devices(&m)).unwrap_or_default(),
+        }
+    }
+
+    /// Whether the thread waits for one of its files to be read or written: that ends by itself,
+    /// whether machined serves its disks or not.
+    fn waits(&self, thread: &Path) -> bool {
+        let Some(fd) = call(thread).as_deref().and_then(file_call) else {
+            return false;
+        };
+        std::fs::metadata(format!("/proc/{}/fd/{fd}", self.pid)).is_ok_and(|m| {
+            let dev = m.dev();
+            let dev = (libc::major(dev), libc::minor(dev));
+            m.is_file() && self.devices.contains(&dev)
+        })
+    }
+}
+
+/// See [`HostFiles`]. A line is `id parent major:minor root mount options… - type source …`.
+fn own_devices(mountinfo: &str) -> Vec<(u32, u32)> {
+    let device = |line: &str| {
+        let (mount, how) = line.split_once(" - ")?;
+        let (kind, rest) = how.split_once(' ')?;
+        let source = rest.split(' ').next()?;
+        if !["zfs", "ext4", "xfs", "btrfs"].contains(&kind) || source.starts_with("/dev/nbd") {
+            return None;
+        }
+        let (major, minor) = mount.split(' ').nth(2)?.split_once(':')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    };
+    mountinfo.lines().filter_map(device).collect()
+}
+
+/// The descriptor of a `/proc/<pid>/task/<thread>/syscall` that reads, writes or syncs one file.
+fn file_call(syscall: &str) -> Option<u64> {
+    let mut words = syscall.split(' ');
+    let number: libc::c_long = words.next()?.parse().ok()?;
+    let one_file = [
+        libc::SYS_read,
+        libc::SYS_write,
+        libc::SYS_pread64,
+        libc::SYS_pwrite64,
+        libc::SYS_readv,
+        libc::SYS_writev,
+        libc::SYS_preadv,
+        libc::SYS_pwritev,
+        libc::SYS_fsync,
+        libc::SYS_fdatasync,
+        libc::SYS_fallocate,
+        libc::SYS_ftruncate,
+    ];
+    if !one_file.contains(&number) {
+        return None;
+    }
+    // A descriptor is an `int`: what's above it in the register is anything.
+    let fd = u64::from_str_radix(words.next()?.strip_prefix("0x")?, 16).ok()?;
+    Some(fd & 0xffff_ffff)
 }
 
 fn stopped(thread: &Path) -> bool {
@@ -259,6 +349,23 @@ mod tests {
         assert_eq!(of("machined run --vm-init /opt/init --vm "), there);
         assert_eq!(of("machined run --vm-init=/opt/init "), there);
         assert_eq!(of("machined run --vm "), None);
+    }
+
+    #[test]
+    fn only_files_on_the_hosts_own_drives_may_be_waited_for() {
+        let mounts = "\
+            36 1 0:32 / /srv/machined rw,noatime shared:9 - zfs fleet/srv rw,xattr\n\
+            37 1 259:2 / / rw shared:1 - ext4 /dev/nvme0n1p2 rw\n\
+            38 1 43:16 / /srv/machined/machines/m_a/home rw - ext4 /dev/nbd1 rw\n\
+            39 1 0:77 / /srv/machined/machines/m_a/root rw - overlay overlay rw\n\
+            40 1 0:5 / /dev rw - devtmpfs udev rw\n";
+        assert_eq!(own_devices(mounts), [(0, 32), (259, 2)]);
+        let of = |n: libc::c_long, fd: &str| file_call(&format!("{n} {fd} 0x7f 0x1000 0x0 0x7ffd"));
+        assert_eq!(of(libc::SYS_fdatasync, "0x1c"), Some(28));
+        assert_eq!(of(libc::SYS_pwrite64, "0xffffffff0000001c"), Some(28));
+        assert_eq!(of(libc::SYS_syncfs, "0x1c"), None);
+        assert_eq!(file_call("running\n"), None);
+        assert_eq!(file_call("-1 0x7ffd 0x7f\n"), None);
     }
 
     #[test]

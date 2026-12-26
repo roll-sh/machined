@@ -5,7 +5,8 @@
 //! a flush took on average, how busy it was, its temperature; and the longest a ZFS pool's
 //! transaction group took to reach the drives. A drive whose writes or flushes averaged over
 //! [`SLOW_MS`] in any [`SAMPLE`] is a warning, with when it was at its worst and which machines
-//! wrote the most then ([`serves`]). Another line a minute names the machines that wrote the most.
+//! wrote the most then ([`serves`]). Another line a minute names the machines that wrote the most,
+//! and another what the host's processors did: a pool that compresses and encrypts takes cores too.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,6 +21,8 @@ pub const SAMPLE: Duration = Duration::from_secs(5);
 const PER_LINE: u32 = 12;
 /// Machines named as the ones writing the most.
 const TOP: usize = 3;
+/// Kinds of processes named as the ones that took the most processor time.
+const TOP_CPU: usize = 8;
 /// A healthy NVMe or SSD answers in well under a millisecond, and a loaded one in a few.
 pub const SLOW_MS: f64 = 50.0;
 
@@ -138,6 +141,51 @@ fn writers(
     said.collect::<Vec<_>>().join(", ")
 }
 
+/// Each process' name, without what tells it from its like (`z_wr_iss_3`, `kworker/u48:1`), and
+/// the clock ticks it has run, by its id.
+fn ran(proc: &Path) -> HashMap<u32, (String, u64)> {
+    std::fs::read_dir(proc)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|d| {
+            let pid = d.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(d.path().join("stat")).ok()?;
+            Some((pid, ticks(&stat)?))
+        })
+        .collect()
+}
+
+/// [`ran`], of one `/proc/<pid>/stat`: `pid (name) state …`, and a name can hold anything.
+fn ticks(stat: &str) -> Option<(String, u64)> {
+    let (name, rest) = stat.split_once('(')?.1.rsplit_once(") ")?;
+    let kind = name.split(['/', ':']).next().unwrap_or(name);
+    let kind = kind.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '-');
+    let f: Vec<&str> = rest.split(' ').collect();
+    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok());
+    let kind = if kind.is_empty() { name } else { kind };
+    Some((kind.to_string(), n(11)? + n(12)?))
+}
+
+/// The kinds of processes that ran the most between two readings, in cores, the most first.
+fn runners(
+    now: &HashMap<u32, (String, u64)>,
+    before: &HashMap<u32, (String, u64)>,
+    ticks: f64,
+) -> String {
+    let mut kinds: HashMap<&str, u64> = HashMap::new();
+    for (pid, (kind, n)) in now {
+        // Another process may have its id by now.
+        let then = before.get(pid).filter(|(k, b)| k == kind && b <= n);
+        *kinds.entry(kind).or_default() += n - then.map_or(0, |(_, b)| *b);
+    }
+    let mut kinds: Vec<_> = kinds.into_iter().filter(|(_, n)| *n > 0).collect();
+    kinds.sort_by(|(x, a), (y, b)| b.cmp(a).then(x.cmp(y)));
+    let said = kinds.iter().take(TOP_CPU);
+    let said = said.map(|(kind, n)| format!("{kind} {:.1}", *n as f64 / ticks));
+    said.collect::<Vec<_>>().join(", ")
+}
+
 /// The physical drives under `sys` (sysfs' root): block devices with hardware behind them, so no
 /// loop, NBD, dm or md device.
 fn physical(sys: &Path) -> Vec<String> {
@@ -213,6 +261,9 @@ pub async fn watch() {
         .into_iter()
         .map(|(pool, txgs)| (pool, longest_txg(&txgs, 0).1))
         .collect();
+    // SAFETY: a constant of the kernel's.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let mut run = ran(proc);
     let mut n = 0;
     let mut tick = tokio::time::interval(SAMPLE);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -269,6 +320,9 @@ pub async fn watch() {
             }
         }
         info!(writing = %writers(&served(), &last, &line, secs), "the machines that wrote the most");
+        let running = ran(proc);
+        info!(cores = %runners(&running, &run, secs * hz), "what the processors did");
+        run = running;
         for (pool, txgs) in pools(proc) {
             let since = seen.get(&pool).copied().unwrap_or(0);
             let (longest, newest) = longest_txg(&txgs, since);
@@ -324,6 +378,33 @@ mod tests {
             "{said}"
         );
         assert_eq!(writers(&served, &at(1, 1, 1), &at(1, 1, 1), 5.0), "none");
+    }
+
+    #[test]
+    fn processes_of_a_kind_count_together() {
+        let of = |name: &str, n: u64| {
+            ticks(&format!(
+                "7 ({name}) S 2 0 0 0 -1 0 0 0 0 0 {n} 10 0 0 20 0"
+            ))
+            .unwrap()
+        };
+        assert_eq!(of("z_wr_iss_12", 5), ("z_wr_iss".into(), 15));
+        assert_eq!(of("kworker/u48:1-dm", 5).0, "kworker");
+        assert_eq!(of("a) S (b", 5).0, "a) S (b");
+        assert_eq!(of("123", 5).0, "123");
+        let before = [(1, of("z_wr_iss_1", 0)), (2, of("machined", 90))].into();
+        let now = [
+            (1, of("z_wr_iss_1", 300)),
+            (3, of("z_wr_iss_2", 190)),
+            // Another process with an id that was machined's.
+            (2, of("sh", 40)),
+            (4, of("idle", 0)),
+        ]
+        .into();
+        assert_eq!(
+            runners(&now, &before, 100.0),
+            "z_wr_iss 5.0, sh 0.5, idle 0.1"
+        );
     }
 
     #[test]
