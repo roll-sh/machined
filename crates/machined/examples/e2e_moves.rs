@@ -1046,7 +1046,11 @@ async fn growing(fleet: &Fleet, image: &str, tier: Tier, addr: Ipv4Addr) -> Resu
     let mut machine = fleet.create(&id, tier, GROWER, image, addr).await?;
     let stream = Stream::open(addr).await?;
     stream.mark();
-    let mut seen = fleet.shared.usage.lock().unwrap().len();
+    // Host a's own reports: `next_report` counts only those.
+    let mut seen = {
+        let usage = fleet.shared.usage.lock().unwrap();
+        usage.iter().filter(|(h, _, _)| *h == 0).count()
+    };
     let until = Instant::now() + Duration::from_secs(400);
     let mut wrote = 0;
     while wrote < 44 {

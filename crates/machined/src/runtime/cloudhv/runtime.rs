@@ -862,12 +862,11 @@ impl Runtime for CloudHv {
     }
 
     /// A VMM with no VM, then `vm.receive-migration` on the UNIX socket; the VM runs here
-    /// when it returns. Its disks, config disk and TAP must be ready (`prepare`, and the
-    /// volumes opened before the source's `state`).
+    /// when it returns. Its config disk and TAP must be ready (`prepare`); its volumes come with
+    /// the migration, opened before the source's `state` has the VMM make the VM's devices.
     async fn migrate_receive(&self, machine: Machine<'_>, socket: &Path) -> Result<()> {
         let id = machine.spec.id.as_str();
         self.end_vmm(id).await;
-        self.scratch_ready(machine).await?;
         setup::tap_up(&network::tap_for(machine))
             .await
             .map_err(|e| RuntimeError::internal(format!("setting up the TAP: {e:#}")))?;
@@ -919,21 +918,6 @@ impl Runtime for CloudHv {
                 machine.spec.size.memory_mb
             )
         })
-    }
-}
-
-impl CloudHv {
-    /// The scratch disk a migrated VM's config names: a lazy volume's device (its contents came with the
-    /// disk's increments) or a file that must exist.
-    async fn scratch_ready(&self, machine: Machine<'_>) -> Result<()> {
-        let disk = self.layout.scratch_disk(&machine.spec.id);
-        if std::fs::metadata(&disk).is_ok() {
-            return Ok(());
-        }
-        Err(RuntimeError::internal(format!(
-            "{} isn't here to migrate onto",
-            disk.display()
-        )))
     }
 }
 

@@ -544,9 +544,21 @@ impl<R: Runtime> Agent<R> {
                             .map_err(|e| format!("the receiving VMM: {e}"))?;
                         relay::target(vmm, rd, wr, &sink).await
                     };
-                    let (received, relayed) = tokio::join!(receive, relayed);
-                    relayed?;
-                    received.map_err(|e| format!("receiving the VM: {}", e.message))?;
+                    tokio::pin!(receive, relayed);
+                    let failed = |e: RuntimeError| format!("receiving the VM: {}", e.message);
+                    // A VMM that can't receive says why at once. A relay that ends first closes
+                    // the VMM's socket, and `receive` then clears up after itself.
+                    tokio::select! {
+                        received = &mut receive => {
+                            received.map_err(failed)?;
+                            relayed.await?;
+                        }
+                        done = &mut relayed => {
+                            let received = receive.await;
+                            done?;
+                            received.map_err(failed)?;
+                        }
+                    }
                     return self.arrived(m, MachineState::Running, wr).await;
                 }
                 other => return Err(format!("unexpected from the source: {other:?}")),

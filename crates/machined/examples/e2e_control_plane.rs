@@ -1224,8 +1224,9 @@ impl Run {
         spec.command = vec![
             "/bin/sh".into(),
             "-c".into(),
-            "sleep 15; for i in 1 2 3 4 5 6; do \
-                eval \"x$i=\\$(head -c 200000000 /dev/zero | tr '\\\\000' a)\"; done; sleep 1000"
+            "sleep 15; i=0; while [ $i -lt 60 ]; do i=$((i+1)); \
+                eval \"x$i=\\$(head -c 20000000 /dev/zero | tr '\\\\000' a)\"; sleep 0.5; done; \
+                sleep 1000"
                 .into(),
         ];
         let record = self
