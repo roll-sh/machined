@@ -33,8 +33,9 @@
 # Each says how long a program there waited for its disk, and more than E2E_UPGRADE_STALL (6)
 # seconds fails (5 more after a crash, 30 more for a build that never starts).
 # E2E_UPGRADE_BROKEN=1 never starts the new build: the old one must be put back, with nothing lost.
-# E2E_UPGRADE_BUSY=1 keeps host a's processors and drives busy all along: its machined always waits
-# for a drive somewhere, and must be replaced all the same (E2E_UPGRADE_STALL is 40 then).
+# E2E_UPGRADE_BUSY=1 has host a's drives take 0.8 s for every write, with others writing too: its
+# machined always waits for them somewhere, as on a busy host, and must be replaced all the same
+# (E2E_UPGRADE_STALL is 40 then). Needs ZFS and the dm-delay module.
 # E2E_OPT_LEVEL=2 builds everything optimised, for times like a real host's.
 # E2E_UPGRADE_ASLEEP=1 puts them to sleep for that first update and wakes them after it.
 # E2E_UPGRADE_SKIP_OLD=1 starts it as this tree's build and runs those five only.
@@ -67,7 +68,7 @@ if [[ "${1:-}" != inside ]]; then
 FROM rust:1.99-trixie
 RUN sed -i 's/^Components: main$/Components: main contrib/' /etc/apt/sources.list.d/debian.sources \
  && apt-get update -qq && apt-get install -y -qq --no-install-recommends \
-      iproute2 nftables e2fsprogs zstd ca-certificates curl procps util-linux zfsutils-linux tcpdump conntrack >/dev/null \
+      iproute2 nftables e2fsprogs zstd ca-certificates curl procps util-linux zfsutils-linux tcpdump conntrack dmsetup >/dev/null \
  && rm -rf /var/lib/apt/lists/*
 RUN cd /tmp && curl -sSfLO https://storage.googleapis.com/gvisor/releases/release/$RUNSC_VERSION/$garch/gvisor.tar.zstd \
  && echo "${!runsc_sha}  gvisor.tar.zstd" | sha512sum -c - \
@@ -190,6 +191,7 @@ cleanup() {
     target/debug/examples/e2e_moves disconnect $ours || true
   fi
   for h in "${HOSTS[@]}"; do zpool destroy -f "e2e-moves-$h" 2>/dev/null || true; done
+  dmsetup remove -f e2e-moves-slow 2>/dev/null || true
   for loop in "${loops[@]}"; do losetup -d "$loop" 2>/dev/null || true; done
   for h in "${HOSTS[@]}"; do ip netns del "e2e-$h" 2>/dev/null || true; done
   ip link del e2e-br 2>/dev/null || true
@@ -208,6 +210,12 @@ for h in "${HOSTS[@]}"; do
   truncate -s 8G "/srv/$pool.img"
   loop=$(losetup -f --show "/srv/$pool.img")
   loops+=("$loop")
+  if [[ $h == a && ${E2E_UPGRADE_BUSY:-} == 1 ]]; then
+    dmsetup remove -f e2e-moves-slow 2>/dev/null || true
+    dmsetup create --noudevsync e2e-moves-slow \
+      --table "0 $(blockdev --getsz "$loop") delay $loop 0 0 $loop 0 800"
+    loop=/dev/mapper/e2e-moves-slow
+  fi
   zpool create -f -o ashift=12 -O compression=zstd -O atime=off -O mountpoint=none "$pool" "$loop"
   # As the installer lays it out: machines' encryption roots under <pool>/m, the data dir
   # (images, spools) on <pool>/srv.
@@ -322,7 +330,7 @@ for h in "${HOSTS[@]}"; do
 done
 
 if [[ ${E2E_UPGRADE_BUSY:-} == 1 ]]; then
-  for i in $(seq 6); do
+  for i in 1 2; do
     while :; do
       dd if=/dev/urandom of="/srv/e2e/a/busy$i" bs=1M count=48 conv=fsync,notrunc 2>/dev/null || sleep 1
     done &

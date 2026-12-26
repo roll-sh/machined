@@ -1026,7 +1026,7 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
             machine.id,
             waited.as_millis()
         );
-        if waited > slow + Duration::from_secs(5) {
+        if waited > slow + stall {
             return Err(format!("{}: its disk lost a slow answer", machine.id));
         }
     }
