@@ -1,0 +1,32 @@
+name: try
+on:
+  push:
+    branches: ['tmp/thrash']
+permissions:
+  contents: read
+jobs:
+  thrash:
+    name: thrash ${{ matrix.v }} ${{ matrix.mb }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [new, live]
+        mb: [512]
+    env:
+      E2E_THRASH_ONLY: 1
+      E2E_THRASH_MB: ${{ matrix.mb }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: |
+          if [ ${{ matrix.v }} = live ]; then
+            cp crates/machined/examples/e2e_control_plane.rs /tmp/e; cp scripts/e2e.sh /tmp/s
+            git checkout -q ca8cf67c4ad1
+            cp /tmp/e crates/machined/examples/e2e_control_plane.rs; cp /tmp/s scripts/e2e.sh
+          fi
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo swapoff -a; sudo fallocate -l 8G /swap2; sudo chmod 600 /swap2; sudo mkswap /swap2; sudo swapon /swap2; free -m
+      - run: scripts/e2e.sh
