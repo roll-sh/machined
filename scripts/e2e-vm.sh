@@ -4,7 +4,8 @@
 # kernel there (the installer's pins), then drives one VM through create → sleep → wake
 # (restored) → a broken snapshot (cold boot) → stop → delete, and three VMs probing the egress
 # policies from inside, with the e2e control plane (crates/machined/examples/e2e_control_plane.rs,
-# in `vm` mode).
+# in `vm` mode). First, a VM that worked and is idle must give the host its memory back, which
+# takes ten minutes: E2E_VM_ONLY=idle runs only that, E2E_VM_ONLY=none all but that.
 #
 # It needs KVM where Docker runs. Without /dev/kvm it says so and exits 77 (skipped, not passed):
 # Docker Desktop on macOS has none.
@@ -53,7 +54,7 @@ DOCKERFILE
     -v machined-e2e-cargo:/usr/local/cargo/registry \
     -v machined-e2e-vm-data:/srv \
     -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
-    -e IMAGE="$IMAGE" -e GARCH="$garch" \
+    -e IMAGE="$IMAGE" -e GARCH="$garch" -e E2E_VM_ONLY="${E2E_VM_ONLY:-}" \
     -w /src machined-e2e-vm bash scripts/e2e-vm.sh inside
 fi
 
@@ -114,7 +115,7 @@ if grep -rlq e2e-secret-value /srv/machined /var/lib/machined/vm-logs 2>/dev/nul
   status=1
 fi
 for f in /var/lib/machined/vm-logs/*.log /var/lib/machined/vm/*/console.log; do
-  [[ -s "$f" ]] && { echo "== $f"; tail -n 30 "$f"; }
+  [[ -s "$f" ]] && { echo "== $f"; tail -n 80 "$f"; }
 done
 if [[ $status -eq 0 ]]; then echo "e2e-vm: PASS"; else echo "e2e-vm: FAIL"; fi
 exit $status

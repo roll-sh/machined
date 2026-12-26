@@ -235,10 +235,12 @@ user: each one is a machine running `roll agent up`.
   - **A VM gives memory back like a shared machine**: `--balloon
     size=0,deflate_on_oom=on,free_page_reporting=on`. The guest reports pages it frees and the
     VMM drops them, so `memory.current` follows what the guest really uses; the balloon is never
-    inflated (`size=0`), and deflates if the guest runs out. machined-init drops idle page cache:
-    once the guest has been under 5 % CPU for two minutes, every 30 s it asks its root cgroup's
-    `memory.reclaim` for a quarter of the cache past 64 MiB (or 5 % of memory), at most 256 MiB,
-    with `swappiness=0` (file pages only; anonymous memory is never pushed to swap for this).
+    inflated (`size=0`), and deflates if the guest runs out. machined-init drops an
+    idle guest's page cache (`memory.reclaim`, `swappiness=0`: file pages only): idle for two minutes (under 5 % of its CPUs),
+    then half of what's past 5 % of its memory every 30 s, whatever the kernel thinks of it.
+    Its own disks go past the host's page cache (`direct=on`), which kept a second copy. A 2 GiB
+    VM that had filled its memory held 0.5 GiB five minutes after its work ended
+    (`scripts/e2e-vm.sh`, 2026-12-26); until then it kept all of it for good.
     The control plane places a VM by what it holds plus 15 % of its size, at least half its
     size (`machined_proto::vm_counted_bytes`); a create here needs that half free above the
     pressure floor, a resize the whole growth. A VM that grows back is slept by the memory floor
@@ -723,13 +725,7 @@ gVisor sandboxes that write and read back all the time, and kills it in between;
   and DNS from `allow` machines is open to the configured resolvers (a possible side channel).
 - Cgroup v2 only; `runsc events` is the fallback when the cgroup files aren't readable.
 - The VM tier:
-  - `scripts/e2e-vm.sh` hasn't run on a KVM host yet (only the guest, under QEMU, and Cloud
-    Hypervisor's parsing of both command lines were checked).
-  - A VM's balloon, free page reporting and machined-init's page cache trimming haven't run
-    under KVM (no KVM here): the guest kernel's config has `CONFIG_VIRTIO_BALLOON`,
-    `CONFIG_PAGE_REPORTING` and memcg v2, and Cloud Hypervisor's parsing of the boot line was
-    checked, but how much a real idle guest gives back, and how fast, isn't measured. Neither
-    is KSM's saving.
+  - KSM's saving isn't measured.
   - A guest kernel of our own with netfilter, bridge and IPv6, so Docker's default network
     works in a VM.
   - The pinned guest kernel has no PSI (`# CONFIG_PSI is not set`), so a VM's `thrashing`
@@ -737,7 +733,6 @@ gVisor sandboxes that write and read back all the time, and kills it in between;
     thrashing its own swap. A kernel of our own with PSI would let the guest report it.
   - A VM's swap is a lazy volume, so write-back sends what it swapped too; swap of its own,
     never written back, would save that traffic.
-  - The VM e2e's out-of-memory case (`scripts/e2e-vm.sh`) hasn't run: no KVM here.
   - A VM's live resize hasn't run: no KVM here. Not known yet: that the pinned guest kernel
     onlines virtio-mem memory as the command line asks, and how a VM resized with virtio-mem
     snapshots, restores and moves (a restore should keep the plugged size; a cold boot

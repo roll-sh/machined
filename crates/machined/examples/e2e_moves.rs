@@ -871,6 +871,8 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
         writes(machine.addr, 5).await?;
         fleet.newest(machine).await?;
     }
+    // From here the script may slow the host's drives down (`E2E_UPGRADE_BUSY`).
+    std::fs::write("/tmp/e2e-machines-up", "").map_err(|e| e.to_string())?;
     // What these gaps are with no update at all, to read the others by.
     for (_, stream, disk) in &machines {
         stream.mark();

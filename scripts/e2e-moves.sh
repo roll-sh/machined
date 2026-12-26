@@ -33,8 +33,8 @@
 # Each says how long a program there waited for its disk, and more than E2E_UPGRADE_STALL (6)
 # seconds fails (5 more after a crash, 30 more for a build that never starts).
 # E2E_UPGRADE_BROKEN=1 never starts the new build: the old one must be put back, with nothing lost.
-# E2E_UPGRADE_BUSY=1 has host a's drives take 0.8 s for every write, with others writing too: its
-# machined always waits for them somewhere, as on a busy host, and must be replaced all the same
+# E2E_UPGRADE_BUSY=1 has host a's drives take 20 ms for every write once its machines are up, with
+# others writing too: its machined always waits for them somewhere, as on a busy host, and must be replaced all the same
 # (E2E_UPGRADE_STALL is 40 then). Needs ZFS and the dm-delay module.
 # E2E_OPT_LEVEL=2 builds everything optimised, for times like a real host's.
 # E2E_UPGRADE_ASLEEP=1 puts them to sleep for that first update and wakes them after it.
@@ -191,6 +191,7 @@ cleanup() {
     target/debug/examples/e2e_moves disconnect $ours || true
   fi
   for h in "${HOSTS[@]}"; do zpool destroy -f "e2e-moves-$h" 2>/dev/null || true; done
+  if [[ -n ${slow_loop:-} ]]; then losetup -d "$slow_loop" 2>/dev/null || true; fi
   dmsetup remove -f e2e-moves-slow 2>/dev/null || true
   for loop in "${loops[@]}"; do losetup -d "$loop" 2>/dev/null || true; done
   for h in "${HOSTS[@]}"; do ip netns del "e2e-$h" 2>/dev/null || true; done
@@ -212,9 +213,14 @@ for h in "${HOSTS[@]}"; do
   loops+=("$loop")
   if [[ $h == a && ${E2E_UPGRADE_BUSY:-} == 1 ]]; then
     dmsetup remove -f e2e-moves-slow 2>/dev/null || true
-    dmsetup create --noudevsync e2e-moves-slow \
-      --table "0 $(blockdev --getsz "$loop") delay $loop 0 0 $loop 0 800"
-    loop=/dev/mapper/e2e-moves-slow
+    # No udev runs in here: dmsetup makes the device's node itself.
+    dmsetup create --noudevrules --noudevsync e2e-moves-slow \
+      --table "0 $(blockdev --getsz "$loop") delay $loop 0 0 $loop 0 0"
+    dmsetup mknodes e2e-moves-slow
+    # ZFS takes a loop device as it is, and would partition a mapped one.
+    loop=$(losetup -f --show --direct-io=on /dev/mapper/e2e-moves-slow)
+    slow_loop=$loop
+    slow_on=$(losetup -j "/srv/$pool.img" -O NAME -n | head -n 1)
   fi
   zpool create -f -o ashift=12 -O compression=zstd -O atime=off -O mountpoint=none "$pool" "$loop"
   # As the installer lays it out: machines' encryption roots under <pool>/m, the data dir
@@ -321,7 +327,7 @@ for h in "${HOSTS[@]}"; do
       --lazy-volumes --nbd-netns /proc/1/ns/net "${storage[@]}" \
       --private-addr "${ADDR[$h]}" \
       --fleet-network 10.99.0.0/24 \
-      --writeback-secs 5 \
+      --writeback-secs 1 \
       --move-dir "/dev/shm/e2e-moves-$h" \
       --cgroup-parent "e2e-$h" \
       --starve-after-secs "${E2E_STARVE_AFTER:-30}" \
@@ -330,8 +336,19 @@ for h in "${HOSTS[@]}"; do
 done
 
 if [[ ${E2E_UPGRADE_BUSY:-} == 1 ]]; then
+  rm -f /tmp/e2e-machines-up
+  {
+    until [[ -e /tmp/e2e-machines-up ]]; do sleep 1; done
+    dmsetup suspend --noudevsync e2e-moves-slow
+    dmsetup load e2e-moves-slow \
+      --table "0 $(blockdev --getsz "$slow_on") delay $slow_on 0 0 $slow_on 0 20"
+    dmsetup resume --noudevrules --noudevsync e2e-moves-slow
+    echo "e2e-moves: host a's drives are slow from here: $(dmsetup table e2e-moves-slow)"
+    sleep infinity
+  } &
+  pids+=("$!")
   for i in 1 2; do
-    while :; do
+    until [[ -e /tmp/e2e-machines-up ]]; do sleep 1; done && while :; do
       dd if=/dev/urandom of="/srv/e2e/a/busy$i" bs=1M count=48 conv=fsync,notrunc 2>/dev/null || sleep 1
     done &
     pids+=("$!")
