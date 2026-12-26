@@ -3,7 +3,7 @@
 A machine whose data is only in object storage (R2) wakes in about as long as its memory takes
 to load, whatever the size of its disk. Nothing is downloaded first: the machine starts at once,
 the blocks and memory pages it touches are fetched as it touches them, and the rest comes in the
-background. What it writes goes back to object storage every few seconds. This page is the
+background. What it writes goes back to object storage every minute. This page is the
 design, what was measured, and what wasn't.
 
 Code: `crates/machined-lazy` (the chunk store: format, crypto, cache, fetching, volumes, write-back,
@@ -168,8 +168,8 @@ chunk cache holds only sealed blobs.
 
 ## Write-back (`disks.rs`, `agent/writeback.rs`)
 
-Every `--writeback-secs` (5), each machine with changed chunks (or a first snapshot, or a rest
-to record) is written back:
+Every `--writeback-secs` (5), machined looks for machines with changed chunks (or a first
+snapshot, or a rest to record), and writes back each that isn't resting since its last one:
 
 1. **Prepare.** Freeze every volume at one instant (a barrier against writes in flight: every
    volume of the machine at the same point, so a filesystem and the memory image agree), then
@@ -182,11 +182,21 @@ to record) is written back:
    new pack is in object storage with that checksum and every pack the root reads is still
    there.
 4. **Settle.** The root becomes the base (written to the host's disk first), and chunks not
-   written since become clean: their bytes leave the machine's directory and stay in the cache.
+   written since become clean. Their sealed bytes are in the cache. Their plain ones stay in the
+   machine's directory for ten minutes, 2 GiB a volume at most (`volume.rs`, `HERE_FOR`): the
+   next small write to one is then only that write, not the blob opened and all of it written.
+   On disk the map says clean, so whatever opens the volume next punches them.
 
-A running machine then rests four times as long as that took, a minute at most
-(`writeback.rs`, `REST`): nothing on a host with time to spare, where it's over within a second, and
-on a full one the CPUs and drives go to the machines first.
+A running machine then rests four times as long as that took, at least a minute and at most five
+(`writeback.rs`, `REST`): on a full host the CPUs and drives go to the machines first. Until
+2026-12-26 it was 5 s at least, and a build's files were sealed and sent up to twelve times a
+minute, most of them written again or deleted by the next round.
+
+**What it costs the host** is measured by `scripts/disk-cost.sh`: the same work in two machines'
+disks, and how much processor time everything but the work itself took. A chunk is a mebibyte and
+most writes are a few KiB, so what counts is how often a chunk is opened and sealed. A discard
+costs nothing until all of a chunk is discarded (`Volume::discard`), and a pack on the host is
+never synced: most are uploaded and removed before the host writes them to its drives.
 
 A crash or a refusal at any step leaves the chunks dirty for the next round
 (`tests/store.rs`, `a_crash_at_any_write_back_step_loses_nothing_acknowledged`). A refusal
@@ -195,18 +205,17 @@ and write those chunks again.
 
 **What "acknowledged" means.** A write the guest flushed is on the host's mirrored NVMe (the
 volume's data file and its durable map are synced before the flush is answered). It's in
-object storage within seconds: one write-back interval plus the upload (on a full host up to a
-minute more, its rest). A host lost whole,
+object storage within a minute or so: its machine's rest (up to five minutes on a full host) plus
+the upload. A machine that sleeps or stops is written back at once. A host lost whole,
 both disks at once, loses what was flushed in that window; a machined crash, a reboot or one
 disk loses nothing. Making a guest's `fsync` wait for object storage would close the window at
 the cost of every `fsync` taking a round trip to R2 (tens to hundreds of milliseconds): not
 done.
 
-**Cost.** A machine writing all the time makes one `PUT` per interval: 17,280 a day, about
-518,000 a month at 5 s. R2 bills those as Class A operations; at R2's published rate (USD 4.50
-per million at the time of writing) that's about $2.33 a month for a machine that never stops
-writing, and nothing for one that doesn't write. `--writeback-secs` trades that against the
-window above.
+**Cost.** A machine writing all the time makes one `PUT` a minute: 1,440 a day, about 43,000 a
+month. R2 bills those as Class A operations; at R2's published rate (USD 4.50 per million at the
+time of writing) that's about $0.20 a month for a machine that never stops writing, and nothing
+for one that doesn't write. `--writeback-secs` trades that against the window above.
 
 ## Growing (`Disks::grow`, `nbd::linux::resize`, `Storage::grow`)
 

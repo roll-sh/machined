@@ -306,7 +306,24 @@ mod linux {
 
     /// Has the datasets made before [`super::DATASET`] kept like the new ones: what's written from
     /// now on is compressed so, and files made from now on have the new size of blocks.
+    ///
+    /// The pool too, which everything else of the host's is kept like: the cache and packs hold
+    /// sealed bytes, which zstd only tried in vain.
     async fn lighten(root: String) {
+        let pool = root.split('/').next().unwrap_or(&root);
+        match run(
+            "zfs",
+            &["get", "-H", "-o", "value", "compression", pool],
+            None,
+        )
+        .await
+        {
+            Ok(now) if now.trim() == "lz4" => {}
+            _ => match run("zfs", &["set", "compression=lz4", pool], None).await {
+                Ok(_) => info!(%pool, "the pool compresses the lighter way"),
+                Err(e) => warn!(%pool, error = %e, "the pool compresses as before"),
+            },
+        }
         let properties = super::DATASET.map(|(p, _)| p).join(",");
         let args = ["get", "-H", "-r", "-d", "1", "-t", "filesystem", "-o"];
         let args = [&args[..], &["name,property,value", &properties, &root]].concat();
