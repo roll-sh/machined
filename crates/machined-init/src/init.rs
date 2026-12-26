@@ -170,7 +170,7 @@ fn grow_fs(path: &str, bytes: u64) -> io::Result<bool> {
     Ok(blocks_now()?.0 > before)
 }
 
-/// Gives an idle guest's cold file cache back ([`machined_init::trim_bytes`]) through the
+/// Gives an idle guest's file cache back ([`machined_init::trim_bytes`]) through the
 /// root cgroup's `memory.reclaim`, file pages only. A kernel that refuses it (no memory
 /// controller, or no `swappiness=` key) is left alone after it says so once.
 fn trim_loop() {
@@ -205,7 +205,7 @@ fn trim_loop() {
         ) {
             // EAGAIN: it couldn't reclaim that much (everything left is hot); try next time.
             if e.raw_os_error() != Some(libc::EAGAIN) {
-                say(&format!("giving cold cache back: {e}; not trying again"));
+                say(&format!("giving file cache back: {e}; not trying again"));
                 return;
             }
         }

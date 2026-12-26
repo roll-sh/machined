@@ -194,33 +194,42 @@ pub fn proc_value(text: &str, name: &str) -> Option<u64> {
     })
 }
 
-/// Proactive reclaim: an idle guest gives back its cold file cache, so the free page reports
-/// (the balloon's) return it to the host. Only the inactive file list, only while the guest has
-/// been idle for [`TRIM_IDLE`], a step at a time ([`TRIM_STEP_MAX`] each [`TRIM_EVERY`]), never
-/// under [`trim_keep`], and never anonymous memory (`swappiness=0`): nothing is swapped and
-/// nothing is lost, a page read again comes back from its disk.
+/// Proactive reclaim: an idle guest gives back its file cache, so the free page reports (the
+/// balloon's) return it to the host. All of the cache, whichever list the kernel has it on: what
+/// a build read twice is on the active one, and stays there for as long as nothing else needs the
+/// room (roll's builder held 46 GB for days so). Only while the guest has been idle for
+/// [`TRIM_IDLE`], a step at a time ([`trim_step`] each [`TRIM_EVERY`]), never under
+/// [`trim_keep`], and never anonymous memory (`swappiness=0`): nothing is swapped and nothing is
+/// lost, a page read again comes back from its disk.
 pub const TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 pub const TRIM_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 /// Idle: under this share of the guest's CPUs busy since the last look.
 pub const TRIM_IDLE_BUSY: f64 = 0.05;
-pub const TRIM_STEP_MAX: u64 = 256 << 20;
 
-/// The cold file cache an idle guest keeps: 64 MiB, or 5 % of its memory if more.
+/// The most given back at a time: 256 MiB, or an eighth of the guest's memory if more.
+pub fn trim_step(total_bytes: u64) -> u64 {
+    (256u64 << 20).max(total_bytes / 8)
+}
+
+/// The file cache an idle guest keeps: 64 MiB, or 5 % of its memory if more.
 pub fn trim_keep(total_bytes: u64) -> u64 {
     (64u64 << 20).max(total_bytes / 20)
 }
 
-/// Bytes of cold file cache to reclaim now, from `/proc/meminfo`, once the guest has been idle
-/// for `idle_for`: a quarter of what's past [`trim_keep`], at most [`TRIM_STEP_MAX`], and
-/// nothing under 4 MiB (not worth a pass).
+/// Bytes of file cache to reclaim now, from `/proc/meminfo`, once the guest has been idle for
+/// `idle_for`: half of what's past [`trim_keep`], at most [`trim_step`], and nothing under 4 MiB
+/// (not worth a pass).
 pub fn trim_bytes(meminfo: &str, idle_for: std::time::Duration) -> Option<u64> {
     if idle_for < TRIM_IDLE {
         return None;
     }
     let kib = |name| proc_value(meminfo, name).map(|v| v * 1024);
-    let cold = kib("Inactive(file)")?;
-    let past = cold.saturating_sub(trim_keep(kib("MemTotal")?));
-    let step = (past / 4).min(TRIM_STEP_MAX);
+    let (cache, total) = (
+        kib("Inactive(file)")? + kib("Active(file)")?,
+        kib("MemTotal")?,
+    );
+    let past = cache.saturating_sub(trim_keep(total));
+    let step = (past / 2).min(trim_step(total));
     (step >= 4 << 20).then_some(step)
 }
 
@@ -341,13 +350,14 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_guest_gives_back_a_step_of_its_cold_cache_and_keeps_a_floor() {
+    fn an_idle_guest_gives_back_a_step_of_its_cache_and_keeps_a_floor() {
         use std::time::Duration;
-        let meminfo = |total_mib: u64, cold_mib: u64| {
+        // Nearly all of it on the active list, as after a build.
+        let meminfo = |total_mib: u64, cache_mib: u64| {
             format!(
-                "MemTotal: {} kB\nMemFree: 1024 kB\nInactive(file): {} kB\n",
+                "MemTotal: {} kB\nMemFree: 1024 kB\nActive(file): {} kB\nInactive(file): 1024 kB\n",
                 total_mib * 1024,
-                cold_mib * 1024
+                (cache_mib - 1) * 1024
             )
         };
         let idle = Duration::from_secs(180);
@@ -356,12 +366,12 @@ mod tests {
             None,
             "busy lately"
         );
-        // 4 GiB: keeps 204.8 MiB, gives back a quarter of the rest per step, at most 256 MiB.
-        assert_eq!(trim_bytes(&meminfo(4096, 2048), idle), Some(256 << 20));
+        // 4 GiB: keeps 204.8 MiB, gives back half of the rest per step, at most 512 MiB.
+        assert_eq!(trim_bytes(&meminfo(4096, 2048), idle), Some(512 << 20));
         let keep = trim_keep(4096 << 20);
         assert_eq!(
             trim_bytes(&meminfo(4096, 600), idle),
-            Some(((600u64 << 20) - keep) / 4)
+            Some(((600u64 << 20) - keep) / 2)
         );
         assert_eq!(
             trim_bytes(&meminfo(4096, 210), idle),

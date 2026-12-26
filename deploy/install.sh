@@ -461,7 +461,7 @@ make_pool() {
   [[ ${#mapped[@]} -eq ${#disks[@]} ]] || { echo "not every data device opened" >&2; exit 1; }
   local layout=()
   [[ ${#mapped[@]} -eq 2 ]] && layout=(mirror)
-  zpool create -f -o ashift=12 -o cachefile=none -O compression=zstd -O atime=off -O xattr=sa \
+  zpool create -f -o ashift=12 -o cachefile=none -O compression=lz4 -O atime=off -O xattr=sa \
     -O acltype=posixacl -O mountpoint=none fleet "${layout[@]}" "${mapped[@]}"
 }
 

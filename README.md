@@ -381,7 +381,7 @@ connection resetting or a process restarting. Its targets, measured by `scripts/
   whose key hasn't come can't be made, started, woken, prepared or received (`no_key`). Every
   spec carries a `generation`: a command or key for an older generation than the one held is
   refused (`invalid_state`), and records say their generation.
-- **Write-back**, every `--writeback-secs` (5; 0 turns it off): each machine's chunks written
+- **Write-back**, once a minute (looked for every `--writeback-secs`, 5; 0 turns it off): each machine's chunks written
   since its last snapshot are synced (its filesystems first), sealed, packed and uploaded
   (`pack_upload` → the control plane's `pack_url`, a presigned PUT signing the pack's length
   and SHA-256: object storage refuses other bytes), then the snapshot is reported
@@ -630,7 +630,7 @@ gVisor sandboxes that write and read back all the time, and kills it in between;
   10.0.0.0/8), `--move-dir` (`/dev/shm/machined-moves`: memory
   images in flight), `--aws` (with `--imds-url`), and `--cgroup-parent` (`machined`; another per
   machined sharing a host's cgroups, as the e2e does). The installer's operator inputs:
-  `--zfs-disks "<disk> <disk>"` (the pool `fleet`, a mirror of two, zstd, ashift 12; disks with
+  `--zfs-disks "<disk> <disk>"` (the pool `fleet`, a mirror of two, lz4, ashift 12; disks with
   partitions or a filesystem are refused unless `--zfs-wipe`; ARC capped at 8 GB; `fleet/m` for
   machines, `fleet/srv` at `/srv/machined` for the data dir, `fleet/reserve` holding 5 % back), `--private-addr <ip/len>` with
   `--private-iface <if>` (the vRack interface, configured through netplan when it isn't yet),
