@@ -30,6 +30,8 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 /// After the power button: the guest's init gives the command 10 s, then powers off.
 const STOP_TIMEOUT: Duration = Duration::from_secs(25);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(600);
+/// A migration whose last pass still isn't short enough by then fails, and the VM runs on here.
+const MIGRATE_TIMEOUT: Duration = Duration::from_secs(540);
 const API: Duration = Duration::from_secs(10);
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
@@ -844,19 +846,26 @@ impl Runtime for CloudHv {
         self.fabric.track(machine).await
     }
 
-    /// `vm.send-migration` to the UNIX socket (a move's relay listens there). Cloud Hypervisor
-    /// resumes the VM here when it fails; when it succeeds the VMM is ended.
+    /// `vm.send-migration` to the UNIX socket (a move's relay listens there). That only starts
+    /// it: Cloud Hypervisor exits by itself once the VM runs on the target, and has the VM back,
+    /// running, once it failed. Ending it before either is ending the VM.
     async fn migrate_send(&self, machine: Machine<'_>, socket: &Path) -> Result<()> {
         let id = machine.spec.id.as_str();
         let body = serde_json::json!({
             "destination_url": format!("unix:{}", socket.display()),
-            "local": false,
+            "timeout_s": MIGRATE_TIMEOUT.as_secs(),
         });
         self.api(id)
-            .put("vm.send-migration", Some(&body), SNAPSHOT_TIMEOUT)
+            .put("vm.send-migration", Some(&body), API)
             .await
             .map_err(|e| self.vmm_error(id, &format!("send-migration: {e}")))?;
-        self.end_vmm(id).await;
+        while self.vmm_pid(id).is_some() {
+            if self.migration_failed(id).await {
+                return Err(self.vmm_error(id, "send-migration"));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.release(id).await;
         self.release_net(machine).await;
         Ok(())
     }
@@ -893,10 +902,6 @@ impl Runtime for CloudHv {
         result
     }
 
-    async fn paused(&self, machine: Machine<'_>) -> bool {
-        self.state(&machine.spec.id).await == Some(VmState::Paused)
-    }
-
     async fn cpu_ms(&self, machine: Machine<'_>) -> Option<u64> {
         usage::cgroup_stats(&layout::cgroup(&machine.spec.id)).map(|(_, cpu)| cpu)
     }
@@ -918,6 +923,22 @@ impl Runtime for CloudHv {
                 machine.spec.size.memory_mb
             )
         })
+    }
+}
+
+impl CloudHv {
+    /// Whether the VMM has its VM back after `vm.send-migration`. `vm.info` answers with what was
+    /// before for as long as the migration goes on, so a resume is asked for: refused as
+    /// "migrating" until it ends, and as nothing to resume for a VM that runs.
+    async fn migration_failed(&self, id: &str) -> bool {
+        match self.api(id).put("vm.resume", None, API).await {
+            Err(e) if e.contains("migrating") => false,
+            // The migration ended. A VMM that's exiting has no VM any more.
+            _ => matches!(
+                self.state(id).await,
+                Some(VmState::Running | VmState::Paused)
+            ),
+        }
     }
 }
 

@@ -55,7 +55,6 @@ struct FakeMachine {
     /// Busy machines use a whole vCPU from then on.
     busy_since: Option<Instant>,
     cpu_spent: u64,
-    paused: bool,
     /// The OOM killer ended it (cleared by its next boot).
     oom: bool,
     signals: Option<crate::memory::Signals>,
@@ -697,7 +696,6 @@ impl Runtime for Fake {
             request(&mut stream, chproto::CONFIG, id.as_bytes()).await?;
             let last = memory.len().saturating_sub(4096);
             send_memory(&mut stream, &memory, 0, last).await?;
-            self.set(id, |m| m.paused = true);
             let memory = self.memory(id).unwrap_or(memory);
             send_memory(&mut stream, &memory, last, memory.len()).await?;
             request(&mut stream, chproto::STATE, b"state").await?;
@@ -705,7 +703,6 @@ impl Runtime for Fake {
         }
         .await;
         self.set(id, |m| {
-            m.paused = false;
             m.running = result.is_err();
         });
         result
@@ -765,13 +762,6 @@ impl Runtime for Fake {
                 .await
                 .map_err(io("migrating"))?;
         }
-    }
-
-    async fn paused(&self, machine: Machine<'_>) -> bool {
-        self.lock()
-            .machines
-            .get(&machine.spec.id)
-            .is_some_and(|m| m.paused)
     }
 
     async fn out_of_memory(&self, machine: Machine<'_>) -> Option<String> {

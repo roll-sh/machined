@@ -203,12 +203,6 @@ pub trait Runtime: Send + Sync + 'static {
         async { Err(unsupported("live migration")) }
     }
 
-    /// Whether a VM is paused (its migration's last pass). Shared machines never are.
-    fn paused(&self, machine: Machine<'_>) -> impl Future<Output = bool> + Send {
-        let _ = machine;
-        async { false }
-    }
-
     /// Gives a running machine `memory_mb` of memory now (only ever more). The spec still has
     /// its old size.
     fn resize(

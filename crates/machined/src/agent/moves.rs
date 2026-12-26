@@ -554,7 +554,6 @@ impl<R: Runtime> Agent<R> {
         let _ = std::fs::remove_file(&socket);
         let listener = tokio::net::UnixListener::bind(&socket).map_err(io_err)?;
         let counters = Counters::default();
-        let paused_at = std::sync::Mutex::new(None::<Instant>);
         let name = move_snapshot(report.catch_up_rounds);
         let last_disk = Box::pin(async {
             self.storage
@@ -577,32 +576,16 @@ impl<R: Runtime> Agent<R> {
             relay::source(vmm, rd, wr, last_disk, &counters).await
         };
         let send = self.runtime.migrate_send(m.machine(), &socket);
-        // When the VM pauses for its last pass: the pause the machine sees starts there.
-        let watch_pause = async {
-            loop {
-                if self.runtime.paused(m.machine()).await {
-                    counters.paused.store(true, Ordering::Relaxed);
-                    *paused_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            std::future::pending::<()>().await
-        };
-        let (sent, relayed) = tokio::select! {
-            r = async { tokio::join!(send, relayed) } => r,
-            _ = watch_pause => unreachable!("never ends"),
-        };
+        let (sent, relayed) = tokio::join!(send, relayed);
         let _ = std::fs::remove_file(&socket);
         let completed = counters.completed.load(Ordering::SeqCst);
         if let Err(e) = relayed.and(sent.map_err(|e| e.message)) {
             committed.store(completed, Ordering::SeqCst);
             return Err(e);
         }
-        let paused = paused_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .or(*counters.state_at.lock().unwrap_or_else(|e| e.into_inner()));
+        // From `state`: the VMM says nothing of the last memory pass before it (its own aim
+        // for the whole pause is 300 ms).
+        let paused = *counters.state_at.lock().unwrap_or_else(|e| e.into_inner());
         report.pause_ms = paused.map_or(0, |p| ms(p.elapsed()));
         report.pause_bytes = counters.pause_bytes.load(Ordering::Relaxed);
         report.base_bytes = counters

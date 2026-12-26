@@ -180,13 +180,6 @@ impl<S: Runtime, V: Runtime> Runtime for Tiered<S, V> {
         on_tier!(self, machine, |rt| rt.migrate_receive(machine, socket))
     }
 
-    async fn paused(&self, machine: Machine<'_>) -> bool {
-        match (machine.spec.tier, &self.vm) {
-            (Tier::Vm, Some(vm)) => vm.paused(machine).await,
-            _ => false,
-        }
-    }
-
     async fn cpu_ms(&self, machine: Machine<'_>) -> Option<u64> {
         match (machine.spec.tier, &self.vm) {
             (Tier::Vm, Some(vm)) => vm.cpu_ms(machine).await,
