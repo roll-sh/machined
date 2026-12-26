@@ -925,7 +925,8 @@ async fn a_chunk_discarded_in_parts_costs_nothing_until_all_of_it_is_and_then_it
     home.write(0, &want).await.unwrap();
     h.write_back(&d).await;
     d.drop_here(true).await.unwrap();
-    let half = MIB / 2;
+    let chunk = u64::from(CHUNK);
+    let half = chunk / 2;
     home.discard(0, half).await.unwrap();
     home.discard(half + 100, half - 100).await.unwrap();
     assert!(!d.dirty(), "nothing to write back");
@@ -943,17 +944,17 @@ async fn a_chunk_discarded_in_parts_costs_nothing_until_all_of_it_is_and_then_it
     home.discard(8192, 4096).await.unwrap();
     assert!(d.dirty(), "all of it is gone");
     assert_eq!(
-        read(&d, "home", 0, MIB as usize).await,
-        vec![0; MIB as usize]
+        read(&d, "home", 0, chunk as usize).await,
+        vec![0; chunk as usize]
     );
     assert_eq!(
-        read(&d, "home", MIB, MIB as usize).await,
-        want[MIB as usize..]
+        read(&d, "home", chunk, MIB as usize).await,
+        want[chunk as usize..][..MIB as usize]
     );
     h.write_back(&d).await;
     assert!(home.base(0).is_none(), "and gone from the snapshot");
     // A hole has nothing to discard.
-    home.discard(0, MIB).await.unwrap();
+    home.discard(0, chunk).await.unwrap();
     home.discard(4 * MIB, MIB).await.unwrap();
     assert!(!d.dirty());
 }
