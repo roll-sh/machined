@@ -428,7 +428,10 @@ impl CloudHv {
                 if self.api(id).get("vmm.ping", API).await.is_ok() {
                     break None;
                 }
-            } else if let Some(state) = self.state(id).await {
+            } else if let Some(state) = self.state(id).await
+                // Its API answers before the VM it was started with has booted or is restored.
+                && state != VmState::Created
+            {
                 break Some(state);
             }
             if Instant::now() > deadline {

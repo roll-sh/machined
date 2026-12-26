@@ -583,13 +583,13 @@ impl Disks {
     }
 
     /// Fetches into the host's cache, in the background lane: the snapshot's working set first
-    /// (in the order it was read), then `volumes` whole (every stored chunk).
-    pub async fn prefetch(&self, volumes: &[&str]) -> Prefetched {
+    /// (in the order it was read), then `volumes` whole (every stored chunk). It holds none of the
+    /// volumes' files: they can be let go and erased while it goes on.
+    pub fn prefetch(&self, volumes: &[&str]) -> impl Future<Output = Prefetched> + Send + 'static {
         let blobs = self.blobs_first(volumes);
-        self.store
-            .fetcher
-            .prefetch(&self.ctx.domain, &self.ctx.machine, &blobs)
-            .await
+        let (domain, machine) = (self.ctx.domain.clone(), self.ctx.machine.clone());
+        let store = self.store.clone();
+        async move { store.fetcher.prefetch(&domain, &machine, &blobs).await }
     }
 
     /// How much of what a wake reads first (its working set and [`WAKE_FIRST`]) is in this

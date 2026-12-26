@@ -409,8 +409,10 @@ impl<R: Runtime> Agent<R> {
                     .map_err(|e| RuntimeError::internal(e.to_string()))?;
                 if let Some(disks) = self.storage.disks(id) {
                     let id = id.to_string();
+                    let prefetch = disks.prefetch(WAKE_FIRST);
+                    drop(disks);
                     tokio::spawn(async move {
-                        let done = disks.prefetch(WAKE_FIRST).await;
+                        let done = prefetch.await;
                         debug!(machine = %id, ?done, "prefetched");
                     });
                 }

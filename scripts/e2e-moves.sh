@@ -200,6 +200,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== data"
+mkdir -p /srv/e2e/host /var/lib/e2e/host
 zfs_args=()
 for h in "${HOSTS[@]}"; do
   rm -rf "/srv/e2e/$h" "/var/lib/e2e/$h"
@@ -308,6 +309,9 @@ for h in "${HOSTS[@]}"; do
       mount -t cgroup2 none /sys/fs/cgroup
       echo $$ > "/sys/fs/cgroup/$0-daemon/cgroup.procs"
       mkdir -p /run/netns && mount -t tmpfs tmpfs /run/netns
+      # A VM that moves names its files by their paths: the same on every host.
+      mount --bind "/srv/$1" /srv/e2e/host && mount --bind "/var/lib/$1" /var/lib/e2e/host
+      shift
       # Updated, it exits and is started again after 2 s, as systemd does (RestartSec); ended by
       # the build that takes over (takeover.rs), at once. Its machines keep running.
       [[ -z ${E2E_UPGRADES:-} ]] || while :; do
@@ -317,11 +321,11 @@ for h in "${HOSTS[@]}"; do
         "$@"; how=$?
         case $how in 0) sleep 2 ;; 137) ;; *) exit $how ;; esac
       done
-      exec "$@"' "e2e-$h" \
+      exec "$@"' "e2e-$h" "e2e/$h" \
     env RUST_LOG=info,machined=debug,machined_lazy=debug "/usr/local/bin/machined-$h" run \
       --control-plane http://127.0.0.1:8080 \
-      --state-dir "/var/lib/e2e/$h" \
-      --data-dir "/srv/e2e/$h" \
+      --state-dir /var/lib/e2e/host \
+      --data-dir /srv/e2e/host \
       --enroll-token-file "/tmp/enroll-$h" \
       --runtime gvisor \
       --lazy-volumes --nbd-netns /proc/1/ns/net "${storage[@]}" \

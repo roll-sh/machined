@@ -289,11 +289,25 @@ pub async fn check_version(paths: &Paths, version: &str) -> Result<(), Error> {
 
 async fn says(paths: &Paths, version: &str) -> Result<(), Error> {
     let staged = &paths.files()[1].staged;
-    let run = crate::child::tokio(staged)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
+    let run = async {
+        let mut tries = 0;
+        loop {
+            let ran = crate::child::tokio(staged)
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await;
+            match ran {
+                // A process that started while the file was written holds it open until its exec.
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                ran => return ran,
+            }
+        }
+    };
     let out = match tokio::time::timeout(VERSION_TIMEOUT, run).await {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => return Err(format!("the new machined doesn't run: {e}")),
