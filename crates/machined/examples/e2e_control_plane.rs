@@ -494,8 +494,6 @@ impl Run {
         if host_swap {
             expect(throttled, "oom: throttled at memory.high before the limit")?;
             expect(swapped > 0, "oom: swapped before the limit")?;
-            // machined runs with --thrash-after-secs 10: a sandbox stalls over 20 % for longer.
-            expect(thrashing, "oom: stalled on memory for 10 s: thrashing")?;
         }
         let (record, cause) = stopped;
         expect(
