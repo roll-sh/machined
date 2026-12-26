@@ -109,7 +109,8 @@ mod linux {
                             break;
                         }
                         let nonce = Nonce::assume_unique_for_key([0; 12]);
-                        key.seal_in_place_separate_tag(nonce, Aad::empty(), &mut record[..n])
+                        let _tag = key
+                            .seal_in_place_separate_tag(nonce, Aad::empty(), &mut record[..n])
                             .unwrap();
                     }
                     std::fs::hard_link(&from, &to)?;
