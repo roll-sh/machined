@@ -170,7 +170,7 @@ fn grow_fs(path: &str, bytes: u64) -> io::Result<bool> {
     Ok(blocks_now()?.0 > before)
 }
 
-/// Gives an idle guest's cold file cache back ([`machined_init::trim_bytes`]) through the
+/// Gives an idle guest's file cache back ([`machined_init::trim_bytes`]) through the
 /// root cgroup's `memory.reclaim`, file pages only. A kernel that refuses it (no memory
 /// controller, or no `swappiness=` key) is left alone after it says so once.
 fn trim_loop() {
@@ -205,7 +205,7 @@ fn trim_loop() {
         ) {
             // EAGAIN: it couldn't reclaim that much (everything left is hot); try next time.
             if e.raw_os_error() != Some(libc::EAGAIN) {
-                say(&format!("giving cold cache back: {e}; not trying again"));
+                say(&format!("giving file cache back: {e}; not trying again"));
                 return;
             }
         }
@@ -287,9 +287,10 @@ fn send_report(report: &GuestReport) -> io::Result<()> {
 /// Swap, so a VM that fills its memory slows down instead of the OOM killer ending its
 /// processes: zram (compressed, inside the VM's own memory) first, then the swap disk the host
 /// gave it, when it has one. Neither is fatal: without them the VM runs as before.
+///
+/// Init's own `oom_score_adj` stays as it is: the kernel never kills PID 1 anyway, and everything
+/// it starts would inherit it. With nothing left it may kill, a VM out of memory panics.
 fn swap_on(disk: Option<&Path>) {
-    // The kernel never OOM-kills init; this says so to anything that reads the score.
-    let _ = fs::write("/proc/self/oom_score_adj", "-1000");
     let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let total = machined_init::proc_value(&meminfo, "MemTotal").unwrap_or(0) * 1024;
     if Path::new("/sys/block/zram0").exists() && total > 0 {

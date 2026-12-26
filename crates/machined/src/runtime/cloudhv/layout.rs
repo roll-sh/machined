@@ -185,6 +185,9 @@ pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
         // Cloud Hypervisor (v55) wants the image type spelled out.
         format!("path={},image_type=raw{ro},serial={serial}", path(p))
     };
+    // The machine's own disks past the host's page cache: the guest keeps what it reads in its
+    // memory already, and the host's copy of the same counted as the machine's too.
+    let own = |p: &Path, serial: &str| format!("{},direct=on", disk(p, serial, false));
     args.extend([
         "--kernel".into(),
         path(boot.kernel),
@@ -205,12 +208,12 @@ pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
         BALLOON.into(),
         "--disk".into(),
         disk(boot.rootfs_image, ROOT_SERIAL, true),
-        disk(&layout.scratch_disk(id), SCRATCH_SERIAL, false),
-        disk(&layout.home_disk(id), HOME_SERIAL, false),
+        own(&layout.scratch_disk(id), SCRATCH_SERIAL),
+        own(&layout.home_disk(id), HOME_SERIAL),
         disk(&layout.config_disk(id), CONFIG_SERIAL, true),
     ]);
     if boot.swap {
-        args.push(disk(&layout.swap_disk(id), SWAP_SERIAL, false));
+        args.push(own(&layout.swap_disk(id), SWAP_SERIAL));
     }
     args.extend([
         "--vsock".into(),
@@ -427,10 +430,10 @@ mod tests {
             args[i + 1..i + 6],
             [
                 "path=/srv/machined/images/ab/rootfs.ext4,image_type=raw,readonly=on,serial=machined-root",
-                "path=/srv/machined/machines/m_vm/scratch.ext4,image_type=raw,serial=machined-scratch",
-                "path=/srv/machined/machines/m_vm/home.ext4,image_type=raw,serial=machined-home",
+                "path=/srv/machined/machines/m_vm/scratch.ext4,image_type=raw,serial=machined-scratch,direct=on",
+                "path=/srv/machined/machines/m_vm/home.ext4,image_type=raw,serial=machined-home,direct=on",
                 "path=/var/lib/machined/vm/m_vm/config.img,image_type=raw,readonly=on,serial=machined-config",
-                "path=/srv/machined/machines/m_vm/swap.img,image_type=raw,serial=machined-swap",
+                "path=/srv/machined/machines/m_vm/swap.img,image_type=raw,serial=machined-swap,direct=on",
             ]
         );
         assert_eq!(

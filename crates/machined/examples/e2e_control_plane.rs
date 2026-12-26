@@ -992,7 +992,7 @@ async fn vm_sh(ip: &str, script: &str) -> Option<String> {
         stream.read_to_end(&mut out).await.ok()?;
         Some(String::from_utf8_lossy(&out).into_owned())
     };
-    tokio::time::timeout(Duration::from_secs(40), run)
+    tokio::time::timeout(Duration::from_secs(120), run)
         .await
         .ok()
         .flatten()
@@ -1070,6 +1070,13 @@ impl Run {
             hello.facts.tiers.contains(&Tier::Vm),
             "hello: the host runs vm machines",
         )?;
+        let only = std::env::var("E2E_VM_ONLY").unwrap_or_default();
+        if only != "none" {
+            self.idle_vm(image).await?;
+        }
+        if only == "idle" {
+            return Ok(());
+        }
         let ip = vm_ip(2);
         let home = data.join("machines").join(ID).join("home.ext4");
         let snapshot = data.join("checkpoints").join(ID);
@@ -1157,6 +1164,8 @@ impl Run {
         expect(!snapshot.exists(), "wake: the restored snapshot is dropped")?;
 
         // A snapshot that can't be restored: the VM boots fresh on the same disks.
+        // (What its guest hadn't written to them yet is lost, as when a computer loses power.)
+        vm_sh(&ip, "sync").await;
         self.command("c_sleep2", CommandKind::Sleep { machine: ID.into() })
             .await?;
         for entry in std::fs::read_dir(&snapshot).map_err(|e| e.to_string())? {
@@ -1199,7 +1208,119 @@ impl Run {
         self.out_of_memory_vm(image).await
     }
 
-    /// A VM whose command allocates 1 GiB with 256 MiB of memory: its guest swaps (zram, then
+    /// A VM whose work is over gives the host back what the work took: the memory its processes
+    /// had and the file cache they left. Before and after a sleep.
+    async fn idle_vm(&mut self, image: &str) -> Result<(), String> {
+        const IDLE: &str = "m_e2evmidle00000000000000000";
+        // Files read again and again (the kernel counts them as in use) and memory of its own.
+        const WORK: &str = "cd \"$HOME\"; dd if=/dev/urandom of=big bs=1M count=1100 2>/dev/null; \
+            cat big > /dev/null; cat big > /dev/null; cat big > /dev/null; \
+            x=$(head -c 300000000 /dev/zero | tr '\\000' a); echo ${#x}; echo E2E-YES";
+        let ip = vm_ip(2);
+        let mut spec = vm_spec(IDLE, image, NetworkPolicy::None, Env::default());
+        spec.size = Size {
+            vcpus: 2,
+            memory_mb: 2048,
+            disk_gb: 4,
+        };
+        let record = self
+            .command(
+                "c_idle_create",
+                CommandKind::Create {
+                    spec: Box::new(spec),
+                },
+            )
+            .await?
+            .ok_or("no record")?;
+        expect(record.state == MachineState::Running, "vm idle: running")?;
+        expect(vm_ready(&ip).await, "vm idle: it answers")?;
+        for round in ["after a boot", "after a wake"] {
+            let begun = std::time::Instant::now();
+            let done = vm_sh(&ip, WORK).await;
+            println!(
+                "control plane: vm idle {round}: worked for {} s: {done:?}",
+                begun.elapsed().as_secs()
+            );
+            expect(
+                done.is_some_and(|d| d.contains("E2E-YES")),
+                "vm idle: it worked",
+            )?;
+            let started = std::time::Instant::now();
+            let mut most = 0;
+            loop {
+                let HostMessage::Usage(u) = self.recv().await? else {
+                    continue;
+                };
+                let Some(m) = u.machines.iter().find(|m| m.id == IDLE) else {
+                    continue;
+                };
+                let held = m.memory_bytes >> 20;
+                most = most.max(held);
+                let secs = started.elapsed().as_secs();
+                let stat =
+                    std::fs::read_to_string(format!("/sys/fs/cgroup/machined/{IDLE}/memory.stat"))
+                        .unwrap_or_default();
+                let of = |name: &str| {
+                    stat.lines()
+                        .find_map(|l| l.strip_prefix(name)?.trim().parse::<u64>().ok())
+                        .unwrap_or(0)
+                        >> 20
+                };
+                println!(
+                    "control plane: vm idle {round}: {secs:>4}s holds {held} MiB (its own {}, files {}, shared {}, kernel {})",
+                    of("anon "),
+                    of("file "),
+                    of("shmem "),
+                    of("kernel ")
+                );
+                if held < 400 && most > 1200 {
+                    println!(
+                        "control plane: vm idle {round}: gave back {} MiB in {secs} s",
+                        most - held
+                    );
+                    break;
+                }
+                if secs > 480 {
+                    let inside = vm_sh(&ip, "cat /proc/meminfo; cat /sys/kernel/debug/page_reporting/* ; grep -i balloon /proc/vmstat; uptime").await;
+                    println!("{}", inside.unwrap_or_default());
+                    return Err(format!("vm idle {round}: still holds {held} MiB of {most}"));
+                }
+            }
+            if round == "after a boot" {
+                self.command(
+                    "c_idle_sleep",
+                    CommandKind::Sleep {
+                        machine: IDLE.into(),
+                    },
+                )
+                .await?;
+                let record = self
+                    .command(
+                        "c_idle_wake",
+                        CommandKind::Wake {
+                            machine: IDLE.into(),
+                        },
+                    )
+                    .await?
+                    .ok_or("no record")?;
+                expect(
+                    record.last_wake == Some(WakeKind::Restored),
+                    "vm idle: woke from its snapshot",
+                )?;
+            }
+        }
+        self.command(
+            "c_idle_delete",
+            CommandKind::Delete {
+                machine: IDLE.into(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A VM whose command allocates 1.2 GB with 256 MiB of memory (a piece at a time: the kernel
+    /// refuses more than all it has at once): its guest swaps (zram, then
     /// the host's swap disk) and then its OOM killer ends the command, which the guest reports
     /// over vsock. The record says `oom`, naming the process.
     async fn out_of_memory_vm(&mut self, image: &str) -> Result<(), String> {
@@ -1208,7 +1329,8 @@ impl Run {
         spec.command = vec![
             "/bin/sh".into(),
             "-c".into(),
-            "sleep 15; x=$(head -c 1073741824 /dev/zero | tr '\\000' a); echo ${#x}; sleep 1000"
+            "sleep 15; for i in 1 2 3 4 5 6; do \
+                eval \"x$i=\\$(head -c 200000000 /dev/zero | tr '\\\\000' a)\"; done; sleep 1000"
                 .into(),
         ];
         let record = self
