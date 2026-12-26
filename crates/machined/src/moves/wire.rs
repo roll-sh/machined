@@ -118,14 +118,16 @@ pub async fn control<W: AsyncWrite + Unpin + ?Sized>(
     w.flush().await
 }
 
-/// Writes `bytes` as data frames of at most [`MAX_DATA`].
+/// Writes `bytes` as data frames of at most [`MAX_DATA`], and sees them off: a TLS stream keeps
+/// what the network has no room for until the next write, and the other side may answer only once
+/// it has it all.
 pub async fn data<W: AsyncWrite + Unpin + ?Sized>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
     for chunk in bytes.chunks(MAX_DATA) {
         w.write_all(&[DATA]).await?;
         w.write_all(&(chunk.len() as u32).to_be_bytes()).await?;
         w.write_all(chunk).await?;
     }
-    Ok(())
+    w.flush().await
 }
 
 /// The next frame, or `None` at a clean end of the stream.
@@ -232,6 +234,17 @@ mod tests {
         }
         let e = read(&mut b).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn data_never_waits_for_the_next_write() {
+        let (a, mut b) = tokio::io::duplex(1 << 16);
+        let mut a = tokio::io::BufWriter::new(a);
+        data(&mut a, b"the last pages").await.unwrap();
+        // Nothing more is written until the other side has them.
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), read(&mut b)).await;
+        let got = got.expect("the last frame stayed behind").unwrap();
+        assert!(matches!(got, Some(Frame::Data(d)) if d == b"the last pages"));
     }
 
     #[test]
