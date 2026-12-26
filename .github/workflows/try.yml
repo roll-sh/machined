@@ -7,10 +7,14 @@ permissions:
 jobs:
   vm:
     runs-on: ubuntu-24.04
-    strategy: { fail-fast: false, matrix: { only: [idle, none] } }
+    strategy: { fail-fast: false, matrix: { only: [idle, none, cached] } }
     env: { E2E_VM_ONLY: "${{ matrix.only }}" }
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - run: ls -l /dev/kvm; grep -m1 'model name' /proc/cpuinfo; nproc; free -g | head -2; uname -r
+      - if: matrix.only == 'cached'
+        run: |
+          sed -i 's/{},direct=on/{}/' crates/machined/src/runtime/cloudhv/layout.rs
+          echo E2E_VM_ONLY=idle >> $GITHUB_ENV
       - run: scripts/e2e-vm.sh

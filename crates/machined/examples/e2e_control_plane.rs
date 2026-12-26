@@ -1144,7 +1144,22 @@ impl Run {
                 let held = m.memory_bytes >> 20;
                 most = most.max(held);
                 let secs = started.elapsed().as_secs();
-                println!("control plane: vm idle {round}: {secs:>4}s holds {held} MiB");
+                let stat =
+                    std::fs::read_to_string(format!("/sys/fs/cgroup/machined/{IDLE}/memory.stat"))
+                        .unwrap_or_default();
+                let of = |name: &str| {
+                    stat.lines()
+                        .find_map(|l| l.strip_prefix(name)?.trim().parse::<u64>().ok())
+                        .unwrap_or(0)
+                        >> 20
+                };
+                println!(
+                    "control plane: vm idle {round}: {secs:>4}s holds {held} MiB (its own {}, files {}, shared {}, kernel {})",
+                    of("anon "),
+                    of("file "),
+                    of("shmem "),
+                    of("kernel ")
+                );
                 if held < 500 && most > 1200 {
                     println!(
                         "control plane: vm idle {round}: gave back {} MiB in {secs} s",
