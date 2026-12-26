@@ -1292,8 +1292,9 @@ impl PackWriter {
 
     fn close(&mut self) -> Result<()> {
         if let Some(mut o) = self.current.take() {
+            // Never synced: a pack a crash loses is packed again, its chunks are still dirty. Most
+            // are in object storage and removed before the host writes them to its drives at all.
             o.file.flush()?;
-            o.file.get_ref().sync_all()?;
             self.done.push(PackFile {
                 id: o.id,
                 path: o.path,

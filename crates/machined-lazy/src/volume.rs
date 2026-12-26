@@ -178,11 +178,17 @@ struct Meta {
     base: Vec<Option<BlobRef>>,
     /// Clean chunks whose bytes are in the data file all the same, with when they became clean.
     here: HashMap<u32, Instant>,
+    /// Blocks discarded since they were last written, a bit each, for chunks discarded in parts
+    /// (see [`Volume::discard`]). Only in memory: forgetting them costs room, not data.
+    discarded: HashMap<u32, Box<[u64]>>,
     freeze: Option<Freeze>,
     /// The freeze the base snapshot was taken at: every chunk that isn't clean was written
     /// after it.
     base_k: u64,
 }
+
+/// What a discard is counted in: a filesystem's block.
+const BLOCK: u64 = 4096;
 
 /// One chunk of a frozen snapshot, as the write-back reads it.
 pub enum Frozen {
@@ -206,6 +212,29 @@ impl Meta {
             CLEAN => self.here.contains_key(&c),
             _ => false,
         }
+    }
+
+    /// `n` bytes at `within` of chunk `c` are about to be written: they aren't discarded any more.
+    fn written(&mut self, c: u32, within: u64, n: u64) {
+        if let Some(bits) = self.discarded.get_mut(&c) {
+            for b in within / BLOCK..(within + n).div_ceil(BLOCK) {
+                bits[(b / 64) as usize] &= !(1 << (b % 64));
+            }
+        }
+    }
+
+    /// `n` bytes at `within` of chunk `c` (`chunk` bytes long) are discarded. Whether all of it
+    /// is now.
+    fn discard(&mut self, c: u32, within: u64, n: u64, chunk: u64) -> bool {
+        let blocks = chunk.div_ceil(BLOCK);
+        let bits = self
+            .discarded
+            .entry(c)
+            .or_insert_with(|| vec![0; blocks.div_ceil(64) as usize].into());
+        for b in within.div_ceil(BLOCK)..(within + n) / BLOCK {
+            bits[(b / 64) as usize] |= 1 << (b % 64);
+        }
+        bits.iter().map(|w| u64::from(w.count_ones())).sum::<u64>() == blocks
     }
 }
 
@@ -451,6 +480,7 @@ impl Volume {
                 unflushed: HashSet::new(),
                 base,
                 here: HashMap::new(),
+                discarded: HashMap::new(),
                 freeze: None,
                 base_k: 0,
             }),
@@ -807,6 +837,9 @@ impl Volume {
     fn set_state(&self, meta: &mut Meta, c: u32, state: u8) -> Result<()> {
         meta.epoch[c as usize] = meta.epoch_now;
         meta.here.remove(&c);
+        if state == ZERO {
+            meta.discarded.remove(&c);
+        }
         if meta.state[c as usize] != state {
             meta.state[c as usize] = state;
             meta.unflushed.insert(c);
@@ -833,7 +866,8 @@ impl Volume {
             let _w = self.stripe(c).write().await;
             self.capture_if_frozen(c).await?;
             let whole = {
-                let meta = self.meta();
+                let mut meta = self.meta();
+                meta.written(c, within as u64, n as u64);
                 meta.state[c as usize] != CLEAN || meta.in_file(c)
             };
             let start = u64::from(c) * chunk;
@@ -859,7 +893,41 @@ impl Volume {
         Ok(())
     }
 
-    /// Zeros `len` bytes at `offset` (a discard or write-zeroes): whole chunks become holes.
+    /// The `len` bytes at `offset` aren't needed any more, and may read as anything until they're
+    /// written again: a filesystem says so of every file it deletes, a few KiB at a time. A chunk
+    /// becomes a hole once all of it is discarded, in however many parts, and until then nothing
+    /// is read, written or sent for it. (Zeroing the parts would open a chunk's blob, write all
+    /// of it here and seal it again, for bytes nobody wants.)
+    pub async fn discard(&self, offset: u64, len: u64) -> Result<()> {
+        self.check(offset, len)?;
+        let _barrier = self.ctx.barrier.read().await;
+        let chunk = u64::from(self.chunk);
+        let mut done = 0u64;
+        while done < len {
+            let at = offset + done;
+            let c = (at / chunk) as u32;
+            let within = at % chunk;
+            let n = (len - done).min(chunk - within);
+            done += n;
+            let _w = self.stripe(c).write().await;
+            let all = {
+                let mut meta = self.meta();
+                let hole = match meta.state[c as usize] {
+                    CLEAN => meta.base[c as usize].is_none(),
+                    s => s == ZERO,
+                };
+                !hole && (n == chunk || meta.discard(c, within, n, chunk))
+            };
+            if all {
+                self.capture_if_frozen(c).await?;
+                zero_range(&self.data, u64::from(c) * chunk, chunk)?;
+                self.set_state(&mut self.meta(), c, ZERO)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Zeros `len` bytes at `offset`: whole chunks become holes.
     pub async fn zero(&self, offset: u64, len: u64) -> Result<()> {
         self.check(offset, len)?;
         let ends = self.ends(offset, len).await?;
@@ -880,7 +948,8 @@ impl Volume {
                 self.set_state(&mut meta, c, ZERO)?;
             } else {
                 let (state, in_file) = {
-                    let meta = self.meta();
+                    let mut meta = self.meta();
+                    meta.written(c, within, n);
                     (meta.state[c as usize], meta.in_file(c))
                 };
                 if state == CLEAN && !in_file {

@@ -210,7 +210,11 @@ async fn until_the_end<R: AsyncRead + Unpin>(
             CMD_TRIM | CMD_WRITE_ZEROES => {
                 let guard = inflight.clone().read_owned().await;
                 tokio::spawn(async move {
-                    let mut result = volume.zero(offset, u64::from(len)).await;
+                    let len = u64::from(len);
+                    let mut result = match kind {
+                        CMD_TRIM => volume.discard(offset, len).await,
+                        _ => volume.zero(offset, len).await,
+                    };
                     if result.is_ok() && flags & FLAG_FUA != 0 {
                         result = volume.flush().await;
                     }
