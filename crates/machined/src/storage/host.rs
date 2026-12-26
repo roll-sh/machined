@@ -466,6 +466,7 @@ mod linux {
                         }
                     };
                     devices.insert(v.name.clone(), a.index);
+                    crate::drives::serves(a.index, id, &v.name);
                     served.push(a);
                 }
                 let record = Devices {
@@ -706,6 +707,7 @@ mod linux {
     }
 
     async fn drop_device(a: Attached) {
+        crate::drives::gone(a.index);
         if let Err(e) = nbd::linux::disconnect(a.index) {
             warn!(device = a.index, error = %e, "disconnecting a device");
         }

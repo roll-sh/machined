@@ -4,10 +4,12 @@
 //! Once a minute a line per physical drive: what it wrote and read, how long a write, a read and
 //! a flush took on average, how busy it was, its temperature; and the longest a ZFS pool's
 //! transaction group took to reach the drives. A drive whose writes or flushes averaged over
-//! [`SLOW_MS`] in any [`SAMPLE`] is a warning, with when it was at its worst.
+//! [`SLOW_MS`] in any [`SAMPLE`] is a warning, with when it was at its worst and which machines
+//! wrote the most then ([`serves`]). Another line a minute names the machines that wrote the most.
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tracing::{info, warn};
@@ -16,6 +18,8 @@ use tracing::{info, warn};
 pub const SAMPLE: Duration = Duration::from_secs(5);
 /// Samples in one line.
 const PER_LINE: u32 = 12;
+/// Machines named as the ones writing the most.
+const TOP: usize = 3;
 /// A healthy NVMe or SSD answers in well under a millisecond, and a loaded one in a few.
 pub const SLOW_MS: f64 = 50.0;
 
@@ -86,6 +90,54 @@ pub fn parse(diskstats: &str) -> HashMap<String, Counters> {
         .collect()
 }
 
+/// The machine and volume behind each NBD device served here.
+static SERVED: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+
+/// `/dev/nbd<index>` is `machine`'s `volume` now.
+pub fn serves(index: u32, machine: &str, volume: &str) {
+    let mut served = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+    served
+        .get_or_insert_default()
+        .insert(index, format!("{machine} {volume}"));
+}
+
+/// `/dev/nbd<index>` is nobody's any more.
+pub fn gone(index: u32) {
+    let mut served = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+    served.get_or_insert_default().remove(&index);
+}
+
+/// The `served` devices that wrote the most between two readings, the most first, in words.
+fn writers(
+    served: &HashMap<u32, String>,
+    now: &HashMap<String, Counters>,
+    before: &HashMap<String, Counters>,
+    secs: f64,
+) -> String {
+    let mut wrote: Vec<(Counters, &String)> = served
+        .iter()
+        .filter_map(|(index, name)| {
+            let device = format!("nbd{index}");
+            Some((now.get(&device)?.since(before.get(&device)?), name))
+        })
+        .filter(|(c, _)| c.written_sectors > 0)
+        .collect();
+    wrote.sort_by(|(a, x), (b, y)| b.written_sectors.cmp(&a.written_sectors).then(x.cmp(y)));
+    if wrote.is_empty() {
+        return "none".into();
+    }
+    let said = wrote.iter().take(TOP).map(|(c, name)| {
+        format!(
+            "{name} {:.1} MB/s in {:.0} writes/s and {} flushes of {:.0} ms",
+            c.written_sectors as f64 * 512.0 / 1e6 / secs,
+            c.writes as f64 / secs,
+            c.flushes,
+            each(c.flush_ms, c.flushes),
+        )
+    });
+    said.collect::<Vec<_>>().join(", ")
+}
+
 /// The physical drives under `sys` (sysfs' root): block devices with hardware behind them, so no
 /// loop, NBD, dm or md device.
 fn physical(sys: &Path) -> Vec<String> {
@@ -110,6 +162,8 @@ fn celsius(sys: &Path, name: &str) -> Option<i64> {
         .find_map(|d| std::fs::read_to_string(d.path().join("temp1_input")).ok())
         .and_then(|t| t.trim().parse::<i64>().ok())
         .map(|milli| milli / 1000)
+        // A drive that says 0 K has no sensor.
+        .filter(|c| *c > -200)
 }
 
 /// The longest a transaction group in `txgs` (a pool's kstat) took to reach the drives, in ms:
@@ -150,7 +204,11 @@ pub async fn watch() {
     let read = || parse(&std::fs::read_to_string("/proc/diskstats").unwrap_or_default());
     let mut line = read();
     let mut last = line.clone();
-    let mut worst: HashMap<String, (f64, String)> = HashMap::new();
+    let mut worst: HashMap<String, (f64, String, String)> = HashMap::new();
+    let served = || {
+        let served = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+        served.clone().unwrap_or_default()
+    };
     let mut seen: HashMap<String, u64> = pools(proc)
         .into_iter()
         .map(|(pool, txgs)| (pool, longest_txg(&txgs, 0).1))
@@ -168,9 +226,14 @@ pub async fn watch() {
                 continue;
             };
             let slowest = c.since(b).slowest_ms();
-            if worst.get(name).is_none_or(|(w, _)| slowest > *w) {
+            if worst.get(name).is_none_or(|(w, ..)| slowest > *w) {
                 let at = humantime::format_rfc3339_seconds(std::time::SystemTime::now());
-                worst.insert(name.clone(), (slowest, at.to_string()));
+                let most = if slowest >= SLOW_MS {
+                    writers(&served(), &now, &last, SAMPLE.as_secs_f64())
+                } else {
+                    String::new()
+                };
+                worst.insert(name.clone(), (slowest, at.to_string(), most));
             }
         }
         last = now;
@@ -184,7 +247,7 @@ pub async fn watch() {
                 continue;
             };
             let c = c.since(b);
-            let (slowest, at) = worst.remove(name).unwrap_or_default();
+            let (slowest, at, most) = worst.remove(name).unwrap_or_default();
             let mb = |sectors: u64| (sectors as f64 * 512.0 / 1e6 / secs).round();
             let said = format!(
                 "{} MB/s written in {:.0} writes/s of {:.1} ms, {} MB/s read in {:.0} reads/s of {:.1} ms, {} flushes of {:.1} ms, busy {:.0} %{}",
@@ -200,11 +263,12 @@ pub async fn watch() {
                 celsius(sys, name).map_or(String::new(), |t| format!(", {t} °C")),
             );
             if slowest >= SLOW_MS {
-                warn!(drive = %name, slowest_ms = slowest.round(), %at, "a drive answers slowly: {said}");
+                warn!(drive = %name, slowest_ms = slowest.round(), %at, writing = %most, "a drive answers slowly: {said}");
             } else {
                 info!(drive = %name, "{said}");
             }
         }
+        info!(writing = %writers(&served(), &last, &line, secs), "the machines that wrote the most");
         for (pool, txgs) in pools(proc) {
             let since = seen.get(&pool).copied().unwrap_or(0);
             let (longest, newest) = longest_txg(&txgs, since);
@@ -239,6 +303,27 @@ mod tests {
         // An older kernel's shorter line.
         let old = parse(" 8 0 sda 1 0 8 1 1 0 8 1 0 1 1\n");
         assert_eq!(old["sda"].flushes, 0);
+    }
+
+    #[test]
+    fn the_machines_that_wrote_the_most_are_named_first() {
+        let at = |a: u64, b: u64, c: u64| {
+            parse(&format!(
+                "43 0 nbd0 0 0 0 0 10 0 {a} 0 0 0 0 0 0 0 0 0 0\n\
+                 43 1 nbd1 0 0 0 0 10 0 {b} 0 0 0 0 0 0 0 0 2 {b}\n\
+                 43 2 nbd2 0 0 0 0 10 0 {c} 0 0 0 0 0 0 0 0 0 0\n"
+            ))
+        };
+        let served: HashMap<u32, String> = [(0, "m_a home"), (1, "m_b scratch"), (2, "m_c home")]
+            .map(|(i, n)| (i, n.to_string()))
+            .into();
+        let said = writers(&served, &at(1_000, 20_000, 7), &at(0, 0, 7), 5.0);
+        assert!(said.starts_with("m_b scratch 2.0 MB/s"), "{said}");
+        assert!(
+            said.contains(", m_a home 0.1 MB/s") && !said.contains("m_c"),
+            "{said}"
+        );
+        assert_eq!(writers(&served, &at(1, 1, 1), &at(1, 1, 1), 5.0), "none");
     }
 
     #[test]
