@@ -21,7 +21,13 @@
 //! The write-back then reads them; a write to a frozen chunk it hasn't read yet first copies the
 //! chunk aside, so the snapshot is exactly the volume at that instant, and writes never wait for
 //! it. Once the snapshot is in object storage (and the control plane took it), chunks not
-//! written since become clean again and their bytes leave the data file.
+//! written since become clean again.
+//!
+//! **A chunk just written back is still here**: its bytes stay in the data file for [`HERE_FOR`]
+//! after its last write (at most [`HERE_MAX`] of a volume). What a machine writes it mostly writes
+//! again (a database, a log, a filesystem's own tables), and a small write to a chunk that's only
+//! a sealed blob costs opening it and writing all of it. Only this process knows which chunks are
+//! here: a volume opened again starts with none, and the maps call them clean.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -45,6 +51,10 @@ const ZERO: u8 = 2;
 /// Chunks fetched ahead of a read that missed the host's cache.
 const READ_AHEAD: u32 = 8;
 const STRIPES: usize = 4096;
+/// How long a chunk that's clean again keeps its bytes in the data file after its last write.
+pub const HERE_FOR: Duration = Duration::from_secs(10 * 60);
+/// The most a volume keeps so: past it, the chunks written the longest ago go first.
+pub const HERE_MAX: u64 = 2 << 30;
 /// The live map's first bytes: the boot it was written in.
 const BOOT_LEN: usize = 64;
 
@@ -166,6 +176,8 @@ struct Meta {
     /// Chunks whose state changed since the last flush.
     unflushed: HashSet<u32>,
     base: Vec<Option<BlobRef>>,
+    /// Clean chunks whose bytes are in the data file all the same, with when they became clean.
+    here: HashMap<u32, Instant>,
     freeze: Option<Freeze>,
     /// The freeze the base snapshot was taken at: every chunk that isn't clean was written
     /// after it.
@@ -184,6 +196,17 @@ pub struct Files {
     pub live: PathBuf,
     pub durable: PathBuf,
     pub capture: PathBuf,
+}
+
+impl Meta {
+    /// Whether chunk `c`'s bytes are in the data file.
+    fn in_file(&self, c: u32) -> bool {
+        match self.state[c as usize] {
+            DATA => true,
+            CLEAN => self.here.contains_key(&c),
+            _ => false,
+        }
+    }
 }
 
 impl Files {
@@ -427,6 +450,7 @@ impl Volume {
                 epoch_now: 1,
                 unflushed: HashSet::new(),
                 base,
+                here: HashMap::new(),
                 freeze: None,
                 base_k: 0,
             }),
@@ -516,6 +540,7 @@ impl Volume {
         let undone = if meta.state[c as usize] == DATA {
             self.set_state(&mut meta, c, DATA)
         } else {
+            meta.here.remove(&c);
             zero_range(&self.data, u64::from(c) * chunk, chunk)
         };
         if undone.is_err() {
@@ -599,10 +624,10 @@ impl Volume {
         Ok(plain)
     }
 
-    /// The base blob of a chunk that's clean now.
+    /// The base blob of a chunk that's clean now, when its bytes are only there.
     fn clean_base(&self, c: u32) -> Option<BlobRef> {
         let meta = self.meta();
-        (meta.state[c as usize] == CLEAN)
+        (meta.state[c as usize] == CLEAN && !meta.in_file(c))
             .then(|| meta.base[c as usize])
             .flatten()
     }
@@ -664,12 +689,16 @@ impl Volume {
             // is written to the chunk after that instant, so they're fetched without the lock.
             let blob = loop {
                 let lock = self.stripe(c).read().await;
-                let (state, base) = {
+                let (state, base, in_file) = {
                     let meta = self.meta();
-                    (meta.state[c as usize], meta.base[c as usize])
+                    (
+                        meta.state[c as usize],
+                        meta.base[c as usize],
+                        meta.in_file(c),
+                    )
                 };
                 match (state, base) {
-                    (DATA, _) => {
+                    _ if in_file => {
                         self.data
                             .read_exact_at(out, at)
                             .map_err(io("reading a volume"))?;
@@ -726,9 +755,12 @@ impl Volume {
 
     /// The current bytes of chunk `c` (under its stripe lock).
     async fn current(&self, c: u32) -> Result<Captured> {
-        let state = self.meta().state[c as usize];
+        let (state, in_file) = {
+            let meta = self.meta();
+            (meta.state[c as usize], meta.in_file(c))
+        };
         match state {
-            DATA => {
+            _ if in_file => {
                 let mut buf = vec![0u8; self.chunk as usize];
                 self.data
                     .read_exact_at(&mut buf, u64::from(c) * u64::from(self.chunk))
@@ -774,6 +806,7 @@ impl Volume {
 
     fn set_state(&self, meta: &mut Meta, c: u32, state: u8) -> Result<()> {
         meta.epoch[c as usize] = meta.epoch_now;
+        meta.here.remove(&c);
         if meta.state[c as usize] != state {
             meta.state[c as usize] = state;
             meta.unflushed.insert(c);
@@ -799,9 +832,12 @@ impl Volume {
             self.ctx.recorder.touch(self.index, c);
             let _w = self.stripe(c).write().await;
             self.capture_if_frozen(c).await?;
-            let state = self.meta().state[c as usize];
+            let whole = {
+                let meta = self.meta();
+                meta.state[c as usize] != CLEAN || meta.in_file(c)
+            };
             let start = u64::from(c) * chunk;
-            if state == CLEAN && n < self.chunk as usize {
+            if !whole && n < self.chunk as usize {
                 // The rest of the chunk comes from its base (a hole is already zeros here).
                 if let Some(p) = self.rest_of(c, &ends).await? {
                     self.data.write_all_at(&p, start).map_err(|e| {
@@ -843,8 +879,11 @@ impl Volume {
                 let mut meta = self.meta();
                 self.set_state(&mut meta, c, ZERO)?;
             } else {
-                let state = self.meta().state[c as usize];
-                if state == CLEAN {
+                let (state, in_file) = {
+                    let meta = self.meta();
+                    (meta.state[c as usize], meta.in_file(c))
+                };
+                if state == CLEAN && !in_file {
                     match self.rest_of(c, &ends).await? {
                         Some(p) => self.data.write_all_at(&p, start).map_err(|e| {
                             self.undo(c);
@@ -993,7 +1032,8 @@ impl Volume {
 
     /// A snapshot taken at freeze `k` is in object storage and the control plane holds it:
     /// `blobs` is what each frozen chunk became. Its new base; chunks not written since become
-    /// clean and their bytes leave the data file. The durable map says so before any bytes go.
+    /// clean, their bytes still here for a while ([`HERE_FOR`]); holes have none to keep. The
+    /// durable map says so before any bytes go.
     pub async fn settle(&self, k: u64, blobs: &[(u32, Option<BlobRef>)]) -> Result<()> {
         let mut cleaned = Vec::new();
         self.meta().base_k = k;
@@ -1002,7 +1042,11 @@ impl Volume {
             let mut meta = self.meta();
             meta.base[*c as usize] = *at;
             if meta.epoch[*c as usize] <= k && meta.state[*c as usize] != CLEAN {
+                let stays = meta.state[*c as usize] == DATA && at.is_some();
                 meta.state[*c as usize] = CLEAN;
+                if stays {
+                    meta.here.insert(*c, Instant::now());
+                }
                 meta.unflushed.remove(c);
                 self.live
                     .write_all_at(&[CLEAN], BOOT_LEN as u64 + u64::from(*c))
@@ -1023,16 +1067,52 @@ impl Volume {
             .map_err(io("settling a volume"))?;
         for c in cleaned {
             let _w = self.stripe(c).write().await;
-            // Written again while the map was synced: its bytes stay.
-            if self.meta().state[c as usize] == CLEAN {
-                zero_range(
-                    &self.data,
-                    u64::from(c) * u64::from(self.chunk),
-                    u64::from(self.chunk),
-                )?;
+            // Written again while the map was synced, or here for now: its bytes stay.
+            let gone = {
+                let meta = self.meta();
+                meta.state[c as usize] == CLEAN && !meta.in_file(c)
+            };
+            if gone {
+                self.give_back(c)?;
             }
         }
         Ok(())
+    }
+
+    fn give_back(&self, c: u32) -> Result<()> {
+        let chunk = u64::from(self.chunk);
+        zero_range(&self.data, u64::from(c) * chunk, chunk)
+    }
+
+    /// Drops the bytes of clean chunks that have been here for `longest` or more, and of the
+    /// oldest while there are more than `most` bytes of them. They're in the snapshot.
+    pub async fn drop_here(&self, longest: Duration, most: u64) -> Result<()> {
+        let mut old: Vec<(Instant, u32)> = {
+            let meta = self.meta();
+            meta.here.iter().map(|(c, at)| (*at, *c)).collect()
+        };
+        if old.is_empty() {
+            return Ok(());
+        }
+        old.sort_unstable();
+        let most = (most / u64::from(self.chunk)) as usize;
+        let past = old.len().saturating_sub(most);
+        for (i, (at, c)) in old.into_iter().enumerate() {
+            if i >= past && at.elapsed() < longest {
+                break;
+            }
+            let _w = self.stripe(c).write().await;
+            // Written since: it isn't one of them any more.
+            if self.meta().here.remove(&c).is_some() {
+                self.give_back(c)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes of clean chunks that are here all the same.
+    pub fn here_bytes(&self) -> u64 {
+        self.meta().here.len() as u64 * u64::from(self.chunk)
     }
 
     /// The chunks written since mark `k` (a move's increment): read each with

@@ -46,6 +46,7 @@ const UPDATE_GRACE: Duration = Duration::from_secs(20);
 /// Backoff for a machine whose write-back failed.
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
 const BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
+const TIDY_EVERY: Duration = Duration::from_secs(60);
 const IMDS_EVERY: Duration = Duration::from_secs(5);
 const LEAVING_RESEND: Duration = Duration::from_secs(30);
 
@@ -105,6 +106,17 @@ impl<R: Runtime> Agent<R> {
                 let (this, failures) = (self.clone(), failures.clone());
                 running.spawn(async move { this.write_back_one(m, &failures).await });
             }
+        }
+    }
+
+    /// Every minute: drops the bytes write-backs left here for the next small write
+    /// (`machined_lazy::volume::HERE_FOR`).
+    pub async fn tidy_loop(self: std::sync::Arc<Self>) -> anyhow::Result<()> {
+        let mut tick = tokio::time::interval(TIDY_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.storage.tidy().await;
         }
     }
 

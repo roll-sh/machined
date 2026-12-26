@@ -33,7 +33,7 @@ use crate::fetch::{Fetcher, Prefetched};
 use crate::format::{
     BlobRef, Footer, HotChunk, MAX_PACKS, PACK_MAGIC, PAGE_ENTRIES, PackId, Page, Root, VolumeRoot,
 };
-use crate::volume::{Ctx, Files, Frozen, Recorder, Volume};
+use crate::volume::{Ctx, Files, Frozen, HERE_FOR, HERE_MAX, Recorder, Volume};
 use crate::{Error, Result};
 
 /// A pack holding chunks is closed past this, and the next one begun (one snapshot may be
@@ -537,6 +537,16 @@ impl Disks {
             .iter()
             .map(|v| u64::from(v.dirty_chunks()) * u64::from(v.chunk))
             .sum()
+    }
+
+    /// Drops what stayed here after a write-back and wasn't written since
+    /// ([`crate::volume::HERE_FOR`]), or all of it (`now`).
+    pub async fn drop_here(&self, now: bool) -> Result<()> {
+        let longest = if now { Duration::ZERO } else { HERE_FOR };
+        for v in &self.volumes {
+            v.drop_here(longest, HERE_MAX).await?;
+        }
+        Ok(())
     }
 
     /// Starts recording the working set (a wake, a boot).

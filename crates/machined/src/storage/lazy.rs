@@ -608,6 +608,17 @@ impl<M: Mount> Storage for Lazy<M> {
         self.held().get(id).map(|h| h.disks.clone())
     }
 
+    fn tidy(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let all: Vec<Arc<Disks>> = self.held().values().map(|h| h.disks.clone()).collect();
+            for disks in all {
+                if let Err(e) = disks.drop_here(false).await {
+                    warn!(machine = disks.machine(), error = %e, "dropping what's in the snapshot already");
+                }
+            }
+        })
+    }
+
     fn park<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let disks = self.require(id)?;
