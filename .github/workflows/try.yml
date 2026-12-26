@@ -1,0 +1,28 @@
+name: try
+on:
+  push:
+    branches: ['tmp/guard']
+permissions:
+  contents: read
+jobs:
+  guard:
+    name: guard ${{ matrix.v }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [new, live]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: |
+          docker build -q -t machined-e2e - <<D
+          FROM rust:1.99-bookworm
+          RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake protobuf-compiler e2fsprogs dmsetup python3 curl
+          D
+          if [ ${{ matrix.v }} = live ]; then cp scripts/e2e-guard.sh /tmp/g; git checkout -q ca8cf67c4ad1; cp /tmp/g scripts/e2e-guard.sh; fi
+      - run: scripts/e2e-guard.sh
