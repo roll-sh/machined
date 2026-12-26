@@ -914,6 +914,50 @@ async fn a_small_write_to_a_chunk_just_written_back_needs_nothing_of_the_snapsho
     assert_eq!(read(&d, "home", 0, want.len()).await, want);
 }
 
+/// A filesystem discards what it deletes a few KiB at a time.
+#[tokio::test]
+async fn a_chunk_discarded_in_parts_costs_nothing_until_all_of_it_is_and_then_its_gone() {
+    let bucket = Arc::new(Memory::new());
+    let h = host(&bucket, "boot");
+    let d = h.create("m_1", "d_one", &key(1)).await;
+    let home = d.volume("home").unwrap().clone();
+    let want = pattern(9, 2 * MIB as usize);
+    home.write(0, &want).await.unwrap();
+    h.write_back(&d).await;
+    d.drop_here(true).await.unwrap();
+    let half = MIB / 2;
+    home.discard(0, half).await.unwrap();
+    home.discard(half + 100, half - 100).await.unwrap();
+    assert!(!d.dirty(), "nothing to write back");
+    assert_eq!(
+        read(&d, "home", half, 4096).await,
+        want[half as usize..half as usize + 4096],
+        "a block discarded in part is kept"
+    );
+    // Written again: it counts as in use until it's discarded again.
+    home.write(8192, b"back").await.unwrap();
+    home.discard(half, 4096).await.unwrap();
+    assert_eq!(read(&d, "home", 8192, 4).await, b"back");
+    h.write_back(&d).await;
+    assert_eq!(read(&d, "home", 8192, 4).await, b"back");
+    home.discard(8192, 4096).await.unwrap();
+    assert!(d.dirty(), "all of it is gone");
+    assert_eq!(
+        read(&d, "home", 0, MIB as usize).await,
+        vec![0; MIB as usize]
+    );
+    assert_eq!(
+        read(&d, "home", MIB, MIB as usize).await,
+        want[MIB as usize..]
+    );
+    h.write_back(&d).await;
+    assert!(home.base(0).is_none(), "and gone from the snapshot");
+    // A hole has nothing to discard.
+    home.discard(0, MIB).await.unwrap();
+    home.discard(4 * MIB, MIB).await.unwrap();
+    assert!(!d.dirty());
+}
+
 /// Whatever order writes, discards, write-backs, drops and restarts come in, a volume reads as
 /// what was written to it, here and from its snapshot on another host.
 #[tokio::test]
@@ -964,15 +1008,23 @@ async fn a_volume_is_what_was_written_whatever_happens_to_its_chunks() {
                 9 if rng.u8(..3) == 0 => {
                     drop(home);
                     drop(d);
-                    d = Disks::open(
-                        h.store.clone(),
-                        "m_1",
-                        "d_one",
-                        k.clone(),
-                        &h.machine_dir("m_1"),
-                    )
-                    .await
-                    .unwrap();
+                    d = Disks::open(h.store.clone(), "m_1", k.clone(), &h.machine_dir("m_1"))
+                        .await
+                        .unwrap();
+                }
+                9 => {
+                    // What's discarded may be anything until it's written again.
+                    home.discard(at as u64, len as u64).await.unwrap();
+                    let kept = read(&d, "home", at as u64, len).await;
+                    for (now, was) in kept.iter().zip(&want[at..at + len]) {
+                        assert!(now == was || *now == 0, "seed {seed}, step {step}");
+                    }
+                    d.volume("home")
+                        .unwrap()
+                        .zero(at as u64, len as u64)
+                        .await
+                        .unwrap();
+                    want[at..at + len].fill(0);
                 }
                 _ => {}
             }
