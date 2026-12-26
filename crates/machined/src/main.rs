@@ -318,12 +318,16 @@ enum RuntimeArg {
 fn main() -> anyhow::Result<()> {
     // Logs on stderr: stdout is for what a command answers (`disk open`'s mapped devices).
     let mut to = tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr);
-    // The guard's own never wait for the journal. (The arguments aren't parsed yet: a staged
-    // machined takes over first, whatever it was asked.)
-    #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).is_some_and(|a| a == "guard") {
-        let log = machined::guard::Log::to_stderr()?;
-        to = tracing_subscriber::fmt::writer::BoxMakeWriter::new(move || log.clone());
+    // What stays never waits for the journal. (The arguments aren't parsed yet: a staged machined
+    // takes over first, whatever it was asked.)
+    let mut log = None;
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "run" || a == "guard")
+    {
+        let own = machined::log::Log::to_stderr()?;
+        log = Some(own.clone());
+        to = tracing_subscriber::fmt::writer::BoxMakeWriter::new(move || own.clone());
     }
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -335,7 +339,16 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     machined::takeover::if_staged().map_err(anyhow::Error::msg)?;
     machined::install_crypto();
-    match Cli::parse().command {
+    let done = command(Cli::parse().command, log.as_ref());
+    if let Some(log) = &log {
+        log.finish(std::time::Duration::from_secs(1));
+    }
+    done
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn command(command: Cmd, log: Option<&machined::log::Log>) -> anyhow::Result<()> {
+    match command {
         Cmd::Run(args) => {
             // Before anything touches the pool: what hangs on it is what the pulse shows.
             let pulse = Arc::new(machined::pulse::Pulse::default());
@@ -354,14 +367,17 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         #[cfg(target_os = "linux")]
-        Cmd::Guard(args) => machined::guard::run(machined::guard::Options {
-            control_plane: args.control_plane,
-            host_file: args.host_file,
-            dir: args.dir,
-            pulse: args.pulse,
-            reboot: !args.no_reboot,
-            every: std::time::Duration::from_secs(args.every_secs.max(1)),
-        }),
+        Cmd::Guard(args) => {
+            let opts = machined::guard::Options {
+                control_plane: args.control_plane,
+                host_file: args.host_file,
+                dir: args.dir,
+                pulse: args.pulse,
+                reboot: !args.no_reboot,
+                every: std::time::Duration::from_secs(args.every_secs.max(1)),
+            };
+            machined::guard::run(opts, log.context("the guard has a log")?)
+        }
         #[cfg(not(target_os = "linux"))]
         Cmd::Guard(_) => anyhow::bail!("the guard runs on Linux only"),
         Cmd::Gateway(GatewayCmd::Run(args)) => {
@@ -571,6 +587,7 @@ async fn real(
     use machined::storage::Storage;
 
     tokio::spawn(machined::drives::watch());
+    machined::nvme::watch();
     let overlay_bytes = args.overlay_mb << 20;
     // The data dir holds images, the chunk cache and (without lazy volumes) every disk; the
     // state dir machines' env, their output and the move listener's key. Machines' own

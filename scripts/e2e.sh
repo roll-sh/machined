@@ -5,6 +5,9 @@
 #
 # Docker named volumes keep the Linux target dir, cargo's registry and the data dir apart from
 # the macOS ones: machined-e2e-target, machined-e2e-cargo, machined-e2e-data.
+#
+# E2E_THRASH_ONLY=1 only stops, and puts to sleep, a machine that's out of memory (needs swap on
+# the host), of E2E_THRASH_MB (512).
 set -euo pipefail
 
 RUNSC_VERSION=20261116.0
@@ -36,13 +39,15 @@ DOCKERFILE
     -v machined-e2e-data:/srv \
     -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
     -e CARGO_PROFILE_TEST_DEBUG=line-tables-only \
-    -e IMAGE="$IMAGE" \
+    -e IMAGE="$IMAGE" -e E2E_THRASH_ONLY -e E2E_THRASH_MB \
     -w /src machined-e2e bash scripts/e2e.sh inside
 fi
 
 # Inside the container.
-echo "== clippy (Linux)"
-cargo clippy --all-targets -- -D warnings
+if [[ -z ${E2E_THRASH_ONLY:-} ]]; then
+  echo "== clippy (Linux)"
+  cargo clippy --all-targets -- -D warnings
+fi
 
 echo "== build"
 cargo build --bin machined --example e2e_control_plane

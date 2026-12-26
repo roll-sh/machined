@@ -177,7 +177,7 @@ pub const UNIT: &str = include_str!("../../../deploy/machined-guard.service");
 pub const UNIT_NAME: &str = "machined-guard.service";
 
 #[cfg(target_os = "linux")]
-pub use linux::{Log, ensure, run};
+pub use linux::{ensure, run};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -187,7 +187,7 @@ mod linux {
     use std::path::Path;
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc::{self, SyncSender};
+    use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -209,8 +209,9 @@ mod linux {
     const LAST_WORDS: Duration = Duration::from_secs(20);
     /// How often it asks the server's own drive for a write.
     const DRIVE_EVERY: Duration = Duration::from_secs(5);
-    /// Lines of the guard's log that may wait for the journal; past it they're dropped.
-    const WAITING_LINES: usize = 2048;
+    /// The journal took no line of the guard's for this long: what holds it up goes to the
+    /// control plane, once. Nothing here or in machined waits for it.
+    const JOURNAL_STILL: Duration = Duration::from_secs(60);
 
     fn now_ms() -> u64 {
         SystemTime::now()
@@ -258,36 +259,6 @@ mod linux {
         rx.recv_timeout(PATIENCE).ok()
     }
 
-    /// The guard's log, which never waits for who reads it: a journal on a stuck drive takes no
-    /// more lines, and the guard must go on. Lines past [`WAITING_LINES`] are dropped.
-    #[derive(Clone)]
-    pub struct Log(SyncSender<Vec<u8>>);
-
-    impl Log {
-        pub fn to_stderr() -> std::io::Result<Log> {
-            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(WAITING_LINES);
-            std::thread::Builder::new()
-                .name("guard-says".into())
-                .spawn(move || {
-                    for line in rx {
-                        let _ = std::io::stderr().write_all(&line);
-                    }
-                })?;
-            Ok(Log(tx))
-        }
-    }
-
-    impl Write for Log {
-        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
-            let _ = self.0.try_send(line.to_vec());
-            Ok(line.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// Writes and syncs a small file in the guard's directory, over and over, from a thread of
     /// its own; answers when it last did, on the clock that starts at boot.
     fn drive_beat(dir: &Path) -> std::io::Result<Arc<AtomicU64>> {
@@ -309,7 +280,7 @@ mod linux {
         Ok(last)
     }
 
-    pub fn run(opts: Options) -> anyhow::Result<()> {
+    pub fn run(opts: Options, log: &crate::log::Log) -> anyhow::Result<()> {
         std::fs::create_dir_all(&opts.dir)?;
         // Its pages stay in memory: what it's for is a server that can't read them back.
         // SAFETY: flags only.
@@ -340,8 +311,14 @@ mod linux {
             "watching machined"
         );
         let mut still_since = None;
+        let mut journal_told = false;
         loop {
             std::thread::sleep(opts.every);
+            let journal_still = log.stuck() >= JOURNAL_STILL;
+            if journal_still && !journal_told {
+                let _ = tell(&mail, "the server's journal takes no lines", None);
+            }
+            journal_told = journal_still;
             // Another machined was put in place: this ends, and systemd starts that one's guard.
             if still_since.is_none() && within(binary).is_some_and(|now| now != own) {
                 info!("a new machined is in place: starting its guard");
