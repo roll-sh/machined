@@ -877,3 +877,120 @@ async fn a_volume_grows_in_use_whatever_its_write_back_is_doing() {
     .unwrap();
     good(&e, "elsewhere").await;
 }
+
+#[tokio::test]
+async fn a_small_write_to_a_chunk_just_written_back_needs_nothing_of_the_snapshot() {
+    let bucket = Arc::new(Memory::new());
+    let h = host(&bucket, "boot");
+    let d = h.create("m_1", "d_one", &key(1)).await;
+    let home = d.volume("home").unwrap().clone();
+    let mut want = pattern(9, 2 * MIB as usize);
+    home.write(0, &want).await.unwrap();
+    h.write_back(&d).await;
+    assert!(!d.dirty(), "it's in the snapshot");
+    assert_eq!(home.here_bytes(), 2 * MIB, "and still here");
+    // With the snapshot's blobs out of reach, reads and small writes go on.
+    std::fs::remove_dir_all(h.dir.path().join("cache")).unwrap();
+    let away: Vec<_> = bucket
+        .packs()
+        .into_iter()
+        .map(|p| (p, bucket.object(p).unwrap()))
+        .collect();
+    away.iter().for_each(|(p, _)| bucket.delete(*p));
+    home.write(5000, b"a small write").await.unwrap();
+    want[5000..5013].copy_from_slice(b"a small write");
+    assert_eq!(read(&d, "home", 0, want.len()).await, want);
+    assert!(d.dirty(), "what was written since isn't in the snapshot");
+    for (p, object) in away {
+        bucket.restore(p, object);
+    }
+    // Nothing keeps it for good, and then it comes from the snapshot.
+    std::fs::create_dir_all(h.dir.path().join("cache")).unwrap();
+    h.write_back(&d).await;
+    d.drop_here(false).await.unwrap();
+    assert_eq!(home.here_bytes(), 2 * MIB, "not for a while");
+    d.drop_here(true).await.unwrap();
+    assert_eq!(home.here_bytes(), 0);
+    assert_eq!(read(&d, "home", 0, want.len()).await, want);
+}
+
+/// Whatever order writes, discards, write-backs, drops and restarts come in, a volume reads as
+/// what was written to it, here and from its snapshot on another host.
+#[tokio::test]
+async fn a_volume_is_what_was_written_whatever_happens_to_its_chunks() {
+    const SIZE: usize = 16 * MIB as usize;
+    for seed in 0..12u64 {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let bucket = Arc::new(Memory::new());
+        let k = key(1);
+        let h = host(&bucket, "boot");
+        let mut d = h.create("m_1", "d_one", &k).await;
+        let mut want = vec![0u8; SIZE];
+        // Few chunks, so that everything meets everything.
+        let span = 6 * CHUNK as usize;
+        for step in 0..160 {
+            let at = rng.usize(..span);
+            let len = match rng.u8(..4) {
+                0 => rng.usize(1..CHUNK as usize * 2),
+                1 => CHUNK as usize,
+                _ => rng.usize(1..8192),
+            };
+            let at = if rng.u8(..4) == 0 {
+                at - at % CHUNK as usize
+            } else {
+                at
+            };
+            let home = d.volume("home").unwrap().clone();
+            match rng.u8(..10) {
+                0..=3 => {
+                    let bytes = pattern(seed * 1000 + step, len);
+                    home.write(at as u64, &bytes).await.unwrap();
+                    want[at..at + len].copy_from_slice(&bytes);
+                }
+                4 | 5 => {
+                    home.zero(at as u64, len as u64).await.unwrap();
+                    want[at..at + len].fill(0);
+                }
+                6 | 7 if d.dirty() => {
+                    // Written to while it's on its way.
+                    let p = d.prepare(&h.spool(), false).await.unwrap().unwrap();
+                    let bytes = pattern(seed * 1000 + step, 4096);
+                    home.write(at as u64, &bytes).await.unwrap();
+                    want[at..at + 4096].copy_from_slice(&bytes);
+                    d.upload(&p).await.unwrap();
+                    d.settle(p).await.unwrap();
+                }
+                8 => d.drop_here(rng.bool()).await.unwrap(),
+                9 if rng.u8(..3) == 0 => {
+                    drop(home);
+                    drop(d);
+                    d = Disks::open(
+                        h.store.clone(),
+                        "m_1",
+                        "d_one",
+                        k.clone(),
+                        &h.machine_dir("m_1"),
+                    )
+                    .await
+                    .unwrap();
+                }
+                _ => {}
+            }
+            let got = read(&d, "home", at as u64, len).await;
+            assert!(got == want[at..at + len], "seed {seed}, step {step}");
+        }
+        assert!(read(&d, "home", 0, SIZE).await == want, "seed {seed}");
+        d.volume("home").unwrap().write(0, &[7]).await.unwrap();
+        want[0] = 7;
+        let at = h.write_back(&d).await;
+        let other = host(&bucket, "other");
+        let dir = other.machine_dir("m_1");
+        let e = Disks::adopt(other.store.clone(), "m_1", 1, "d_one", k.clone(), &dir, at)
+            .await
+            .unwrap();
+        assert!(
+            read(&e, "home", 0, SIZE).await == want,
+            "seed {seed}, elsewhere"
+        );
+    }
+}

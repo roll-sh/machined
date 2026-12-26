@@ -144,6 +144,7 @@ pub async fn run_with<R: Runtime>(
         && replication
     {
         tasks.spawn(agent.clone().writeback_loop(every));
+        tasks.spawn(agent.clone().tidy_loop());
     }
     if let Some((listener, acceptor)) = mover {
         tasks.spawn(moves::listen(

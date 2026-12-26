@@ -114,6 +114,10 @@ pub trait Storage: Send + Sync + 'static {
     fn sync<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
     }
+    /// Drops what volumes kept here for a while after a write-back, once nothing wrote it again.
+    fn tidy(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     /// Keeps a released machine's copy as it is (its volumes still served where the runtime
     /// looks) as one entry in the chunk cache's order of use, pinning what its wake reads first
     /// (docs/lazy.md, "A released machine's copy"). Err when there's nothing to keep.
