@@ -101,7 +101,7 @@ DOCKERFILE
     -e CARGO_PROFILE_DEV_DEBUG=line-tables-only -e CARGO_PROFILE_DEV_OPT_LEVEL="${E2E_OPT_LEVEL:-0}" \
     -e IMAGE="$IMAGE" -e GARCH="$garch" -e WITH_VM="$with_vm" -e WITH_ZFS="$with_zfs" \
     -e E2E_MOVES -e E2E_QUIET_MOVES -e E2E_RELEASED_WAKES -e E2E_RELEASED_ONLY -e E2E_RELEASED_RUN \
-    -e E2E_CPU -e E2E_GROW -e E2E_STARVE_AFTER -e E2E_UPGRADE_MACHINES -e E2E_UPGRADE_SKIP_OLD -e E2E_UPGRADE_ASLEEP -e E2E_UPGRADE_STALL -e E2E_UPGRADE_BROKEN -e E2E_UPGRADE_BUSY -e E2E_UPGRADE_WATCH \
+    -e E2E_CPU -e E2E_GROW -e E2E_STARVE_AFTER -e E2E_UPGRADE_MACHINES -e E2E_UPGRADE_SKIP_OLD -e E2E_UPGRADE_ASLEEP -e E2E_UPGRADE_STALL -e E2E_UPGRADE_BROKEN -e E2E_UPGRADE_BUSY -e E2E_UPGRADE_WATCH -e PAIR \
     -w /src machined-e2e-moves bash scripts/e2e-moves.sh inside
   exit
 fi
@@ -132,9 +132,11 @@ if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then
   [[ ${E2E_UPGRADE_BUSY:-} != 1 ]] || export E2E_UPGRADE_STALL="${E2E_UPGRADE_STALL:-40}"
   echo init > /tmp/machined-init
   for rev in 00000000b001 00000000b002; do
-    MACHINED_GIT_REV=$rev cargo build --bin machined
+    from=/src; [[ $PAIR != $([[ $rev == *1 ]] && echo 'l?' || echo '?l') ]] || from=/old
+    (cd $from && MACHINED_GIT_REV=$rev cargo build --bin machined)
     mkdir -p "/tmp/$rev"
-    cp target/debug/machined /tmp/machined-init "/tmp/$rev/"
+    cp $from/target/debug/machined /tmp/machined-init "/tmp/$rev/"
+    echo "e2e-moves: $rev is built from $from"
     tar -czf "/tmp/$rev.tar.gz" -C "/tmp/$rev" machined machined-init
   done
   if [[ ${E2E_UPGRADE_SKIP_OLD:-} == 1 ]]; then

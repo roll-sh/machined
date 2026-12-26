@@ -11,10 +11,10 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 9
+      max-parallel: 8
       matrix:
-        n: [1, 2]
-        v: [live, new, blocks128, zstd, often, notkept, synced]
+        n: [1, 2, 3]
+        v: [ll, ln, nl, nn]
     steps:
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
       - uses: actions/checkout@v5
@@ -24,19 +24,4 @@ jobs:
           sudo apt-get update -qq; sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
           sudo modprobe nbd nbds_max=64; sudo modprobe zfs || true; sudo modprobe dm-delay
           uname -r; nproc
-      - run: |
-          host=crates/machined/src/storage/host.rs
-          wb=crates/machined/src/agent/writeback.rs
-          case ${{ matrix.v }} in
-            live|new) ;;
-            blocks128) sed -i 's/("recordsize", "32K")\];/("recordsize", "128K")];/' $host ;;
-            zstd) sed -i 's/^const DATASET: .*$/const DATASET: [(\&str, \&str); 2] = [("compression", "zstd"), ("recordsize", "32K")];/' $host ;;
-            often) sed -i 's/^const REST_LEAST: u32 = 12;/const REST_LEAST: u32 = 0;/; s/^const REST_MOST: u32 = 60;/const REST_MOST: u32 = 0;/' $wb ;;
-            notkept) sed -i 's/let stays = meta.state\[\*c as usize\] == DATA \&\& at.is_some();/let stays = false;/' crates/machined-lazy/src/volume.rs ;;
-            synced) sed -i 's/^            o.file.flush()?;$/            o.file.flush()?;\n            o.file.get_ref().sync_all()?;/' crates/machined-lazy/src/disks.rs ;;
-          esac
-          git diff | grep '^[+-]' || true
-          case ${{ matrix.v }} in live|new) ;; *) if git diff --quiet; then echo "nothing changed"; exit 1; fi ;; esac
-      - run: |
-          skip=$([ ${{ matrix.v }} = live ] && echo 0 || echo 1)
-          E2E_UPGRADE_SKIP_OLD=$skip E2E_UPGRADE_WATCH=8 E2E_UPGRADE_FROM=ca8cf67c4ad1 E2E_UPGRADE_MACHINES=3 E2E_UPGRADE_BUSY=1 E2E_OPT_LEVEL=2 scripts/e2e-moves.sh
+      - run: PAIR=${{ matrix.v }} E2E_UPGRADE_SKIP_OLD=1 E2E_UPGRADE_WATCH=8 E2E_UPGRADE_FROM=ca8cf67c4ad1 E2E_UPGRADE_MACHINES=3 E2E_UPGRADE_BUSY=1 E2E_OPT_LEVEL=2 scripts/e2e-moves.sh
