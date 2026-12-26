@@ -233,6 +233,28 @@ pub fn trim_bytes(meminfo: &str, idle_for: std::time::Duration) -> Option<u64> {
     (step >= 4 << 20).then_some(step)
 }
 
+/// Bytes free in pieces too small to report: under 2 MiB, the free page reports' smallest block
+/// (order 9 of 4 KiB pages), from `/proc/buddyinfo`. The host holds these until they join up.
+pub fn free_in_pieces(buddyinfo: &str) -> u64 {
+    const REPORTED_ORDER: usize = 9;
+    buddyinfo
+        .lines()
+        .filter_map(|l| l.split_once(" zone "))
+        .flat_map(|(_, zone)| {
+            let counts = zone.split_whitespace().skip(1).take(REPORTED_ORDER);
+            counts
+                .enumerate()
+                .filter_map(|(order, n)| Some(n.parse::<u64>().ok()? * (4096 << order)))
+        })
+        .sum()
+}
+
+/// Whether an idle guest joins its free pieces up (`vm.compact_memory`), so they're reported and
+/// the host gets them back: once more than 64 MiB, or 3 % of its memory if more, is in pieces.
+pub fn worth_joining(buddyinfo: &str, total_bytes: u64) -> bool {
+    free_in_pieces(buddyinfo) > (64u64 << 20).max(total_bytes / 100 * 3)
+}
+
 /// Busy and total CPU time from `/proc/stat`'s first line (ticks).
 pub fn cpu_ticks(stat: &str) -> Option<(u64, u64)> {
     let line = stat.lines().find(|l| l.starts_with("cpu "))?;
@@ -383,6 +405,17 @@ mod tests {
             None,
             "64 MiB kept on a small VM"
         );
+    }
+
+    #[test]
+    fn an_idle_guest_joins_free_memory_left_in_small_pieces() {
+        // Orders 0 to 10 per zone: 1 MiB blocks (order 8) are pieces, 2 and 4 MiB ones aren't.
+        let info = "Node 0, zone      DMA      1      0      0      0      0      0      0      0      1      1      3\n\
+                    Node 0, zone    DMA32    256      0      0      0      0      0      0      0    100     50    400\n";
+        assert_eq!(free_in_pieces(info), (102u64 << 20) + 4096);
+        assert!(worth_joining(info, 2 << 30));
+        assert!(!worth_joining(info, 48 << 30), "3 % of a big VM");
+        assert!(!worth_joining("", 2 << 30));
     }
 
     #[test]

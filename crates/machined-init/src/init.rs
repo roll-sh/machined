@@ -176,6 +176,7 @@ fn grow_fs(path: &str, bytes: u64) -> io::Result<bool> {
 fn trim_loop() {
     let mut last: Option<(u64, u64)> = None;
     let mut idle_since: Option<Instant> = None;
+    let mut joined = false;
     loop {
         std::thread::sleep(machined_init::TRIM_EVERY);
         let ticks = fs::read_to_string("/proc/stat")
@@ -190,6 +191,7 @@ fn trim_loop() {
         last = ticks;
         if !idle {
             idle_since = None;
+            joined = false;
             continue;
         }
         let since = *idle_since.get_or_insert_with(Instant::now);
@@ -197,6 +199,12 @@ fn trim_loop() {
         let idle_for = since.elapsed() + machined_init::TRIM_EVERY;
         let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let Some(bytes) = machined_init::trim_bytes(&meminfo, idle_for) else {
+            // Nothing left to trim: what's free but in small pieces is joined up, once for each
+            // time the guest is idle.
+            if idle_for >= machined_init::TRIM_IDLE && !joined {
+                joined = true;
+                join_free_memory(&meminfo);
+            }
             continue;
         };
         if let Err(e) = fs::write(
@@ -209,6 +217,16 @@ fn trim_loop() {
                 return;
             }
         }
+    }
+}
+
+fn join_free_memory(meminfo: &str) {
+    let total = machined_init::proc_value(meminfo, "MemTotal").unwrap_or(0) * 1024;
+    let buddyinfo = fs::read_to_string("/proc/buddyinfo").unwrap_or_default();
+    if machined_init::worth_joining(&buddyinfo, total)
+        && let Err(e) = fs::write("/proc/sys/vm/compact_memory", "1")
+    {
+        say(&format!("joining free memory up: {e}"));
     }
 }
 

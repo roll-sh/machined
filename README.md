@@ -238,6 +238,8 @@ user: each one is a machine running `roll agent up`.
     inflated (`size=0`), and deflates if the guest runs out. machined-init drops an
     idle guest's page cache (`memory.reclaim`, `swappiness=0`: file pages only): idle for two minutes (under 5 % of its CPUs),
     then half of what's past 5 % of its memory every 30 s, whatever the kernel thinks of it.
+    Then it joins its free memory up once (`vm.compact_memory`), because only whole 2 MiB blocks
+    are reported: 0.3 GiB of a 2 GiB VM stayed on the host in smaller pieces.
     Its own disks go past the host's page cache (`direct=on`), which kept a second copy. A 2 GiB
     VM that had filled its memory held 0.5 GiB five minutes after its work ended
     (`scripts/e2e-vm.sh`, 2026-12-26); until then it kept all of it for good.
@@ -693,9 +695,10 @@ gVisor sandboxes that write and read back all the time, and kills it in between;
   - `scripts/e2e-moves.sh` ran with real gVisor and lazy volumes in Docker Desktop (no KVM:
     the VM row is skipped): docs/lazy.md, "Measured". `E2E_CPU=1` measures CPU contention: a
     machine crowded on a host capped at 2 CPUs is reported starved and its neighbours are
-    moved away (the numbers are in the pull request that added it). Unverified: Cloud Hypervisor's
-    `send-migration`/`receive-migration` over the relay, and a VM's volumes adopted on another
-    host.
+    moved away (the numbers are in the pull request that added it). With `/dev/kvm` it moves VMs too (Cloud
+    Hypervisor's `send-migration`/`receive-migration` over the relay, their volumes adopted on
+    the other host): paused 100 ms at the median and 120 ms at p99, no connection reset
+    (GitHub's runners, 2026-12-26).
   - The control plane's half of the gateways (enrolling them, the route table, waiting for
     `routes_applied` in a handover, `peers`) is in the machines repo.
   - Moves of `incoming` machines that never arrive aren't swept: the control plane aborts them.
