@@ -1,0 +1,16 @@
+name: try
+on:
+  push:
+    branches: ['tmp/idle-vm']
+permissions:
+  contents: read
+jobs:
+  vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          ls -la /dev/kvm; free -m
+      - run: scripts/e2e-vm.sh
