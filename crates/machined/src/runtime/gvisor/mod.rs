@@ -31,6 +31,8 @@ use runsc::{Boot, Runsc};
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(600);
 const SHORT: Duration = Duration::from_secs(30);
+/// How long a sandbox may take to end by itself, or by runsc, before the kernel ends it.
+const END_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPLETE: &str = "complete";
 
 pub struct Options {
@@ -183,7 +185,7 @@ impl Gvisor {
 
     async fn boot(&self, machine: Machine<'_>) -> Result<()> {
         let id = &machine.spec.id;
-        self.remove_sandbox(id).await;
+        self.remove_sandbox(id).await?;
         let bundle = self.bundle(machine).await?;
         let overlay = self.machine_dir(id).join("overlay");
         let output = bundle.join("output.log");
@@ -203,7 +205,7 @@ impl Gvisor {
         }
         .await;
         if let Err(e) = result {
-            self.remove_sandbox(id).await;
+            let _ = self.remove_sandbox(id).await;
             return Err(e);
         }
         Ok(())
@@ -227,17 +229,24 @@ impl Gvisor {
             args.push("--leave-running");
         }
         args.push(id);
-        self.runsc
-            .run(id, &args, None, CHECKPOINT_TIMEOUT)
-            .await
-            .map(drop)
+        // Saving reads all of its memory back: held back at its soft limit, a machine short of
+        // memory would take many times as long, and stand still for it.
+        let high = crate::memory::cgroup_dir(&Self::cgroup(id)).join("memory.high");
+        let was = std::fs::read_to_string(&high);
+        let _ = std::fs::write(&high, "max");
+        let saved = self.runsc.run(id, &args, None, CHECKPOINT_TIMEOUT).await;
+        if let Ok(was) = was {
+            // Gone with the sandbox, unless it goes on.
+            let _ = std::fs::write(&high, was.trim());
+        }
+        saved.map(drop)
     }
 
     /// `runsc restore` from the image in `dir` into a fresh sandbox; `background` starts it
     /// while its pages still load.
     async fn restore_from(&self, machine: Machine<'_>, dir: &Path, background: bool) -> Result<()> {
         let id = &machine.spec.id;
-        self.remove_sandbox(id).await;
+        self.remove_sandbox(id).await?;
         let bundle = self.bundle(machine).await?;
         let overlay = self.machine_dir(id).join("overlay");
         let output = bundle.join("output.log");
@@ -254,7 +263,7 @@ impl Gvisor {
             .run(id, &args, Some(&boot), CHECKPOINT_TIMEOUT)
             .await;
         if let Err(e) = result {
-            self.remove_sandbox(id).await;
+            let _ = self.remove_sandbox(id).await;
             return Err(e);
         }
         self.tune(machine);
@@ -283,12 +292,26 @@ impl Gvisor {
         crate::memory::apply(&dir, &tuning)
     }
 
-    /// Kills and forgets the sandbox, if there is one.
-    async fn remove_sandbox(&self, id: &str) {
-        let _ = self
-            .runsc
-            .run(id, &["delete", "--force", id], None, SHORT)
-            .await;
+    /// Kills and forgets the sandbox, if there is one. Fails when it's still there: whoever goes
+    /// on as if it were gone gives its disk to another, or says it's stopped while it runs.
+    async fn remove_sandbox(&self, id: &str) -> Result<()> {
+        let delete = async || {
+            let args = ["delete", "--force", id];
+            self.runsc.run(id, &args, None, END_TIMEOUT).await
+        };
+        let Err(e) = delete().await else {
+            return Ok(());
+        };
+        // runsc asks the sandbox first, and one out of memory may not answer: the kernel ends it.
+        warn!(machine = %id, error = %e, "runsc doesn't end the sandbox: ending its processes");
+        let dir = crate::memory::cgroup_dir(&Self::cgroup(id));
+        if !crate::memory::end(&dir, SHORT).await {
+            return Err(RuntimeError::internal(format!(
+                "the machine's processes don't end: {e}"
+            )));
+        }
+        // Now there's nobody left to ask, only runsc's own files.
+        delete().await.map(drop)
     }
 }
 
@@ -326,7 +349,7 @@ impl Runtime for Gvisor {
         // A moment to exit cleanly, then gone.
         if self
             .runsc
-            .run(id, &["kill", id, "TERM"], None, SHORT)
+            .run(id, &["kill", id, "TERM"], None, END_TIMEOUT)
             .await
             .is_ok()
         {
@@ -343,8 +366,7 @@ impl Runtime for Gvisor {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
-        self.remove_sandbox(id).await;
-        Ok(())
+        self.remove_sandbox(id).await
     }
 
     async fn checkpoint(&self, machine: Machine<'_>) -> Result<()> {
@@ -361,7 +383,7 @@ impl Runtime for Gvisor {
             let _ = files::clear_dir_async(&dir).await;
             return Err(e);
         }
-        self.remove_sandbox(id).await;
+        self.remove_sandbox(id).await?;
         tokio::fs::write(dir.join(COMPLETE), b"")
             .await
             .map_err(internal("marking the checkpoint"))?;
@@ -397,7 +419,7 @@ impl Runtime for Gvisor {
 
     async fn delete(&self, machine: Machine<'_>) -> Result<()> {
         let (id, slot) = (machine.spec.id.as_str(), machine.slot);
-        self.remove_sandbox(id).await;
+        self.remove_sandbox(id).await?;
         self.drop_checkpoint(machine).await?;
         let _ = tokio::fs::remove_dir(self.checkpoint_dir(id)).await;
         setup::detach(id, slot).await;
@@ -524,7 +546,7 @@ impl Runtime for Gvisor {
         let id = machine.spec.id.as_str();
         self.save(id, dir, true, leave_running).await?;
         if !leave_running {
-            self.remove_sandbox(id).await;
+            self.remove_sandbox(id).await?;
         }
         Ok(())
     }

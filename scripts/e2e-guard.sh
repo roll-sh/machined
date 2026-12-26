@@ -3,7 +3,8 @@
 # leave it; the guard says so, sends the log to a control plane, and ends it, so systemd would
 # start it again. Then a guard whose own drive stops taking writes, with whoever reads its log
 # stopped too: it still says so to the control plane, with what waits on that drive. Never with a
-# reboot: that would be Docker's own machine. Six minutes.
+# reboot: that would be Docker's own machine. In between, a machined whose log nobody takes goes
+# on all the same. Eight minutes.
 set -euo pipefail
 if [[ "${1:-}" != inside ]]; then
   cd "$(dirname "$0")/.."
@@ -31,6 +32,9 @@ class H(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["content-length"]))
         open(sys.argv[1], "ab").write(self.path.encode() + b" " + self.headers["authorization"].encode() + b" " + body + b"\n")
         self.send_response(204); self.end_headers()
+    def do_GET(self):
+        open(sys.argv[1] + ".asked", "ab").write(self.path.encode() + b"\n")
+        self.send_response(503); self.end_headers()
     def log_message(self, *a): pass
 http.server.HTTPServer(("127.0.0.1", 8099), H).serve_forever()
 P
@@ -57,6 +61,22 @@ while kill -0 $machined 2>/dev/null; do
 done
 echo "ended after $((SECONDS - started)) s"
 cat "$work/pulse"; echo; sed 's/\x1b\[[0-9;]*m//g' "$work/guard.log" | cut -c1-220 | sed -n 1,40p
+
+echo "== nobody takes machined's log"
+mkfifo "$work/mute"
+sleep 1000 < "$work/mute" & mute=$!
+# Full from the start, as the journal's socket is a few minutes after the journal stopped.
+head -c 65536 /dev/zero > "$work/mute"
+mkdir -p "$work/state2" "$work/data2"
+/target/debug/machined run --control-plane http://127.0.0.1:8099 --state-dir "$work/state2" \
+  --data-dir "$work/data2" --host-file "$work/host.json" --pulse "$work/pulse2" --runtime fake \
+  2> "$work/mute" & muted=$!
+asked=$(wc -l < "$work/logs.asked")
+sleep 60
+now=$(wc -l < "$work/logs.asked")
+kill $muted $mute 2>/dev/null || true
+echo "it asked for its link $((now - asked)) times in a minute"
+[[ $((now - asked)) -gt 1 ]] || { echo "machined stands still when nobody takes its log"; exit 1; }
 
 echo "== the guard's own drive stops"
 command -v dmsetup >/dev/null || apt-get install -y -qq --no-install-recommends dmsetup e2fsprogs >/dev/null
