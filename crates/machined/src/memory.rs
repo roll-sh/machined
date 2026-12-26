@@ -20,6 +20,7 @@
 //!   machine pegging its vCPUs all month never takes more than it was sold.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use machined_proto::{MemorySplit, Size, Tier};
 
@@ -28,7 +29,7 @@ pub const HIGH_PERCENT: u64 = 90;
 /// A machine's memory stall (PSI `full avg10`, percent) that counts as thrashing once it lasts
 /// [`THRASH_FOR`].
 pub const THRASH_PERCENT: f64 = 20.0;
-pub const THRASH_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+pub const THRASH_FOR: Duration = Duration::from_secs(60);
 /// The CPU quota's period, in µs.
 pub const CPU_PERIOD_US: u64 = 100_000;
 /// What a VM's VMM may use past its vCPUs (its I/O and device threads), in µs per period.
@@ -206,6 +207,29 @@ pub fn host_swap(meminfo: &str) -> bool {
 /// The cgroup's directory under the cgroup v2 root.
 pub fn cgroup_dir(cgroup: &str) -> std::path::PathBuf {
     Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'))
+}
+
+/// Ends every process in the cgroup at `dir` (`cgroup.kill`) and waits until they're gone, for
+/// `within` at most; whether they are. Asks nothing of them: a machine out of memory may answer
+/// nobody.
+pub async fn end(dir: &Path, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    let gone = || match std::fs::read_to_string(dir.join("cgroup.events")) {
+        Ok(events) => counter(&events, "populated") == Some(0),
+        Err(_) => !dir.exists(),
+    };
+    loop {
+        if gone() {
+            return true;
+        }
+        // Held back at its limit, a process takes long to end.
+        let _ = std::fs::write(dir.join("memory.high"), "max");
+        let _ = std::fs::write(dir.join("cgroup.kill"), "1");
+        if Instant::now() >= until {
+            return gone();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[cfg(test)]

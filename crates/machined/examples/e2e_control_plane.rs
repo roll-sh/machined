@@ -165,6 +165,9 @@ impl Run {
             "control plane: hello {:?} (incarnation {})",
             hello.facts, hello.incarnation
         );
+        if std::env::var_os("E2E_THRASH_ONLY").is_some() {
+            return self.ends_while_thrashing(image).await;
+        }
         let home: PathBuf = data.join("machines").join(ID).join("home");
 
         let spec = MachineSpec {
@@ -276,7 +279,8 @@ impl Run {
         self.own_users(image, data).await?;
         self.network(image).await?;
         self.out_of_memory(image).await?;
-        self.resize(image).await
+        self.resize(image).await?;
+        self.ends_while_thrashing(image).await
     }
 
     /// An image that switches users itself: it starts as root with only what that takes, its user
@@ -527,6 +531,109 @@ impl Run {
             },
         )
         .await?;
+        Ok(())
+    }
+
+    /// A machine that keeps using more memory than it has: a stop and a sleep that say they're done
+    /// leave none of its processes. On 26 December 2026 one was reported stopped, its disk
+    /// released, and it still ran two minutes later.
+    async fn ends_while_thrashing(&mut self, image: &str) -> Result<(), String> {
+        const HOG: &str = "m_e2ehog00000000000000000000";
+        const RUNSC_HANGS: &str = "/tmp/runsc-hangs";
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        if !machined::memory::host_swap(&meminfo) {
+            println!("control plane: thrashing: SKIPPED: the host has no swap");
+            return Ok(());
+        }
+        let limit: u64 = std::env::var("E2E_THRASH_MB").map_or(512, |v| v.parse().unwrap());
+        // Twelve processes with text that hardly compresses, three quarters of what it has in
+        // all, each reading its own over and over. A shell that gathered its text keeps twice as
+        // much, so together they need 1.5 times what there is.
+        let hog = format!(
+            "i=0; while [ $i -lt 12 ]; do i=$((i+1)); (x=$(head -c {} /dev/urandom | base64 -w 0); \
+             while :; do : ${{#x}}; done) & sleep 3; done; wait",
+            (limit << 20) * 3 / 4 / 12 * 3 / 4
+        );
+        let spec = MachineSpec {
+            id: HOG.into(),
+            image: image.into(),
+            size: Size {
+                vcpus: 4,
+                memory_mb: limit,
+                disk_gb: 1,
+            },
+            tier: machined_proto::Tier::Shared,
+            env: Env::default(),
+            command: vec!["/bin/sh".into(), "-c".into(), hog],
+            home: "/home/roll".into(),
+            metadata: Default::default(),
+            network: NetworkPolicy::None,
+            own_users: None,
+            address: None,
+            generation: 0,
+        };
+        let machine = || HOG.to_string();
+        let cgroup = Path::new("/sys/fs/cgroup/machined").join(HOG);
+        self.command(
+            "c_hog_create",
+            CommandKind::Create {
+                spec: Box::new(spec),
+            },
+        )
+        .await?
+        .ok_or("no record")?;
+        for (op, start) in [("stop", true), ("sleep", false)] {
+            let since = std::time::Instant::now();
+            let mut stalled = 0;
+            while stalled < 2 {
+                if since.elapsed() > Duration::from_secs(400) {
+                    return Err(format!("thrashing: it never did, before its {op}"));
+                }
+                if let HostMessage::Usage(u) = self.recv().await?
+                    && let Some(m) = u.machines.iter().find(|m| m.id == HOG)
+                {
+                    let memory = m.memory.as_ref();
+                    println!("control plane: thrashing: {:?}", memory);
+                    stalled = if memory.is_some_and(|h| h.thrashing) {
+                        stalled + 1
+                    } else {
+                        0
+                    };
+                }
+            }
+            let kind = match op {
+                "stop" => CommandKind::Stop { machine: machine() },
+                _ => CommandKind::Sleep { machine: machine() },
+            };
+            // A sandbox that answers runsc nothing any more (e2e.sh's runsc sees to it).
+            if op == "stop" {
+                std::fs::write(RUNSC_HANGS, "").map_err(|e| e.to_string())?;
+            }
+            let asked = std::time::Instant::now();
+            let record = self.command(&format!("c_hog_{op}"), kind).await?;
+            let _ = std::fs::remove_file(RUNSC_HANGS);
+            let procs = std::fs::read_to_string(cgroup.join("cgroup.procs")).unwrap_or_default();
+            println!(
+                "control plane: thrashing: {op} answered {:?} after {:.1} s, {} processes left",
+                record.map(|r| r.state),
+                asked.elapsed().as_secs_f64(),
+                procs.lines().count()
+            );
+            expect(
+                procs.trim().is_empty(),
+                &format!("thrashing: no process is left after its {op}"),
+            )?;
+            if start {
+                let start = CommandKind::Start {
+                    machine: machine(),
+                    env: None,
+                    image: None,
+                };
+                self.command("c_hog_start", start).await?;
+            }
+        }
+        self.command("c_hog_delete", CommandKind::Delete { machine: machine() })
+            .await?;
         Ok(())
     }
 
