@@ -43,7 +43,13 @@ measure() {
     zfs create -o encryption=aes-256-gcm -o keyformat=raw -o keylocation="file://$work/key" \
       -o mountpoint="$work/m/$n" $DATASET "$pool/m/$n"
   done
+  perf record -q -a -g -F 199 -o "$work/perf" -- true 2>/dev/null
+  perf record -q -a -F 199 -o "$work/perf" 2>/dev/null & perf=$!
   target/release/examples/disk_cost "$work/m" "$work/data" "$(basename "$loop")" "$machines" "$2"
+  kill -INT $perf; wait $perf || true
+  perf report -i "$work/perf" --stdio --sort comm,symbol --comms disk_cost,tokio-rt-worker 2>/dev/null | grep -v '^#' | grep . | head -40 | sed 's/^/disk_cost: P /'
+  perf report -i "$work/perf" --stdio --sort comm 2>/dev/null | grep -v '^#' | grep . | head -14 | sed 's/^/disk_cost: C /'
+  perf report -i "$work/perf" --stdio --sort symbol --comms z_wr_iss,z_wr_int,kworker 2>/dev/null | grep -v '^#' | grep . | head -14 | sed 's/^/disk_cost: Z /'
   for ((n = 0; n < machines; n++)); do zfs destroy -r -f "$pool/m/$n"; done
   sleep 2
   zfs destroy -r -f "$pool/srv"
