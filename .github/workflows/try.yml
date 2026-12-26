@@ -1,0 +1,27 @@
+name: try
+on:
+  push:
+    branches: ['tmp/since2']
+permissions:
+  contents: read
+jobs:
+  drive:
+    name: ${{ matrix.v }} ${{ matrix.n }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        n: [1, 2]
+        v: ['9597a04', f91aa3a, ccd40e7, 'd2fe6a631c7c']
+    steps:
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe nbd nbds_max=64; sudo modprobe zfs || true; sudo modprobe dm-delay
+          uname -r; nproc; [ "${{ matrix.v }}" != ccd40e7 ] || sudo dmesg -n 1
+      - run: PAIR=ll E2E_UPGRADE_SKIP_OLD=1 E2E_UPGRADE_WATCH=8 E2E_UPGRADE_FROM=${{ matrix.v }} E2E_UPGRADE_MACHINES=3 E2E_UPGRADE_BUSY=1 E2E_OPT_LEVEL=2 scripts/e2e-moves.sh
