@@ -38,6 +38,8 @@
 # (E2E_UPGRADE_STALL is 40 then). Needs ZFS and the dm-delay module.
 # E2E_OPT_LEVEL=2 builds everything optimised, for times like a real host's.
 # E2E_UPGRADE_ASLEEP=1 puts them to sleep for that first update and wakes them after it.
+# E2E_UPGRADE_WATCH=5 watches the machines' waits for their disks for so many minutes, then
+# for as many after the first update, and ends there: two builds compared on the same drives.
 # E2E_UPGRADE_SKIP_OLD=1 starts it as this tree's build and runs those five only.
 #
 # Docker named volumes keep the Linux target dir, cargo's registry and the pools' loop files
@@ -99,7 +101,7 @@ DOCKERFILE
     -e CARGO_PROFILE_DEV_DEBUG=line-tables-only -e CARGO_PROFILE_DEV_OPT_LEVEL="${E2E_OPT_LEVEL:-0}" \
     -e IMAGE="$IMAGE" -e GARCH="$garch" -e WITH_VM="$with_vm" -e WITH_ZFS="$with_zfs" \
     -e E2E_MOVES -e E2E_QUIET_MOVES -e E2E_RELEASED_WAKES -e E2E_RELEASED_ONLY -e E2E_RELEASED_RUN \
-    -e E2E_CPU -e E2E_GROW -e E2E_STARVE_AFTER -e E2E_UPGRADE_MACHINES -e E2E_UPGRADE_SKIP_OLD -e E2E_UPGRADE_ASLEEP -e E2E_UPGRADE_STALL -e E2E_UPGRADE_BROKEN -e E2E_UPGRADE_BUSY \
+    -e E2E_CPU -e E2E_GROW -e E2E_STARVE_AFTER -e E2E_UPGRADE_MACHINES -e E2E_UPGRADE_SKIP_OLD -e E2E_UPGRADE_ASLEEP -e E2E_UPGRADE_STALL -e E2E_UPGRADE_BROKEN -e E2E_UPGRADE_BUSY -e E2E_UPGRADE_WATCH \
     -w /src machined-e2e-moves bash scripts/e2e-moves.sh inside
   exit
 fi
@@ -148,6 +150,7 @@ if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then
   done
   E2E_UPGRADES+="00000000b002=/tmp/00000000b002.tar.gz"
   dmesg_from=$(dmesg | wc -l)
+  [[ -z ${E2E_UPGRADE_WATCH:-} ]] || echo 1000 > /sys/module/zfs/parameters/zfs_txg_history || true
 fi
 
 # As in e2e.sh: move everything out of the root cgroup so children get controllers.
@@ -365,6 +368,11 @@ wait -n "${pids[@]}" || status=$?
 if kill -0 "$cp_pid" 2>/dev/null; then
   echo "FAIL: a machined exited"
   status=1
+fi
+
+if [[ -n ${E2E_UPGRADE_WATCH:-} && $WITH_ZFS == yes ]]; then
+  echo "== the pool's writes (state, dirty, read, written, reads, writes, open, queued, waited, synced in ns)"
+  tail -n +2 /proc/spl/kstat/zfs/e2e-moves-a/txgs | awk '{ $2 = int(($2 - b) / 1e9); print }' || true
 fi
 
 if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then

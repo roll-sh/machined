@@ -891,7 +891,15 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
             disk.flowing(1, Duration::from_secs(60)).await?.as_millis()
         );
     }
+    // How a build does on these drives with nothing else going on: the one that's there, then the
+    // first update.
+    let watch = env_number("E2E_UPGRADE_WATCH", 0);
+    watched(&machines, fleet, watch).await?;
     for (n, bundle) in bundles.split(',').enumerate() {
+        if watch > 0 && n > 0 {
+            watched(&machines, fleet, watch).await?;
+            return Ok(());
+        }
         let before = fleet.hosts[0].facts.machined_version.clone();
         let crash = bundle == "crash";
         let (version, path) = match bundle.split_once('=') {
@@ -1034,6 +1042,53 @@ async fn upgrades(fleet: &mut Fleet, image: &str, bundles: &str) -> Result<(), S
     }
     for (machine, ..) in &machines {
         fleet.delete(machine).await?;
+    }
+    Ok(())
+}
+
+/// `minutes` of the writing machines as they are, a line for each machine and minute.
+async fn watched(
+    machines: &[(Placed, Stream, Stream)],
+    fleet: &Fleet,
+    minutes: usize,
+) -> Result<(), String> {
+    let version = fleet.hosts[0].facts.machined_version.clone();
+    let mut all = Vec::new();
+    let mut files = 0;
+    for minute in 1..=minutes {
+        let mut before = Vec::new();
+        for (machine, _, disk) in machines {
+            disk.mark();
+            before.push((writes(machine.addr, 0).await?, disk.0.lock().unwrap().lines));
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        for ((machine, _, disk), (wrote, beats)) in machines.iter().zip(before) {
+            let wrote = writes(machine.addr, 0).await? - wrote;
+            let s = disk.0.lock().unwrap();
+            let mut gaps = s.long_gaps.clone();
+            gaps.push(s.last_at.elapsed());
+            gaps.sort();
+            println!(
+                "e2e-moves: watch: {version} minute {minute}: {}: {wrote} files, {} beats, waits {:.1?}",
+                machine.id,
+                s.lines - beats,
+                gaps
+            );
+            files += wrote;
+            all.extend(gaps);
+        }
+    }
+    if minutes > 0 {
+        all.sort();
+        let at = |q: usize| all[(all.len() - 1) * q / 100];
+        println!(
+            "e2e-moves: watch: {version}: {files} files in {minutes} min; waits of 1 s and more: {}, \
+             half under {:.1?}, 90 % under {:.1?}, longest {:.1?}",
+            all.len(),
+            at(50),
+            at(90),
+            at(100)
+        );
     }
     Ok(())
 }
@@ -1383,6 +1438,8 @@ struct Stream(Arc<Mutex<StreamState>>);
 struct StreamState {
     last_at: Instant,
     max_gap: Duration,
+    /// Every gap of a second or more since the last mark.
+    long_gaps: Vec<Duration>,
     next: Option<u64>,
     lines: u64,
     broken: Option<String>,
@@ -1399,6 +1456,7 @@ impl Stream {
         let state = Arc::new(Mutex::new(StreamState {
             last_at: Instant::now(),
             max_gap: Duration::ZERO,
+            long_gaps: Vec::new(),
             next: None,
             lines: 0,
             broken: None,
@@ -1413,6 +1471,9 @@ impl Stream {
                         let now = Instant::now();
                         let gap = now - s.last_at;
                         s.max_gap = s.max_gap.max(gap);
+                        if gap >= Duration::from_secs(1) {
+                            s.long_gaps.push(gap);
+                        }
                         s.last_at = now;
                         s.lines += 1;
                         let Ok(n) = line.trim().parse::<u64>() else {
@@ -1451,7 +1512,9 @@ impl Stream {
 
     /// Starts a move's window: the longest gap is measured from here.
     fn mark(&self) {
-        self.0.lock().unwrap().max_gap = Duration::ZERO;
+        let mut s = self.0.lock().unwrap();
+        s.max_gap = Duration::ZERO;
+        s.long_gaps.clear();
     }
 
     /// After a move: the stream must flow again; the longest gap the client saw in the move.
