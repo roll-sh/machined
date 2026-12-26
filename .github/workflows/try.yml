@@ -1,0 +1,46 @@
+name: try
+on:
+  push:
+    branches: ['tmp/lz4']
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          docker run --rm -v "$PWD":/src:ro -v /tmp/target:/target -e CARGO_TARGET_DIR=/target -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_PROFILE_DEV_DEBUG=0 -w /src rust:1.99-bookworm bash -c '
+            set -e
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake protobuf-compiler e2fsprogs >/dev/null
+            rustup component add clippy >/dev/null 2>&1
+            cargo clippy --locked --workspace --all-targets -- -D warnings
+            cargo test --locked --workspace --no-fail-fast'
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo swapoff -a; sudo fallocate -l 8G /swap2; sudo chmod 600 /swap2; sudo mkswap /swap2; sudo swapon /swap2; free -m
+      - run: scripts/e2e.sh
+  update:
+    name: update ${{ matrix.run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        run: ['X=1', E2E_UPGRADE_ASLEEP=1, E2E_UPGRADE_BROKEN=1, E2E_UPGRADE_BUSY=1]
+    steps:
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe nbd nbds_max=64; sudo modprobe zfs || true; sudo modprobe dm-delay
+      - run: E2E_UPGRADE_FROM=5f58cd3ffeb5 E2E_UPGRADE_MACHINES=3 ${{ matrix.run }} E2E_OPT_LEVEL=2 scripts/e2e-moves.sh
