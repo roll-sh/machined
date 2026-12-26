@@ -3,14 +3,17 @@
 //! on, starts machined again, and when that doesn't help, the server. It also sends the server's
 //! own log to the control plane, so a server that hung can be understood afterwards.
 //!
-//! It must work while nothing else does. So it reads only `/run`, `/proc` and the root disk
-//! (never the pool machines' disks are on), asks machined nothing, keeps its memory locked, and
-//! sends logs from a thread of its own that may get stuck alone.
+//! It must work while nothing else does, the server's own drive included. So what decides reads
+//! only `/run` and `/proc`, asks machined nothing, and keeps its memory locked. Whatever needs a
+//! drive (its log, what it did, the journal it sends) is a thread's of its own, which may get
+//! stuck alone; what it saw goes to the control plane from memory.
 //!
 //! What it never does: act on machined stopped by an operator, or on one that still serves its
-//! machines' disks, whatever else of it stands still (that's written down: their machines work,
-//! and starting it again would stop them), or start the server again soon after it started, or
-//! twice within an hour.
+//! machines' disks while the drives take writes, whatever else of it stands still (that's written
+//! down: their machines work, and starting it again would stop them), or start the server again
+//! soon after it started, or twice within an hour. Drives that take no writes serve no machine,
+//! whatever machined says: on 26 December 2026 a server stood like that for 17 minutes, with a
+//! guard that waited for the same drive.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -37,6 +40,11 @@ const RESTART_AFTER: u64 = 30_000;
 const REBOOT_AFTER: u64 = 5 * 60_000;
 /// One start of machined counts for this long.
 const RESTART_COUNTS: u64 = 30 * 60_000;
+/// The server's own drive took no write for this long: nothing on it goes on, and a machined
+/// started again couldn't either.
+const DRIVE_DEAD: u64 = 3 * 60_000;
+/// The pool took none for this long: no machine's disk works, whatever machined still serves.
+const POOL_DEAD: u64 = 3 * 60_000;
 /// Never this soon after a boot, nor twice within this long.
 const REBOOT_UPTIME: u64 = 20 * 60_000;
 const REBOOT_EVERY: u64 = 60 * 60_000;
@@ -58,6 +66,8 @@ pub struct Look {
     /// systemd has it running (not stopped by an operator, nor between two starts).
     pub active: bool,
     pub reading: Option<Reading>,
+    /// Since the server's own drive last took a write; `None` before the first try.
+    pub drive: Option<u64>,
     /// Since when it has stood still, as earlier looks saw it.
     pub still_since: Option<u64>,
     pub did: Did,
@@ -100,14 +110,34 @@ pub fn still(look: &Look) -> Option<&'static str> {
     }
 }
 
-/// Whether machined serves its machines' disks, as far as its pulse says.
+/// Whether machined serves its machines' disks, as far as its pulse says. Its I/O going round
+/// means nothing once the pool under it takes no writes.
 fn serves(look: &Look) -> bool {
     look.reading.is_some_and(|r| {
-        look.uptime.saturating_sub(r.at_ms) <= PULSE_STILL && r.io.is_some_and(|ms| ms <= IO_STILL)
+        look.uptime.saturating_sub(r.at_ms) <= PULSE_STILL
+            && r.io.is_some_and(|ms| ms <= IO_STILL)
+            && r.disk.is_none_or(|ms| ms <= POOL_DEAD)
     })
 }
 
+/// Whether the server may be started again now: not soon after a boot, nor twice within an hour.
+fn may_reboot(look: &Look) -> bool {
+    let since = look
+        .did
+        .rebooted
+        .map_or(u64::MAX, |at| look.now.saturating_sub(at));
+    look.uptime > REBOOT_UPTIME && since > REBOOT_EVERY
+}
+
 pub fn judge(look: &Look) -> Verdict {
+    if look.drive.is_some_and(|ms| ms > DRIVE_DEAD) {
+        let why = "the server's own drive takes no writes";
+        return if may_reboot(look) {
+            Verdict::Reboot(why)
+        } else {
+            Verdict::Still(why)
+        };
+    }
     let Some(why) = still(look) else {
         return Verdict::Moves;
     };
@@ -123,10 +153,7 @@ pub fn judge(look: &Look) -> Verdict {
         if for_ms >= RESTART_AFTER {
             return Verdict::Restart(why);
         }
-    } else if for_ms.min(ago(look.did.restarted)) >= REBOOT_AFTER
-        && look.uptime > REBOOT_UPTIME
-        && ago(look.did.rebooted) > REBOOT_EVERY
-    {
+    } else if for_ms.min(ago(look.did.restarted)) >= REBOOT_AFTER && may_reboot(look) {
         return Verdict::Reboot(why);
     }
     Verdict::Still(why)
@@ -150,14 +177,18 @@ pub const UNIT: &str = include_str!("../../../deploy/machined-guard.service");
 pub const UNIT_NAME: &str = "machined-guard.service";
 
 #[cfg(target_os = "linux")]
-pub use linux::{ensure, run};
+pub use linux::{Log, ensure, run};
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::io::{BufRead, Write};
-    use std::os::unix::fs::MetadataExt;
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
     use std::process::Stdio;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::{self, SyncSender};
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
@@ -171,6 +202,15 @@ mod linux {
     const EVIDENCE_LINES: usize = 600;
     const BATCH_LINES: usize = machined_proto::MAX_LOG_LINES;
     const SHIP_EVERY: Duration = Duration::from_secs(10);
+    /// How long the guard waits for anything a stuck drive could hold up.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    /// How long it waits for what it saw to reach the control plane, before it starts the server
+    /// again.
+    const LAST_WORDS: Duration = Duration::from_secs(20);
+    /// How often it asks the server's own drive for a write.
+    const DRIVE_EVERY: Duration = Duration::from_secs(5);
+    /// Lines of the guard's log that may wait for the journal; past it they're dropped.
+    const WAITING_LINES: usize = 2048;
 
     fn now_ms() -> u64 {
         SystemTime::now()
@@ -208,6 +248,67 @@ mod linux {
         Ok(())
     }
 
+    /// What `f` answers within [`PATIENCE`]: it may never, on a drive that's stuck.
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("guard-tries".into())
+            .spawn(move || tx.send(f()))
+            .ok()?;
+        rx.recv_timeout(PATIENCE).ok()
+    }
+
+    /// The guard's log, which never waits for who reads it: a journal on a stuck drive takes no
+    /// more lines, and the guard must go on. Lines past [`WAITING_LINES`] are dropped.
+    #[derive(Clone)]
+    pub struct Log(SyncSender<Vec<u8>>);
+
+    impl Log {
+        pub fn to_stderr() -> std::io::Result<Log> {
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(WAITING_LINES);
+            std::thread::Builder::new()
+                .name("guard-says".into())
+                .spawn(move || {
+                    for line in rx {
+                        let _ = std::io::stderr().write_all(&line);
+                    }
+                })?;
+            Ok(Log(tx))
+        }
+    }
+
+    impl Write for Log {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.try_send(line.to_vec());
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Writes and syncs a small file in the guard's directory, over and over, from a thread of
+    /// its own; answers when it last did, on the clock that starts at boot.
+    fn drive_beat(dir: &Path) -> std::io::Result<Arc<AtomicU64>> {
+        let last = Arc::new(AtomicU64::new(uptime_ms()));
+        let (beat, probe) = (last.clone(), dir.join("probe"));
+        std::thread::Builder::new()
+            .name("guard-drive".into())
+            .spawn(move || {
+                loop {
+                    // Full isn't stuck: an error is an answer too.
+                    let _ = std::fs::File::create(&probe).and_then(|mut f| {
+                        f.write_all(b"1")?;
+                        f.sync_all()
+                    });
+                    beat.store(uptime_ms(), Ordering::Relaxed);
+                    std::thread::sleep(DRIVE_EVERY);
+                }
+            })?;
+        Ok(last)
+    }
+
     pub fn run(opts: Options) -> anyhow::Result<()> {
         std::fs::create_dir_all(&opts.dir)?;
         // Its pages stay in memory: what it's for is a server that can't read them back.
@@ -226,10 +327,12 @@ mod linux {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let logs = Logs::new(&opts);
+        let mail = Arc::new(Mail::new(&opts)?);
+        let logs = Logs::new(&opts, mail.clone());
         std::thread::Builder::new()
             .name("guard-logs".into())
             .spawn(move || logs.ship())?;
+        let drive = drive_beat(&opts.dir)?;
         let own = binary();
         info!(
             version = crate::VERSION,
@@ -240,7 +343,7 @@ mod linux {
         loop {
             std::thread::sleep(opts.every);
             // Another machined was put in place: this ends, and systemd starts that one's guard.
-            if still_since.is_none() && binary() != own {
+            if still_since.is_none() && within(binary).is_some_and(|now| now != own) {
                 info!("a new machined is in place: starting its guard");
                 return Ok(());
             }
@@ -252,13 +355,20 @@ mod linux {
                 uptime: uptime_ms(),
                 active: reading.is_some_and(|r| is_machined(r.pid)),
                 reading,
+                drive: Some(uptime_ms().saturating_sub(drive.load(Ordering::Relaxed))),
                 still_since,
                 did,
             };
+            // On a stuck drive it isn't kept: then only [`REBOOT_UPTIME`] holds the next one back.
             let save = |did: &Did| {
-                let bytes = serde_json::to_vec(did).unwrap_or_default();
-                if let Err(e) = crate::files::write_private(&did_file, &bytes) {
-                    warn!(error = %e, "noting what the guard did");
+                let (file, bytes) = (
+                    did_file.clone(),
+                    serde_json::to_vec(did).unwrap_or_default(),
+                );
+                match within(move || crate::files::write_private(&file, &bytes)) {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => warn!(error = %e, "noting what the guard did"),
+                    None => warn!("the drive doesn't take what the guard did"),
                 }
             };
             match judge(&look) {
@@ -270,8 +380,8 @@ mod linux {
                 Verdict::Still(why) => {
                     if still_since.is_none() {
                         still_since = Some(look.now);
-                        error!(?reading, "{why}");
-                        evidence(reading.map(|r| r.pid));
+                        error!(?reading, drive_ms = ?look.drive, "{why}");
+                        let _ = tell(&mail, why, reading.map(|r| r.pid));
                     }
                 }
                 Verdict::Restart(why) => {
@@ -285,19 +395,23 @@ mod linux {
                     unsafe { libc::kill(r.pid as i32, libc::SIGKILL) };
                 }
                 Verdict::Reboot(why) if opts.reboot => {
-                    error!(
-                        "{why}, also after machined was started again: starting the server again"
-                    );
+                    error!(drive_ms = ?look.drive, restarted = ?did.restarted, "{why}: starting the server again");
                     did.rebooted = Some(look.now);
                     save(&did);
-                    evidence(reading.map(|r| r.pid));
-                    // What was just written reaches the root disk's journal.
-                    std::thread::sleep(Duration::from_secs(5));
-                    let _ = std::fs::write("/proc/sysrq-trigger", "s");
-                    std::thread::sleep(Duration::from_secs(5));
+                    let told = tell(&mail, why, reading.map(|r| r.pid));
+                    let _ = told.recv_timeout(LAST_WORDS);
+                    // What was written reaches the drives, if they still take anything.
+                    within(|| std::fs::write("/proc/sysrq-trigger", "s"));
+                    std::thread::sleep(PATIENCE);
                     let _ = std::fs::write("/proc/sysrq-trigger", "b");
                 }
-                Verdict::Reboot(why) => warn!("{why}: would start the server again"),
+                Verdict::Reboot(why) => {
+                    if still_since.is_none() {
+                        still_since = Some(look.now);
+                        let _ = tell(&mail, why, reading.map(|r| r.pid));
+                    }
+                    warn!("{why}: would start the server again");
+                }
             }
         }
     }
@@ -314,22 +428,153 @@ mod linux {
             .is_ok_and(|name| name.trim() == "machined")
     }
 
-    /// Writes down what everything waits on, to the journal (which is on the root disk).
-    fn evidence(pid: Option<u32>) {
-        // The kernel's own list of blocked tasks, in its log.
-        let _ = std::fs::write("/proc/sysrq-trigger", "w");
+    /// Writes down what everything waits on: to the journal, and to the control plane straight
+    /// from memory, since the journal may be on the drive that's stuck. From a thread of its own;
+    /// the answer comes once it was sent.
+    fn tell(mail: &Arc<Mail>, why: &'static str, pid: Option<u32>) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mail = mail.clone();
+        let spawned = std::thread::Builder::new()
+            .name("guard-tells".into())
+            .spawn(move || {
+                let mut lines = evidence(pid);
+                lines.insert(0, why.to_string());
+                for l in &lines {
+                    info!("evidence {l}");
+                }
+                let at_ms = now_ms();
+                let line = |text: &String| HostLogLine {
+                    at_ms,
+                    from: "guard".into(),
+                    priority: 3,
+                    text: machined_proto::bounded_text(text, machined_proto::MAX_LOG_TEXT),
+                };
+                for batch in lines.chunks(BATCH_LINES) {
+                    let lines = batch.iter().map(line).collect();
+                    if let Err(e) = mail.post(&HostLogs { lines }) {
+                        warn!(error = %format!("{e:#}"), "sending what the guard saw");
+                    }
+                }
+                let _ = tx.send(());
+            });
+        if let Err(e) = spawned {
+            warn!(error = %e, "writing down what everything waits on");
+        }
+        rx
+    }
+
+    /// Every thread the kernel lists as waiting for a drive or a lock (state `D`), those that
+    /// wait at the same place together.
+    fn blocked() -> Vec<String> {
+        let dirs = |path: &Path| {
+            std::fs::read_dir(path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_name().as_encoded_bytes()[0].is_ascii_digit())
+        };
+        let mut at: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+        for process in dirs(Path::new("/proc")) {
+            for task in dirs(&process.path().join("task")) {
+                let read =
+                    |f: &str| std::fs::read_to_string(task.path().join(f)).unwrap_or_default();
+                let stat = read("stat");
+                if !stat
+                    .rsplit(')')
+                    .next()
+                    .is_some_and(|s| s.trim().starts_with('D'))
+                {
+                    continue;
+                }
+                let place = stack(&read("stack"));
+                let (many, who) = at.entry(place).or_default();
+                *many += 1;
+                let name = read("comm").trim().to_string();
+                if who.len() < 8 && !who.contains(&name) {
+                    who.push(name);
+                }
+            }
+        }
+        let mut out: Vec<_> = at.into_iter().collect();
+        out.sort_by_key(|(_, (many, _))| std::cmp::Reverse(*many));
+        out.into_iter()
+            .take(EVIDENCE_LINES / 4)
+            .map(|(place, (many, who))| format!("{many} blocked ({}): {place}", who.join(", ")))
+            .collect()
+    }
+
+    fn stack(raw: &str) -> String {
+        let frames = raw.lines().take(14);
+        let frames = frames.map(|l| {
+            l.trim_start_matches("[<0>] ")
+                .split('+')
+                .next()
+                .unwrap_or(l)
+        });
+        frames.collect::<Vec<_>>().join(" < ")
+    }
+
+    /// The kernel's newest messages, read from its memory.
+    fn kernel_says(most: usize) -> Vec<String> {
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/kmsg");
+        let Ok(mut kmsg) = opened else {
+            return Vec::new();
+        };
+        let mut out = std::collections::VecDeque::new();
+        let mut one = [0u8; 8192];
+        // One message a read; the end is an error (EAGAIN), and so is one overwritten meanwhile
+        // (EPIPE), after which it goes on.
+        for _ in 0..1_000_000 {
+            match kmsg.read(&mut one) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&one[..n]).into_owned();
+                    let line = text.lines().next().unwrap_or_default();
+                    if out.len() == most {
+                        out.pop_front();
+                    }
+                    out.push_back(format!("kernel {line}"));
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EPIPE) => {}
+                Err(_) => break,
+            }
+        }
+        out.into()
+    }
+
+    /// What everything waits on, from the kernel's memory only.
+    fn evidence(pid: Option<u32>) -> Vec<String> {
         let mut lines = Vec::new();
+        let mut of = |file: &str, wanted: &dyn Fn(&str) -> bool| {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            let kept = text.lines().filter(|l| wanted(l));
+            lines.extend(kept.map(|l| format!("{file}: {}", l.trim())));
+        };
         for file in [
             "/proc/loadavg",
             "/proc/pressure/cpu",
             "/proc/pressure/memory",
             "/proc/pressure/io",
             "/proc/meminfo",
+            "/proc/swaps",
+            "/proc/mdstat",
         ] {
-            for l in std::fs::read_to_string(file).unwrap_or_default().lines() {
-                lines.push(format!("{file}: {l}"));
-            }
+            of(file, &|_| true);
         }
+        // How many requests each drive has and doesn't answer (the ninth number after its name),
+        // twice: whether the drives stand still, or what's above them.
+        let drive = |l: &str| {
+            let name = l.split_whitespace().nth(2).unwrap_or_default();
+            ["nvme", "md", "dm-", "loop", "sd", "vd"]
+                .iter()
+                .any(|p| name.starts_with(p))
+        };
+        of("/proc/diskstats", &drive);
+        std::thread::sleep(Duration::from_secs(1));
+        of("/proc/diskstats", &drive);
         // What the pool was doing: its last transaction groups.
         for pool in std::fs::read_dir("/proc/spl/kstat/zfs")
             .into_iter()
@@ -342,6 +587,7 @@ mod linux {
                 lines.push(format!("{} txgs: {l}", pool.file_name().to_string_lossy()));
             }
         }
+        lines.extend(blocked());
         for task in pid
             .and_then(|pid| std::fs::read_dir(format!("/proc/{pid}/task")).ok())
             .into_iter()
@@ -357,31 +603,33 @@ mod linux {
             let stat = read("stat");
             let state = stat.rsplit(')').next().unwrap_or("").trim();
             let state = state.chars().next().unwrap_or('?');
-            let stack: Vec<String> = read("stack")
-                .lines()
-                .take(12)
-                .map(|l| l.trim_start_matches("[<0>] ").to_string())
-                .collect();
             lines.push(format!(
                 "thread {} {} {state} {}: {}",
                 task.file_name().to_string_lossy(),
                 read("comm"),
                 read("wchan"),
-                stack.join(" < ")
+                stack(&read("stack"))
             ));
         }
-        let mut err = std::io::stderr().lock();
-        for l in lines.iter().take(EVIDENCE_LINES) {
-            let _ = writeln!(err, "evidence {l}");
-        }
+        lines.truncate(EVIDENCE_LINES);
+        lines.extend(kernel_says(EVIDENCE_LINES / 2));
+        lines
     }
 
     /// Sends the journal to the control plane: machined's lines, the guard's and the kernel's,
     /// from where it left off, a boot that hung included.
     struct Logs {
+        mail: Arc<Mail>,
+        cursor_file: PathBuf,
+    }
+
+    /// Sends lines to the control plane. What it needs stays in memory once it was read, for a
+    /// drive that answers nothing any more.
+    struct Mail {
         control_plane: String,
         host_file: PathBuf,
-        cursor_file: PathBuf,
+        client: reqwest::Client,
+        token: Mutex<Option<String>>,
     }
 
     /// One line of `journalctl -o json`. Everything is a string, or bytes when it isn't text.
@@ -429,10 +677,9 @@ mod linux {
     }
 
     impl Logs {
-        fn new(opts: &Options) -> Logs {
+        fn new(opts: &Options, mail: Arc<Mail>) -> Logs {
             Logs {
-                control_plane: opts.control_plane.clone(),
-                host_file: opts.host_file.clone(),
+                mail,
                 cursor_file: opts.dir.join("cursor"),
             }
         }
@@ -490,26 +737,56 @@ mod linux {
             let _ = child.wait();
             let Some(last) = last else { return Ok(0) };
             let sent = lines.len();
-            self.post(HostLogs { lines })?;
+            self.mail.post(&HostLogs { lines })?;
             crate::files::write_private(&self.cursor_file, last.as_bytes())?;
             Ok(sent)
         }
+    }
 
-        fn post(&self, logs: HostLogs) -> anyhow::Result<()> {
-            let host: machined_proto::EnrollResponse =
-                serde_json::from_slice(&std::fs::read(&self.host_file)?)?;
+    impl Mail {
+        fn new(opts: &Options) -> anyhow::Result<Mail> {
+            Ok(Mail {
+                control_plane: opts.control_plane.clone(),
+                host_file: opts.host_file.clone(),
+                client: reqwest::Client::builder()
+                    .timeout(Duration::from_secs(30))
+                    // Each post has a runtime of its own: no connection outlives one.
+                    .pool_max_idle_per_host(0)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?,
+                token: Mutex::default(),
+            })
+        }
+
+        /// The host's token: as its file says now, else as it last did.
+        fn token(&self) -> anyhow::Result<String> {
+            let file = self.host_file.clone();
+            let read = within(move || -> anyhow::Result<String> {
+                let host: machined_proto::EnrollResponse =
+                    serde_json::from_slice(&std::fs::read(&file)?)?;
+                Ok(host.host_token)
+            });
+            let mut kept = self.token.lock().unwrap_or_else(|e| e.into_inner());
+            match read {
+                Some(Ok(token)) => *kept = Some(token),
+                Some(Err(e)) if kept.is_none() => return Err(e),
+                _ => {}
+            }
+            kept.clone().context("the host's token can't be read")
+        }
+
+        fn post(&self, logs: &HostLogs) -> anyhow::Result<()> {
             let url = crate::enroll::base_url(&self.control_plane)?.join(HOST_LOGS_PATH)?;
+            let token = self.token()?;
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
             rt.block_on(async {
-                let response = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(30))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()?
+                let response = self
+                    .client
                     .post(url)
-                    .bearer_auth(&host.host_token)
-                    .json(&logs)
+                    .bearer_auth(&token)
+                    .json(logs)
                     .send()
                     .await
                     .map_err(|e| e.without_url())?;
@@ -547,6 +824,7 @@ mod tests {
                 disk: Some(4_000),
                 leaving: None,
             }),
+            drive: Some(4_000),
             still_since: None,
             did: Did::default(),
         }
@@ -606,7 +884,6 @@ mod tests {
         for mut look in [
             with(|_, r| r.main = Some(30 * MIN)),
             with(|_, r| r.usage = Some(30 * MIN)),
-            with(|_, r| r.disk = Some(30 * MIN)),
             with(|_, r| (r.up_ms, r.main) = (60 * MIN, None)),
         ] {
             look.still_since = Some(look.now - 30 * MIN);
@@ -614,6 +891,41 @@ mod tests {
             look.did.restarted = Some(look.now - 10 * MIN);
             assert!(matches!(judge(&look), Verdict::Still(_)), "{look:?}");
         }
+    }
+
+    #[test]
+    fn drives_that_take_no_writes_count_whatever_machined_says_it_serves() {
+        // The pool: machined first, then the server.
+        let mut pool = with(|l, r| {
+            r.disk = Some(4 * MIN);
+            l.still_since = Some(l.now - 2 * MIN);
+        });
+        assert!(matches!(judge(&pool), Verdict::Restart(_)));
+        pool.still_since = Some(pool.now - 8 * MIN);
+        pool.did.restarted = Some(pool.now - 6 * MIN);
+        assert!(matches!(judge(&pool), Verdict::Reboot(_)));
+
+        // The server's own drive: nothing on it goes on, so the server at once, even when
+        // machined seems fine or its pulse can't be read.
+        let own = with(|l, _| l.drive = Some(4 * MIN));
+        assert!(matches!(judge(&own), Verdict::Reboot(_)));
+        let blind = Look {
+            reading: None,
+            active: false,
+            ..own
+        };
+        assert!(matches!(judge(&blind), Verdict::Reboot(_)));
+        // Slow isn't stuck; nor on a server that just started, nor twice within the hour.
+        let slow = with(|l, _| l.drive = Some(2 * MIN));
+        assert_eq!(judge(&slow), Verdict::Moves);
+        let young = Look {
+            uptime: 10 * MIN,
+            ..blind
+        };
+        assert!(matches!(judge(&young), Verdict::Still(_)));
+        let mut again = own;
+        again.did.rebooted = Some(again.now - 30 * MIN);
+        assert!(matches!(judge(&again), Verdict::Still(_)));
     }
 
     #[test]
