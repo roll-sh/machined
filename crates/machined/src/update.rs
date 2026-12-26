@@ -300,9 +300,13 @@ async fn says(paths: &Paths, version: &str) -> Result<(), Error> {
         Err(_) => return Err("the new machined --version didn't answer in time".into()),
     };
     if !out.status.success() {
+        // Its last line is why (`main`'s error).
+        let said = String::from_utf8_lossy(&out.stderr);
+        let why = said.trim_end().lines().last().unwrap_or_default();
         return Err(format!(
-            "the new machined --version exited with {}",
-            out.status
+            "the new machined --version exited with {}: {}",
+            out.status,
+            machined_proto::bounded_text(why, 300)
         ));
     }
     let said = String::from_utf8_lossy(&out.stdout);

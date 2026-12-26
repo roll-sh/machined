@@ -8,6 +8,7 @@
 //! All of it is the new build's, so an update is as good as the build it brings, not as the one
 //! it replaces.
 
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::parent_id;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -47,9 +48,13 @@ pub fn if_staged() -> Result<(), Error> {
     if std::fs::read_link(format!("/proc/{old}/exe")).ok().as_ref() != Some(&binary) {
         return Ok(());
     }
+    // Where it staged them: where it was told to look.
     let paths = update::Paths {
         binary,
-        ..update::Paths::default()
+        init: std::fs::read(format!("/proc/{old}/cmdline"))
+            .ok()
+            .and_then(|c| vm_init(&c))
+            .unwrap_or_else(|| update::Paths::default().init),
     };
     let service = std::fs::read_to_string(format!("/proc/{old}/cgroup"))
         .ok()
@@ -66,6 +71,8 @@ pub fn if_staged() -> Result<(), Error> {
         Ok(disks) => disks,
         Err(e) => {
             let _ = nbd::restore_all();
+            // The one it was to replace may be a build that says only that this failed.
+            kernel_log(format!("the new version doesn't take over: {e}"));
             return Err(e);
         }
     };
@@ -210,6 +217,21 @@ fn systemctl(args: &[&str]) -> Result<(), Error> {
     Ok(())
 }
 
+/// The `--vm-init` of a machined's command line (`/proc/<pid>/cmdline`). A relative one is ours
+/// too: we run where the machined that started us does.
+fn vm_init(cmdline: &[u8]) -> Option<PathBuf> {
+    let mut args = cmdline.split(|b| *b == 0);
+    while let Some(arg) = args.next() {
+        let path = match arg.strip_prefix(b"--vm-init") {
+            Some([]) => args.next()?,
+            Some([b'=', path @ ..]) => path,
+            _ => continue,
+        };
+        return Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
+    }
+    None
+}
+
 /// The systemd service whose cgroup (`/proc/<pid>/cgroup`) this is.
 fn service(cgroup: &str) -> Option<&str> {
     let name = cgroup.lines().last()?.rsplit('/').next()?;
@@ -228,6 +250,15 @@ mod tests {
         );
         assert_eq!(service("0::/e2e-a-daemon\n"), None);
         assert_eq!(service(""), None);
+    }
+
+    #[test]
+    fn the_init_is_staged_where_the_old_machined_was_told() {
+        let of = |c: &str| vm_init(c.replace(' ', "\0").as_bytes());
+        let there = Some(PathBuf::from("/opt/init"));
+        assert_eq!(of("machined run --vm-init /opt/init --vm "), there);
+        assert_eq!(of("machined run --vm-init=/opt/init "), there);
+        assert_eq!(of("machined run --vm "), None);
     }
 
     #[test]

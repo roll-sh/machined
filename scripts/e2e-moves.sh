@@ -332,6 +332,8 @@ if [[ -n ${E2E_UPGRADE_FROM:-} ]]; then
     echo "FAIL: a disk failed"
     status=1
   fi
+  # What a new build said that didn't take over, or was taken back.
+  dmesg | tail -n "+$((dmesg_from + 1))" | grep -F "machined: " || true
   # Answers the kernel couldn't match to a request: it drops the connection, and what was in
   # flight waits out its deadline (nbd.rs, KERNEL_SNDBUF).
   lost=$(dmesg | tail -n "+$((dmesg_from + 1))" | grep -cE "block nbd[0-9]+: (Double|Unexpected|Suspicious) reply|Connection timed out" || true)
