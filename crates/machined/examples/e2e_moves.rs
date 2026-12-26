@@ -1615,10 +1615,13 @@ impl Objects {
         Ok(())
     }
 
-    fn get(&self, key: &str) -> Option<Vec<u8>> {
+    fn path(&self, key: &str) -> Option<std::path::PathBuf> {
         // Only a key it was given: never a path of a caller's.
-        self.keys.get(key)?;
-        std::fs::read(self.dir.join(key)).ok()
+        self.keys.get(key).map(|key| self.dir.join(key))
+    }
+
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.path(key)?).ok()
     }
 
     fn contains_key(&self, key: &str) -> bool {
@@ -2351,27 +2354,40 @@ async fn get_object(
     Path(key): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let Some(body) = app.shared.objects.lock().unwrap().get(&key) else {
+    use std::os::unix::fs::FileExt;
+    let path = app.shared.objects.lock().unwrap().path(&key);
+    let Some((file, len)) = path.and_then(|path| {
+        let file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        Some((file, len))
+    }) else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    // Only what's asked for: a pack holds up to 200 MB, and is asked for a chunk at a time.
+    let part = |status: StatusCode, start: u64, end: u64| {
+        let mut body = vec![0u8; (end - start) as usize];
+        match file.read_exact_at(&mut body, start) {
+            Ok(()) => (status, body).into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
     };
     let Some(range) = headers
         .get("range")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("bytes="))
     else {
-        return (StatusCode::OK, body).into_response();
+        return part(StatusCode::OK, 0, len);
     };
-    let len = body.len();
     let (start, end) = match range.split_once('-') {
-        Some(("", n)) => match n.parse::<usize>() {
+        Some(("", n)) => match n.parse::<u64>() {
             Ok(n) => (len.saturating_sub(n), len),
             Err(_) => return StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
         },
-        Some((a, b)) => match (a.parse::<usize>(), b.parse::<usize>()) {
-            (Ok(a), Ok(b)) if a <= b && a < len => (a, (b + 1).min(len)),
+        Some((a, b)) => match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(a), Ok(b)) if a <= b && a < len => (a, b.saturating_add(1).min(len)),
             _ => return StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
         },
         None => return StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
     };
-    (StatusCode::PARTIAL_CONTENT, body[start..end].to_vec()).into_response()
+    part(StatusCode::PARTIAL_CONTENT, start, end)
 }
