@@ -11,8 +11,9 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      max-parallel: 9
       matrix:
-        n: [1, 2, 3]
+        n: [1, 2]
         v: [live, new, blocks128, zstd, often, notkept, synced]
     steps:
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
