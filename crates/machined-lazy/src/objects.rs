@@ -364,6 +364,8 @@ pub struct Memory {
     pub fail_puts: std::sync::atomic::AtomicBool,
     /// Fail this many gets, then answer (an outage that ends), for tests.
     pub fail_gets: AtomicU64,
+    /// Never answer this machine's gets (a control plane that signs none for it), for tests.
+    pub unanswered: Mutex<Option<String>>,
 }
 
 impl Memory {
@@ -426,12 +428,21 @@ impl Memory {
 impl Objects for Memory {
     fn get<'a>(
         &'a self,
-        _: &'a str,
+        machine: &'a str,
         pack: PackId,
         offset: u64,
         len: u64,
     ) -> BoxFuture<'a, Result<Bytes>> {
         Box::pin(async move {
+            let unanswered = self
+                .unanswered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                == Some(machine);
+            if unanswered {
+                std::future::pending::<()>().await;
+            }
             let object = self.object(pack).ok_or_else(|| {
                 Error::Missing(format!("pack {} isn't in object storage", pack.hex()))
             })?;

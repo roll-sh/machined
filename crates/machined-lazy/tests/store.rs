@@ -877,3 +877,62 @@ async fn a_volume_grows_in_use_whatever_its_write_back_is_doing() {
     .unwrap();
     good(&e, "elsewhere").await;
 }
+
+#[tokio::test]
+async fn a_machine_let_go_of_never_stands_in_front_of_anothers_wake() {
+    let bucket = Arc::new(Memory::new());
+    let a = host(&bucket, "a");
+    let k = key(7);
+    // More packs than the background lane has places: a range each.
+    let gone = a.create("m_gone", "d_one", &k).await;
+    let mut gone_at = None;
+    for i in 0..12u64 {
+        let v = gone.volume("home").unwrap();
+        v.write(i * MIB, &pattern(100 + i, CHUNK as usize))
+            .await
+            .unwrap();
+        gone_at = Some(a.write_back(&gone).await);
+    }
+    let other = a.create("m_other", "d_two", &key(8)).await;
+    let data = pattern(200, 2 * MIB as usize);
+    other.volume("home").unwrap().write(0, &data).await.unwrap();
+    let other_at = a.write_back(&other).await;
+
+    // On a new host, the first machine's whole disk is on its way when it's released: the
+    // control plane answers nothing more about it.
+    let b = host(&bucket, "b");
+    let adopt = async |id: &str, domain: &str, k: Arc<DomainKey>, at| {
+        let dir = b.machine_dir(id);
+        Disks::adopt(b.store.clone(), id, 2, domain, k, &dir, at)
+            .await
+            .unwrap()
+    };
+    let gone = Arc::new(adopt("m_gone", "d_one", k, gone_at.unwrap()).await);
+    *bucket.unanswered.lock().unwrap() = Some("m_gone".into());
+    let leftover = tokio::spawn({
+        let gone = gone.clone();
+        async move { gone.prefetch(&["home"]).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!leftover.is_finished(), "it fills the background lane");
+
+    // Another machine wakes all the same: its index has a lane of its own.
+    let soon = std::time::Duration::from_secs(5);
+    let other = tokio::time::timeout(soon, adopt("m_other", "d_two", key(8), other_at))
+        .await
+        .expect("a wake never waits for another machine's prefetching");
+    // And its own prefetching goes on once the first is let go of.
+    gone.let_go(true);
+    let dropped = tokio::time::timeout(soon, leftover).await.unwrap().unwrap();
+    assert_eq!(dropped.blobs, 0);
+    let got = tokio::time::timeout(soon, other.prefetch(&["home"]))
+        .await
+        .expect("the places the first one held are free");
+    assert_eq!((got.blobs, got.failed), (32, 0));
+
+    // Taken back here, it fetches ahead again.
+    *bucket.unanswered.lock().unwrap() = None;
+    assert_eq!(gone.prefetch(&["home"]).await.blobs, 0, "still let go of");
+    gone.let_go(false);
+    assert_eq!(gone.prefetch(&["home"]).await.blobs, 12);
+}

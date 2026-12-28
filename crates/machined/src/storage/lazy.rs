@@ -211,6 +211,13 @@ impl<M: Mount> Lazy<M> {
         );
     }
 
+    /// Holds the machine's volumes no more. Whatever still fetches ahead for it stops.
+    fn let_go(&self, id: &str) {
+        if let Some(h) = self.held().remove(id) {
+            h.disks.let_go(true);
+        }
+    }
+
     fn require(&self, id: &str) -> Result<Arc<Disks>> {
         self.held()
             .get(id)
@@ -221,7 +228,7 @@ impl<M: Mount> Lazy<M> {
     /// Drops whatever the machine has here, and gives it an empty directory.
     async fn fresh_dir(&self, id: &str, key: &DiskKey) -> Result<PathBuf> {
         self.mount.detach(id).await?;
-        self.held().remove(id);
+        self.let_go(id);
         self.mount.remove_dir(id).await?;
         self.mount.open_dir(id, key).await
     }
@@ -520,7 +527,7 @@ impl<M: Mount> Storage for Lazy<M> {
                     "a volume stopped after a failed write: opening it again"
                 );
                 self.mount.abandon(id).await?;
-                self.held().remove(id);
+                self.let_go(id);
                 drop(disks);
                 disks = self.load(machine, key).await?;
             }
@@ -599,7 +606,7 @@ impl<M: Mount> Storage for Lazy<M> {
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.mount.detach(id).await?;
-            self.held().remove(id);
+            self.let_go(id);
             self.mount.remove_dir(id).await
         })
     }
@@ -611,6 +618,7 @@ impl<M: Mount> Storage for Lazy<M> {
     fn park<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let disks = self.require(id)?;
+            disks.let_go(true);
             self.store
                 .cache()
                 .keep(id, disks.domain(), disks.first_ids());
@@ -619,6 +627,9 @@ impl<M: Mount> Storage for Lazy<M> {
     }
 
     fn unpark(&self, id: &str) -> bool {
+        if let Some(disks) = self.disks(id) {
+            disks.let_go(false);
+        }
         self.store.cache().unkeep(id)
     }
 
@@ -652,7 +663,7 @@ impl<M: Mount> Storage for Lazy<M> {
         Box::pin(async move {
             self.store.cache().unkeep(id);
             self.mount.abandon(id).await?;
-            self.held().remove(id);
+            self.let_go(id);
             self.mount.remove_dir(id).await
         })
     }

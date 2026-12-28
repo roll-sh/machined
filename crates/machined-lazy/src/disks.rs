@@ -251,6 +251,7 @@ impl Disks {
             barrier: tokio::sync::RwLock::new(()),
             recorder: Recorder::default(),
             boot: store.boot.clone(),
+            gone: tokio::sync::watch::Sender::new(false),
         }))
     }
 
@@ -576,10 +577,15 @@ impl Disks {
     /// (in the order it was read), then `volumes` whole (every stored chunk).
     pub async fn prefetch(&self, volumes: &[&str]) -> Prefetched {
         let blobs = self.blobs_first(volumes);
-        self.store
-            .fetcher
-            .prefetch(&self.ctx.domain, &self.ctx.machine, &blobs)
-            .await
+        self.ctx.prefetch(&blobs).await
+    }
+
+    /// Whether the machine is let go of here (its copy kept, or on its way out): nothing more
+    /// is fetched ahead for it, and what was on its way is dropped. The control plane signs no
+    /// URL for a machine this host doesn't hold, so each of those would only fail, holding a
+    /// place other machines wait for.
+    pub fn let_go(&self, gone: bool) {
+        self.ctx.gone.send_replace(gone);
     }
 
     /// How much of what a wake reads first (its working set and [`WAKE_FIRST`]) is in this
@@ -1147,7 +1153,7 @@ async fn load(ctx: &Arc<Ctx>, at: &RootAt) -> Result<(Root, Vec<Vec<Option<BlobR
         .flat_map(|v| v.pages.iter().flatten().copied())
         .collect();
     ctx.fetcher
-        .prefetch(&ctx.domain, &ctx.machine, &page_refs)
+        .index(&ctx.domain, &ctx.machine, &page_refs)
         .await;
     let mut bases = Vec::new();
     for v in &root.volumes {

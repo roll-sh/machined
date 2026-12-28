@@ -35,7 +35,7 @@ use tokio::sync::RwLock;
 
 use crate::cache::Plain;
 use crate::crypto::{BlobId, DomainKey};
-use crate::fetch::Fetcher;
+use crate::fetch::{Fetcher, Prefetched};
 use crate::format::{BlobRef, HotChunk};
 use crate::{Error, Result};
 
@@ -61,6 +61,20 @@ pub struct Ctx {
     pub recorder: Recorder,
     /// This boot's id ([`boot_id`]): a live map is trusted only on the boot that wrote it.
     pub boot: Arc<str>,
+    /// Set while the machine is let go of here ([`crate::Disks::let_go`]).
+    pub gone: tokio::sync::watch::Sender<bool>,
+}
+
+impl Ctx {
+    /// [`Fetcher::prefetch`] for this machine, dropped as soon as the machine is let go of.
+    pub async fn prefetch(&self, blobs: &[BlobRef]) -> Prefetched {
+        let mut gone = self.gone.subscribe();
+        tokio::select! {
+            biased;
+            _ = gone.wait_for(|gone| *gone) => Prefetched::default(),
+            done = self.fetcher.prefetch(&self.domain, &self.machine, blobs) => done,
+        }
+    }
 }
 
 /// The chunks a machine touches first after a wake, in order: its working set.
@@ -715,11 +729,10 @@ impl Volume {
         if next.is_empty() {
             return;
         }
-        let (fetcher, domain, machine) =
-            (ctx.fetcher.clone(), ctx.domain.clone(), ctx.machine.clone());
+        let ctx = ctx.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                fetcher.prefetch(&domain, &machine, &next).await;
+                ctx.prefetch(&next).await;
             });
         }
     }

@@ -6,7 +6,9 @@
 //! (neighbouring blobs merged up to [`RANGE_MAX`]) with fewer in flight, so it fills the link
 //! without standing in front of a demand fetch for long. A blob already on its way, in either
 //! lane, is never fetched twice: a demand read of a blob a background range is bringing waits
-//! for that range.
+//! for that range. **Index**: the index pages of a snapshot being adopted, coalesced as the
+//! background lane's are but in a lane of their own: a machine can't start before they're here,
+//! and other machines' prefetching must never stand in front of them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +30,8 @@ use crate::{Error, Result};
 pub const DEMAND: usize = 32;
 /// Background ranges in flight at once.
 pub const BACKGROUND: usize = 8;
+/// Ranges of index pages in flight at once.
+pub const INDEX: usize = 8;
 /// The largest coalesced background range.
 pub const RANGE_MAX: u64 = 8 << 20;
 /// Blobs this close in one pack are fetched in one range (the gap is fetched and dropped).
@@ -69,6 +73,7 @@ pub struct Fetcher {
     inflight: Mutex<HashMap<Key, Pending>>,
     demand: Semaphore,
     background: Arc<Semaphore>,
+    index: Arc<Semaphore>,
     patience: Duration,
     demand_gets: AtomicU64,
     background_gets: AtomicU64,
@@ -84,6 +89,7 @@ impl Fetcher {
             inflight: Mutex::default(),
             demand: Semaphore::new(DEMAND),
             background: Arc::new(Semaphore::new(BACKGROUND)),
+            index: Arc::new(Semaphore::new(INDEX)),
             patience: PATIENCE,
             demand_gets: AtomicU64::new(0),
             background_gets: AtomicU64::new(0),
@@ -203,6 +209,21 @@ impl Fetcher {
     /// Brings `blobs` into the cache in the background, in the order given where it matters
     /// (the first ranges go first), coalescing neighbours in each pack.
     pub async fn prefetch(&self, domain: &str, machine: &str, blobs: &[BlobRef]) -> Prefetched {
+        self.bring(&self.background, domain, machine, blobs).await
+    }
+
+    /// Brings a snapshot's index pages into the cache, a machine's wake waiting on them.
+    pub async fn index(&self, domain: &str, machine: &str, pages: &[BlobRef]) -> Prefetched {
+        self.bring(&self.index, domain, machine, pages).await
+    }
+
+    async fn bring(
+        &self,
+        lane: &Arc<Semaphore>,
+        domain: &str,
+        machine: &str,
+        blobs: &[BlobRef],
+    ) -> Prefetched {
         let started = Instant::now();
         let mut report = Prefetched::default();
         let mut wanted: Vec<BlobRef> = Vec::new();
@@ -223,7 +244,7 @@ impl Fetcher {
         let tasks = ranges.into_iter().map(|range| {
             let domain: Arc<str> = Arc::from(domain);
             let machine = machine.to_string();
-            async move { self.fetch_range(domain, &machine, range).await }
+            async move { self.fetch_range(lane, domain, &machine, range).await }
         });
         let results = futures_util::future::join_all(tasks).await;
         for r in results {
@@ -242,12 +263,12 @@ impl Fetcher {
 
     async fn fetch_range(
         &self,
+        lane: &Arc<Semaphore>,
         domain: Arc<str>,
         machine: &str,
         range: Range,
     ) -> std::result::Result<(u64, u64), u64> {
-        let permit = self
-            .background
+        let permit = lane
             .clone()
             .acquire_owned()
             .await
