@@ -611,18 +611,11 @@ impl Runtime for CloudHv {
                 ),
             ));
         }
-        let dir = Path::new(CGROUP_ROOT).join(layout::cgroup(id).trim_start_matches('/'));
-        std::fs::write(
-            dir.join("memory.max"),
-            layout::memory_max_for(memory_mb).to_string(),
-        )
-        .map_err(internal("raising the VM's memory.max"))?;
+        limit_memory(id, &layout::memory_max_for(memory_mb).to_string())
+            .map_err(internal("raising the VM's memory.max"))?;
         let body = serde_json::json!({ "desired_ram": want });
         if let Err(e) = api.put("vm.resize", Some(&body), API).await {
-            let _ = std::fs::write(
-                dir.join("memory.max"),
-                layout::memory_max(machine).to_string(),
-            );
+            let _ = limit_memory(id, &layout::memory_max(machine).to_string());
             return Err(RuntimeError::internal(format!("vm.resize: {e}")));
         }
         Ok(())
@@ -650,6 +643,11 @@ impl Runtime for CloudHv {
 
     /// Pause, snapshot to the checkpoints dir, end the VMM, then mark the snapshot complete.
     /// A failed snapshot resumes the VM.
+    ///
+    /// The VMM's `memory.max` is lifted meanwhile: what it writes of the snapshot counts as its
+    /// memory until it's on disk, and next to a guest whose memory is full that went over the
+    /// limit and the kernel killed the VMM, the machine's memory with it. The guest is paused, so
+    /// it can't use the room, and the file's pages are the host's to write out and take back.
     async fn checkpoint(&self, machine: Machine<'_>) -> Result<()> {
         let id = machine.spec.id.as_str();
         let api = self.api(id);
@@ -660,6 +658,9 @@ impl Runtime for CloudHv {
         snapshot::begin(&dir).map_err(internal("making the snapshot dir"))?;
         let taken = async {
             api.put("vm.pause", None, API).await?;
+            if let Err(e) = limit_memory(id, "max") {
+                warn!(machine = id, error = %e, "lifting the VM's memory.max for its snapshot");
+            }
             let url = serde_json::json!({ "destination_url": format!("file://{}", dir.display()) });
             api.put("vm.snapshot", Some(&url), SNAPSHOT_TIMEOUT).await?;
             Ok::<_, String>(())
@@ -669,6 +670,10 @@ impl Runtime for CloudHv {
             let _ = snapshot::drop(&dir);
             if let Err(resume) = api.put("vm.resume", None, API).await {
                 warn!(machine = id, error = %resume, "resuming after a failed snapshot");
+            }
+            // Last: the file is gone by now, so its pages can't push the VMM over the limit.
+            if let Err(e) = limit_memory(id, &layout::memory_max(machine).to_string()) {
+                warn!(machine = id, error = %e, "putting the VM's memory.max back");
             }
             return Err(self.vmm_error(id, &format!("snapshot: {e}")));
         }
@@ -1012,6 +1017,12 @@ fn cgroup_prepare(id: &str, machine: Machine<'_>) -> Result<std::fs::File> {
         .write(true)
         .open(dir.join("cgroup.procs"))
         .map_err(internal("opening the VM's cgroup"))
+}
+
+/// Sets the `memory.max` of a running VMM's cgroup.
+fn limit_memory(id: &str, max: &str) -> std::io::Result<()> {
+    let dir = Path::new(CGROUP_ROOT).join(layout::cgroup(id).trim_start_matches('/'));
+    std::fs::write(dir.join("memory.max"), max)
 }
 
 fn zombie(pid: i32) -> bool {
