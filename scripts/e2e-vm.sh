@@ -5,7 +5,9 @@
 # (restored) → a broken snapshot (cold boot) → stop → delete, and three VMs probing the egress
 # policies from inside, with the e2e control plane (crates/machined/examples/e2e_control_plane.rs,
 # in `vm` mode). First, a VM that worked and is idle must give the host its memory back, which
-# takes ten minutes: E2E_VM_ONLY=idle runs only that, E2E_VM_ONLY=none all but that.
+# takes ten minutes: E2E_VM_ONLY=idle runs only that, E2E_VM_ONLY=none all but that, and
+# E2E_VM_ONLY=spare only the VM that runs on what others leave. VM_KERNEL=<file> boots that kernel
+# (deploy/kernel/build.sh) in place of the pinned one.
 #
 # It needs KVM where Docker runs. Without /dev/kvm it says so and exits 77 (skipped, not passed):
 # Docker Desktop on macOS has none.
@@ -48,7 +50,11 @@ RUN curl -sSfL -o /usr/local/bin/cloud-hypervisor \
  && echo "${!kernel_sha}  /usr/local/lib/machined/vmlinux" | sha512sum -c -
 RUN rustup target add $garch-unknown-linux-musl
 DOCKERFILE
-  exec docker run --rm --privileged --device /dev/kvm \
+  own_kernel=()
+  if [[ -n "${VM_KERNEL:-}" ]]; then
+    own_kernel=(-e E2E_OWN_KERNEL=1 -v "$(cd "$(dirname "$VM_KERNEL")" && pwd)/$(basename "$VM_KERNEL")":/usr/local/lib/machined/vmlinux:ro)
+  fi
+  exec docker run --rm --privileged --device /dev/kvm ${own_kernel[@]+"${own_kernel[@]}"} \
     -v "$PWD":/src \
     -v machined-e2e-vm-target:/src/target \
     -v machined-e2e-cargo:/usr/local/cargo/registry \

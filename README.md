@@ -186,7 +186,10 @@ user: each one is a machine running `roll agent up`.
   machine's cgroup has `cpu.max` of its vCPUs (a VM's VMM a quarter CPU more, for its I/O
   threads), so one pegging its vCPUs gets exactly them, all month. `cpu.weight` is 100 per vCPU
   for a shared machine and 200 for a VM's: under contention VMs' vCPUs win, and shared machines
-  share by size. Contention is measured and reported, and the control plane moves machines
+  share by size. A **spare** VM (`spec.spare`; `features.spare` says the host can) runs on what
+  the others leave: its vCPUs weigh 10 each, its own disks share a rate (50 MiB/s and 2,000
+  operations a second per vCPU, syncs counted, held by its VMM and not measured on a real host
+  yet), and it's the first to rest when memory runs short. Contention is measured and reported, and the control plane moves machines
   away (its docs/moves.md, "CPU"; `cpu.rs`):
   - **Per host**, each usage report: how busy its cores were (`/proc/stat`; or, when the
     machines' parent cgroup has a `cpu.max`, CPUs kept back for the host, that cgroup's use
@@ -260,7 +263,7 @@ user: each one is a machine running `roll agent up`.
     `spec.home` (`discard`, so deletes give blocks back to the sparse file), writes resolv.conf
     and hosts, brings `lo` up, starts `dockerd` when the image has one (its data on the home
     disk, `<home>/.docker-data`), runs the command as uid 1000 (in the `docker` group when
-    there is one; as root with the three capabilities for `own_users`) with the env a sandbox gets, and powers the VM off when the command exits.
+    there is one; as root with the three capabilities for `own_users`, or outright for `root`) with the env a sandbox gets, and powers the VM off when the command exits.
   - **Stop**: the ACPI power button (init sends the command SIGTERM, SIGKILL 10 s later, then
     powers off), SIGKILL to the VMM after 25 s. **Sleep**: pause, `vm.snapshot` to
     `<data>/checkpoints/<id>`, end the VMM, then the `complete` marker (a snapshot is usable
@@ -271,11 +274,18 @@ user: each one is a machine running `roll agent up`.
     reported as for gVisor.
   - Errors come from the VMM's own log (`<state>/vm-logs/<id>.log`, its stderr), never from the
     guest's console.
-  - **Docker in a VM has no bridge networking.** The pinned guest kernel (Cloud Hypervisor's
-    `ch_defconfig`) has no netfilter and no bridge, so `dockerd` runs with `--bridge=none
-    --iptables=false`: containers on the default network get only `lo`; `--network host` works.
-    (Checked by booting the kernel and `machined-init` with `docker:27-dind` as the image under
-    QEMU.) A kernel of our own would lift this ("Next").
+  - **The guest kernel is roll's own** when the bundle has it (`deploy/kernel/build.sh`): Cloud
+    Hypervisor's, at the pinned tag, with `deploy/kernel/roll.config` on top (bridges and
+    netfilter, IPv6 on loopback, VXLAN, binfmt, PSI). `dockerd` then networks its containers its
+    ordinary way (an image without `iptables` keeps `--bridge=none`). Its release ends in `-roll`,
+    which machined reads from the file and says in its facts (`features.guest_bridge`). An update
+    replaces it like `machined-init`, keeping `.prev`; a VM that runs or sleeps keeps the kernel in
+    its memory until its next cold boot. Without it, the installer fetches Cloud Hypervisor's own,
+    which has no netfilter and no bridge: `dockerd` runs with `--bridge=none --iptables=false`, and
+    containers get only `lo` unless they use `--network host`.
+  - **Root in a VM** (`spec.root`, VMs only, never with `own_users`; `features.root` says the host
+    can): the process is root in its own guest with every capability, for CI (`sudo`, package
+    installs, service containers). Its home disk still belongs to uid 1000.
 - **A guard watches machined** (`machined guard`, `machined-guard.service`, `guard.rs`): machined
   touches a pulse file only while its own work gets done (`pulse.rs`). When it stops, the guard
   logs what every thread waits on and what the kernel says is stuck, and ends machined, which
@@ -733,8 +743,6 @@ gVisor sandboxes that write and read back all the time, and kills it in between;
 - Cgroup v2 only; `runsc events` is the fallback when the cgroup files aren't readable.
 - The VM tier:
   - KSM's saving isn't measured.
-  - A guest kernel of our own with netfilter, bridge and IPv6, so Docker's default network
-    works in a VM.
   - The pinned guest kernel has no PSI (`# CONFIG_PSI is not set`), so a VM's `thrashing`
     comes only from its VMM's cgroup on the host, which sees the host starving it, not a guest
     thrashing its own swap. A kernel of our own with PSI would let the guest report it.

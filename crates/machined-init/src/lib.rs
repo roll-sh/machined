@@ -256,6 +256,16 @@ pub const DOCKERD: &[&str] = &[
     "/usr/sbin/dockerd",
 ];
 
+/// How `dockerd` networks its containers. Its own way when the kernel has netfilter (roll's
+/// guest kernel does; Cloud Hypervisor's doesn't) and the image `iptables`, without which it
+/// doesn't start; else none but the machine's (`--network host`).
+pub fn docker_network(netfilter: bool, iptables: bool) -> &'static [&'static str] {
+    if netfilter && iptables {
+        return &[];
+    }
+    &["--bridge=none", "--iptables=false", "--ip6tables=false"]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +282,14 @@ mod tests {
         );
         assert_eq!(swap_header(4096, 4096), None, "no room past the header");
         assert_eq!(swap_header(1000, 1 << 20), None);
+    }
+
+    #[test]
+    fn docker_has_its_bridge_only_where_it_can_work() {
+        assert!(docker_network(true, true).is_empty());
+        for (netfilter, iptables) in [(false, true), (true, false), (false, false)] {
+            assert!(docker_network(netfilter, iptables).contains(&"--bridge=none"));
+        }
     }
 
     #[test]

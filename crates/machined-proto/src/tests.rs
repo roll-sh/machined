@@ -30,6 +30,8 @@ fn spec() -> MachineSpec {
         metadata: BTreeMap::from([("roll_sandbox".into(), "sbx_1".into())]),
         network: NetworkPolicy::Public,
         own_users: None,
+        root: false,
+        spare: false,
     }
 }
 
@@ -329,6 +331,20 @@ fn the_wire_matches_the_fixtures() {
             kind: CommandKind::Create {
                 spec: Box::new(MachineSpec {
                     own_users: Some(10_001),
+                    ..spec()
+                }),
+            },
+        }),
+    );
+    check(
+        "command_create_root",
+        ServerMessage::Command(Command {
+            id: "c_4".into(),
+            kind: CommandKind::Create {
+                spec: Box::new(MachineSpec {
+                    tier: Tier::Vm,
+                    root: true,
+                    spare: true,
                     ..spec()
                 }),
             },
@@ -1108,6 +1124,36 @@ fn an_image_switches_only_to_an_ordinary_user() {
     for bad in [0, 1, 999, 60_001, 65_534, u32::MAX] {
         assert!(with(Some(bad)).is_err(), "{bad} was accepted");
     }
+}
+
+#[test]
+fn only_a_vm_runs_on_what_others_leave() {
+    let with = |tier| {
+        MachineSpec {
+            spare: true,
+            tier,
+            ..spec()
+        }
+        .validate()
+    };
+    assert!(with(Tier::Vm).is_ok());
+    assert!(with(Tier::Shared).is_err());
+}
+
+#[test]
+fn only_a_vms_process_is_root() {
+    let with = |tier, own_users| {
+        MachineSpec {
+            root: true,
+            tier,
+            own_users,
+            ..spec()
+        }
+        .validate()
+    };
+    assert!(with(Tier::Vm, None).is_ok());
+    assert!(with(Tier::Shared, None).is_err());
+    assert!(with(Tier::Vm, Some(1000)).is_err());
 }
 
 #[test]

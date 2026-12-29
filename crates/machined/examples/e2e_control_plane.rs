@@ -185,6 +185,8 @@ impl Run {
             metadata: Default::default(),
             network: NetworkPolicy::Public,
             own_users: None,
+            root: false,
+            spare: false,
             address: None,
             generation: 0,
         };
@@ -305,6 +307,8 @@ impl Run {
                     metadata: Default::default(),
                     network: NetworkPolicy::None,
                     own_users: Some(10_001),
+                    root: false,
+                    spare: false,
                     address: None,
                     generation: 0,
                 }),
@@ -400,6 +404,8 @@ impl Run {
             metadata: Default::default(),
             network: NetworkPolicy::None,
             own_users: None,
+            root: false,
+            spare: false,
             address: None,
             generation: 0,
         };
@@ -567,6 +573,8 @@ impl Run {
             metadata: Default::default(),
             network: NetworkPolicy::None,
             own_users: None,
+            root: false,
+            spare: false,
             address: None,
             generation: 0,
         };
@@ -661,6 +669,8 @@ impl Run {
             metadata: Default::default(),
             network: NetworkPolicy::None,
             own_users: None,
+            root: false,
+            spare: false,
             address: None,
             generation: 0,
         };
@@ -793,6 +803,8 @@ impl Run {
                 metadata: Default::default(),
                 network: network.clone(),
                 own_users: None,
+                root: false,
+                spare: false,
                 address: None,
                 generation: 0,
             };
@@ -972,6 +984,8 @@ const VM_COMMAND: &str = "echo boot >> \"$HOME/boots\"; \
     (i=0; while true; do i=$((i+1)); echo $i > \"$HOME/counter\"; sleep 1; done) & \
     exec nc -lk -p 7000 -e /bin/sh";
 const SHELL_PORT: u16 = 7000;
+/// `docker:29-dind`.
+const DOCKER_IMAGE: &str = "docker.io/library/docker@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c";
 
 fn vm_ip(slot: u32) -> String {
     format!("10.200.{}.{}", slot >> 8, slot & 0xff)
@@ -1055,6 +1069,8 @@ fn vm_spec(id: &str, image: &str, network: NetworkPolicy, env: Env) -> MachineSp
         metadata: Default::default(),
         network,
         own_users: None,
+        root: false,
+        spare: false,
         address: None,
         generation: 0,
     }
@@ -1070,7 +1086,15 @@ impl Run {
             hello.facts.tiers.contains(&Tier::Vm),
             "hello: the host runs vm machines",
         )?;
+        expect(
+            hello.facts.features.guest_bridge == std::env::var("E2E_OWN_KERNEL").is_ok(),
+            "hello: it says whether its guests' kernel is roll's own",
+        )?;
         let only = std::env::var("E2E_VM_ONLY").unwrap_or_default();
+        if only == "spare" {
+            self.spare_vm(image).await?;
+            return self.docker_vm_if_able().await;
+        }
         if only != "none" {
             self.idle_vm(image).await?;
         }
@@ -1205,7 +1229,172 @@ impl Run {
         expect(!snapshot.exists(), "delete: no snapshot")?;
 
         self.network_vm(image).await?;
+        self.spare_vm(image).await?;
+        self.docker_vm_if_able().await?;
         self.out_of_memory_vm(image).await
+    }
+
+    /// A VM that runs on what others leave, as root (a CI job's): last in line for a CPU, and held
+    /// to its rate on its disks, after a wake too. An ordinary VM does the same first. Both sleep
+    /// with their memory full of files.
+    async fn spare_vm(&mut self, image: &str) -> Result<(), String> {
+        const PLAIN: &str = "m_e2evmplain0000000000000000";
+        const SPARE: &str = "m_e2evmspare0000000000000000";
+        const WRITE: &str = "dd if=/dev/zero of=\"$HOME/big\" bs=1M count=1000 conv=fsync \
+            >/dev/null 2>&1 && echo E2E-YES";
+        // 100 MiB a second for its 2 vCPUs, past the first 100.
+        let slowest = Duration::from_secs(8);
+        let ip = vm_ip(2);
+        // The ordinary VM's best: a busy disk can slow one of its writes to a spare one's rate.
+        let mut plain = Duration::MAX;
+        for (id, spare) in [(PLAIN, false), (SPARE, true)] {
+            let what = if spare { "spare" } else { "ordinary" };
+            let mut spec = vm_spec(id, image, NetworkPolicy::None, Env::default());
+            spec.size = Size {
+                vcpus: 2,
+                memory_mb: 1024,
+                disk_gb: 4,
+            };
+            spec.root = spare;
+            spec.spare = spare;
+            let create = CommandKind::Create {
+                spec: Box::new(spec),
+            };
+            let record = self
+                .command(&format!("c_{what}"), create)
+                .await?
+                .ok_or("no record")?;
+            expect(
+                record.state == MachineState::Running,
+                &format!("{what}: running"),
+            )?;
+            expect(vm_ready(&ip).await, &format!("{what}: it answers"))?;
+            for round in ["after a boot", "after a wake"] {
+                let begun = std::time::Instant::now();
+                expect(
+                    vm_ok(&ip, WRITE).await,
+                    &format!("{what}, {round}: it writes"),
+                )?;
+                let took = begun.elapsed();
+                println!("control plane: {what}, {round}: wrote 1000 MiB in {took:?}");
+                if !spare {
+                    plain = plain.min(took);
+                } else {
+                    expect(
+                        took >= slowest && took > plain,
+                        &format!("spare, {round}: its disks are held to their rate"),
+                    )?;
+                }
+                if round == "after a wake" {
+                    break;
+                }
+                self.command(
+                    &format!("c_{what}_sleep"),
+                    CommandKind::Sleep { machine: id.into() },
+                )
+                .await?;
+                let record = self
+                    .command(
+                        &format!("c_{what}_wake"),
+                        CommandKind::Wake { machine: id.into() },
+                    )
+                    .await?
+                    .ok_or("no record")?;
+                expect(
+                    record.last_wake == Some(WakeKind::Restored),
+                    &format!("{what}: woke from its snapshot"),
+                )?;
+            }
+            if spare {
+                let weight =
+                    std::fs::read_to_string(format!("/sys/fs/cgroup/machined/{id}/cpu.weight"))
+                        .map_err(|e| format!("the VMM's cgroup: {e}"))?;
+                expect(weight.trim() == "20", "spare: last in line for a CPU")?;
+                expect(
+                    vm_ok(
+                        &ip,
+                        "test \"$(id -u)\" = 0 && mkdir -p /mnt/t && mount -t tmpfs none /mnt/t",
+                    )
+                    .await,
+                    "root: it's root in its own guest, and may mount",
+                )?;
+            }
+            self.command(
+                &format!("c_{what}_delete"),
+                CommandKind::Delete { machine: id.into() },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Docker has its networks only on roll's own guest kernel.
+    async fn docker_vm_if_able(&mut self) -> Result<(), String> {
+        match std::env::var("E2E_OWN_KERNEL") {
+            Ok(_) => self.docker_vm(DOCKER_IMAGE).await,
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// A CI job with Docker: root in a spare VM whose image has `dockerd`. Two containers find each
+    /// other by name on a network of their own, one stays behind when the job ends, and the VM
+    /// ends with the job.
+    async fn docker_vm(&mut self, image: &str) -> Result<(), String> {
+        const JOB: &str = "m_e2evmjob000000000000000000";
+        const STEPS: &str = "set -e; i=0; \
+            until docker info >/dev/null 2>&1; do i=$((i+1)); test $i -lt 60; sleep 1; done; \
+            tar -C / -c bin sbin lib etc usr/bin usr/lib | docker import - guest >/dev/null; \
+            docker network create apart >/dev/null; \
+            docker run -d --name web --network apart guest nc -lk -p 80 -e echo hello >/dev/null; \
+            sleep 3; \
+            test \"$(docker run --rm --network apart guest nc -w 20 web 80 </dev/null)\" = hello";
+        let mut spec = vm_spec(JOB, image, NetworkPolicy::Public, Env::default());
+        spec.size = Size {
+            vcpus: 2,
+            memory_mb: 2048,
+            disk_gb: 8,
+        };
+        spec.root = true;
+        spec.spare = true;
+        // Without the exit's status in its record, a job that failed never ends.
+        spec.command = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("({STEPS}) && exit 0; tail -n 40 /var/log/dockerd.log; sleep 1000"),
+        ];
+        let create = CommandKind::Create {
+            spec: Box::new(spec),
+        };
+        let record = self
+            .command("c_job_create", create)
+            .await?
+            .ok_or("no record")?;
+        expect(record.state == MachineState::Running, "docker: running")?;
+        let started = std::time::Instant::now();
+        let state = loop {
+            if started.elapsed() > Duration::from_secs(180) {
+                return Err("docker: its job didn't end in 3 minutes".into());
+            }
+            if let HostMessage::Record { record, cause } = self.recv().await?
+                && record.id == JOB
+            {
+                println!(
+                    "control plane: docker: {:?} ({cause:?}) after {:?}",
+                    record.state,
+                    started.elapsed()
+                );
+                break record.state;
+            }
+        };
+        expect(
+            state == MachineState::Stopped,
+            "docker: containers reach each other, and the VM ends with its job",
+        )?;
+        let delete = CommandKind::Delete {
+            machine: JOB.into(),
+        };
+        self.command("c_job_delete", delete).await?;
+        Ok(())
     }
 
     /// A VM whose work is over gives the host back what the work took: the memory its processes

@@ -104,6 +104,11 @@ pub trait Runtime: Send + Sync + 'static {
     /// The tiers this runtime runs. A create for any other tier is refused, never run here.
     fn tiers(&self) -> Vec<Tier>;
 
+    /// Whether its VMs' kernel has bridges and netfilter ([`machined_proto::Features::guest_bridge`]).
+    fn guest_bridge(&self) -> bool {
+        false
+    }
+
     /// Called once at startup with every stored machine, of every tier, before any other call:
     /// sets up what the host needs (bridge, firewall) for them. A machine in `forwards` moved
     /// away: its fleet address goes on to its move's target (by id), never to this host.

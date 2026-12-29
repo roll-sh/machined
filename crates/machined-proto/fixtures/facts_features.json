@@ -20,6 +20,9 @@
     "update": true,
     "own_users": true,
     "copies": true,
-    "resize_disk": true
+    "resize_disk": true,
+    "root": true,
+    "guest_bridge": true,
+    "spare": true
   }
 }

@@ -298,6 +298,8 @@ async fn host(private_addr: &str, vip: &str) -> i32 {
             metadata: Default::default(),
             network: NetworkPolicy::Public,
             own_users: None,
+            root: false,
+            spare: false,
             address: Some(addr.into()),
             generation: 1,
         };

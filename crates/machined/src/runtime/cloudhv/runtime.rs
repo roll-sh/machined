@@ -65,6 +65,7 @@ pub struct CloudHv {
     listeners: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// Some VM's disk cache is being dropped.
     dropping: Arc<AtomicBool>,
+    guest_bridge: bool,
 }
 
 /// How long a guest has to send its report on a connection.
@@ -72,6 +73,40 @@ const REPORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn internal(context: &str) -> impl Fn(std::io::Error) -> RuntimeError + '_ {
     move |e| RuntimeError::internal(format!("{context}: {e}"))
+}
+
+/// Whether a guest kernel is roll's own (deploy/kernel): what it says of itself, uncompressed in
+/// the file, is `Linux version <release>-roll …`.
+fn rolls_kernel(mut file: impl std::io::Read) -> std::io::Result<bool> {
+    const SAYS: &[u8] = b"Linux version ";
+    /// Longer than any release.
+    const RELEASE: usize = 128;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut held = 0;
+    loop {
+        let n = file.read(&mut buf[held..])?;
+        let have = &buf[..held + n];
+        let mut at = 0;
+        while let Some(i) = memchr::memmem::find(&have[at..], SAYS) {
+            let release = &have[at + i + SAYS.len()..];
+            let end = release
+                .iter()
+                .take(RELEASE)
+                .position(|b| *b == b' ' || *b == 0);
+            if end.is_some_and(|end| release[..end].ends_with(b"-roll")) {
+                return Ok(true);
+            }
+            at += i + SAYS.len();
+        }
+        if n == 0 {
+            return Ok(false);
+        }
+        // What says it may be cut by the end of this piece.
+        let keep = have.len().min(SAYS.len() + RELEASE);
+        let from = have.len() - keep;
+        buf.copy_within(from..from + keep, 0);
+        held = keep;
+    }
 }
 
 impl CloudHv {
@@ -117,7 +152,9 @@ impl CloudHv {
         let tmp = initramfs.with_extension("tmp");
         std::fs::write(&tmp, cpio::initramfs(&init))?;
         std::fs::rename(&tmp, &initramfs)?;
-        info!(kernel = %opts.kernel.display(), "the vm tier is on");
+        let guest_bridge =
+            rolls_kernel(std::io::BufReader::new(std::fs::File::open(&opts.kernel)?))?;
+        info!(kernel = %opts.kernel.display(), guest_bridge, "the vm tier is on");
         Ok(CloudHv {
             opts,
             layout,
@@ -127,6 +164,7 @@ impl CloudHv {
             reports: Arc::default(),
             listeners: Mutex::default(),
             dropping: Arc::default(),
+            guest_bridge,
         })
     }
 
@@ -822,6 +860,10 @@ impl Runtime for CloudHv {
             .unwrap_or(0)
     }
 
+    fn guest_bridge(&self) -> bool {
+        self.guest_bridge
+    }
+
     async fn warm(&self, image: &str, _tier: Option<Tier>) -> Result<()> {
         let pulled = self.registry.pull(image).await?;
         self.rootfs_image(&pulled).await.map(drop)
@@ -960,9 +1002,10 @@ fn cgroup_prepare(id: &str, machine: Machine<'_>) -> Result<std::fs::File> {
     }
     std::fs::write(dir.join("memory.max"), memory_max.to_string())
         .map_err(internal("setting the VM's memory.max"))?;
-    // No host swap for guest memory, a VM's CPU weight over shared machines', and its vCPUs
-    // (plus a little for the VMM) as its CPU cap.
-    if let Err(e) = crate::memory::apply(&dir, &crate::memory::vm(machine.spec.size)) {
+    // No host swap for guest memory, a VM's CPU weight over shared machines' (under them all for
+    // a spare one), and its vCPUs (plus a little for the VMM) as its CPU cap.
+    let tuning = crate::memory::vm(machine.spec.size, machine.spec.spare);
+    if let Err(e) = crate::memory::apply(&dir, &tuning) {
         warn!(machine = id, error = %e, "tuning the VM's cgroup");
     }
     std::fs::OpenOptions::new()
@@ -1003,4 +1046,25 @@ async fn mkfs(image: &Path, args: &[&str]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// roll's guest kernel is told by what it says of itself, wherever that is in the file.
+    #[test]
+    fn rolls_kernel_is_known_by_its_release() {
+        let kernel = |at: usize, says: &str| {
+            let mut file = vec![0u8; at];
+            file.extend_from_slice(b"Linux version 6 of nothing\0Linux version ");
+            file.extend_from_slice(says.as_bytes());
+            file.resize(file.len() + 4096, 0);
+            rolls_kernel(&file[..]).unwrap()
+        };
+        for at in [0, 1000, (1 << 20) - 60, (1 << 20) - 20, 3 << 20] {
+            assert!(kernel(at, "7.2.8-roll (roll@roll)"), "{at}");
+            assert!(!kernel(at, "7.2.8 (runner@github)"), "{at}");
+        }
+    }
 }

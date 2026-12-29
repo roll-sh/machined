@@ -178,6 +178,18 @@ pub struct Features {
     /// ignores the disk it asks for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resize_disk: bool,
+    /// It runs a VM's process as root in its guest ([`MachineSpec::root`]). An older host would
+    /// run it as its one user, so it's never sent one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root: bool,
+    /// Its guest kernel has bridges and netfilter: a VM whose image has Docker gets Docker's
+    /// ordinary networking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest_bridge: bool,
+    /// It holds a machine to what others leave ([`MachineSpec::spare`]). An older host would let
+    /// it take from them, so it's never sent one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spare: bool,
 }
 
 impl Features {
@@ -189,6 +201,9 @@ impl Features {
             own_users: true,
             copies: true,
             resize_disk: true,
+            root: true,
+            guest_bridge: true,
+            spare: true,
         }
     }
 
@@ -1095,6 +1110,16 @@ pub struct MachineSpec {
     /// home disk keeps its owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_users: Option<u32>,
+    /// Its process is root in its guest, with everything root may do there (CI: `sudo`, package
+    /// installs, loop mounts). Only for a [`Tier::Vm`], whose kernel is its own, and never with
+    /// `own_users`. For the machine's life: a home disk keeps its owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root: bool,
+    /// It runs on what the host's other machines leave (CI beside sandboxes): last in line for a
+    /// CPU, held to a rate on its disks, and the first to rest when the host runs short of
+    /// memory. Only for a [`Tier::Vm`], whose VMM is what holds its disks to the rate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spare: bool,
     /// The machine's fleet-wide address (in `10.64.0.0/10`), kept for its life wherever it
     /// runs, so its connections and URLs survive a move. `None` (older control planes): an
     /// address from the host's slot.
@@ -1151,6 +1176,15 @@ impl MachineSpec {
                 OWN_USERS.start(),
                 OWN_USERS.end()
             ));
+        }
+        if self.root && self.tier != Tier::Vm {
+            return Err("root is only for a vm: a shared machine's process has no root".into());
+        }
+        if self.spare && self.tier != Tier::Vm {
+            return Err("spare is only for a vm: a shared machine's disk has no rate".into());
+        }
+        if self.root && self.own_users.is_some() {
+            return Err("root and own_users don't go together: root switches users itself".into());
         }
         if let Some(address) = &self.address
             && fleet_address(address).is_none()

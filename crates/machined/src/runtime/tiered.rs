@@ -230,6 +230,10 @@ impl<S: Runtime, V: Runtime> Runtime for Tiered<S, V> {
         }
     }
 
+    fn guest_bridge(&self) -> bool {
+        self.vm.as_ref().is_some_and(|vm| vm.guest_bridge())
+    }
+
     async fn warm(&self, image: &str, tier: Option<Tier>) -> Result<()> {
         match tier {
             Some(Tier::Vm) => self.vm_or_refuse()?.warm(image, tier).await,
@@ -285,6 +289,8 @@ mod tests {
             metadata: BTreeMap::new(),
             network: NetworkPolicy::Public,
             own_users: None,
+            root: false,
+            spare: false,
             address: None,
             generation: 1,
         }

@@ -375,6 +375,8 @@ pub fn spec(id: &str) -> MachineSpec {
         metadata: BTreeMap::new(),
         network: NetworkPolicy::Public,
         own_users: None,
+        root: false,
+        spare: false,
         address: None,
         generation: 1,
     }

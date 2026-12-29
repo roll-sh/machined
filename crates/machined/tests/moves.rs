@@ -20,6 +20,8 @@ fn moving_spec(id: &str, tier: Tier, generation: u64) -> machined_proto::Machine
     machined_proto::MachineSpec {
         tier,
         own_users: None,
+        root: false,
+        spare: false,
         address: Some(ADDR.into()),
         generation,
         ..spec(id)

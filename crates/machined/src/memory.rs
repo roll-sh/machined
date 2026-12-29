@@ -15,7 +15,9 @@
 //! - **VM**: its memory is its own kernel's to manage (swap inside the guest: a disk and zram,
 //!   `machined-init`); the VMM's cgroup keeps `memory.max` = memory + overhead and no host swap.
 //! - **CPU**: `cpu.weight` per vCPU, twice as much for a VM's ([`cpu_weight`]): under
-//!   contention a VM's vCPUs win over shared ones, and shared machines share by their size.
+//!   contention a VM's vCPUs win over shared ones, and shared machines share by their size. A
+//!   spare machine's (`MachineSpec::spare`) count a tenth of a shared one's: it runs on what the
+//!   others leave.
 //!   Every machine has a `cpu.max` of its vCPUs (a VM's VMM a quarter of a CPU more), so a
 //!   machine pegging its vCPUs all month never takes more than it was sold.
 
@@ -37,6 +39,9 @@ pub const VMM_CPU_US: u64 = 25_000;
 /// `cpu.weight` per vCPU: shared machines get the kernel's default per vCPU, VMs twice that.
 pub const SHARED_WEIGHT: u64 = 100;
 pub const VM_WEIGHT: u64 = 200;
+/// A spare VM's vCPUs ([`machined_proto::MachineSpec::spare`]): it gets the idle CPUs, and next to
+/// nothing of a contended one.
+pub const SPARE_WEIGHT: u64 = 10;
 const PAGE: u64 = 4096;
 
 /// What machined writes to a machine's cgroup.
@@ -54,9 +59,10 @@ pub fn memory_limit(size: Size) -> u64 {
     size.memory_mb.saturating_mul(1 << 20)
 }
 
-/// `cpu.weight` for a machine of `vcpus` on its tier (the kernel takes 1–10000).
-pub fn cpu_weight(tier: Tier, vcpus: u32) -> u64 {
+/// `cpu.weight` for a machine of `vcpus` on its tier, or `spare` (the kernel takes 1–10000).
+pub fn cpu_weight(tier: Tier, spare: bool, vcpus: u32) -> u64 {
     let per = match tier {
+        _ if spare => SPARE_WEIGHT,
         Tier::Shared => SHARED_WEIGHT,
         Tier::Vm => VM_WEIGHT,
     };
@@ -71,18 +77,18 @@ pub fn shared(size: Size, host_swap: bool) -> Tuning {
         // Whole pages: the kernel rounds it down to one anyway.
         memory_high: host_swap.then_some(limit / 100 * HIGH_PERCENT / PAGE * PAGE),
         swap_max: if host_swap { limit } else { 0 },
-        cpu_weight: cpu_weight(Tier::Shared, size.vcpus),
+        cpu_weight: cpu_weight(Tier::Shared, false, size.vcpus),
         cpu_quota_us: u64::from(size.vcpus) * CPU_PERIOD_US,
     }
 }
 
 /// A VM's VMM cgroup: its memory limit is set apart (before the VMM allocates), and its swap is
 /// the guest's own.
-pub fn vm(size: Size) -> Tuning {
+pub fn vm(size: Size, spare: bool) -> Tuning {
     Tuning {
         memory_high: None,
         swap_max: 0,
-        cpu_weight: cpu_weight(Tier::Vm, size.vcpus),
+        cpu_weight: cpu_weight(Tier::Vm, spare, size.vcpus),
         cpu_quota_us: u64::from(size.vcpus) * CPU_PERIOD_US + VMM_CPU_US,
     }
 }
@@ -270,14 +276,18 @@ mod tests {
 
     #[test]
     fn a_vms_vcpus_outweigh_a_shared_machines_and_its_vmm_is_capped_too() {
-        assert!(cpu_weight(Tier::Vm, 4) > cpu_weight(Tier::Shared, 4));
-        assert_eq!(cpu_weight(Tier::Shared, 1), 100);
+        assert!(cpu_weight(Tier::Vm, false, 4) > cpu_weight(Tier::Shared, false, 4));
+        assert_eq!(cpu_weight(Tier::Shared, false, 1), 100);
+        assert!(
+            cpu_weight(Tier::Vm, true, 8) < cpu_weight(Tier::Shared, false, 1),
+            "a big spare VM yields to the smallest sandbox"
+        );
         assert_eq!(
-            cpu_weight(Tier::Vm, 64),
+            cpu_weight(Tier::Vm, false, 64),
             10_000,
             "clamped to the kernel's range"
         );
-        let t = vm(size(4, 8192));
+        let t = vm(size(4, 8192), false);
         assert_eq!(t.memory_high, None);
         assert_eq!(t.swap_max, 0);
         assert_eq!(t.cpu_quota_us, 425_000);

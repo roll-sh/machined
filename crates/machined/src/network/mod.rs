@@ -171,6 +171,8 @@ mod tests {
             metadata: BTreeMap::new(),
             network: NetworkPolicy::Public,
             own_users: None,
+            root: false,
+            spare: false,
             address: address.map(str::to_string),
             generation: 1,
         }

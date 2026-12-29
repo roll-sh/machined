@@ -49,12 +49,12 @@ pub fn if_staged() -> Result<(), Error> {
         return Ok(());
     }
     // Where it staged them: where it was told to look.
+    let told = std::fs::read(format!("/proc/{old}/cmdline")).unwrap_or_default();
+    let default = update::Paths::default();
     let paths = update::Paths {
         binary,
-        init: std::fs::read(format!("/proc/{old}/cmdline"))
-            .ok()
-            .and_then(|c| vm_init(&c))
-            .unwrap_or_else(|| update::Paths::default().init),
+        init: path_of(&told, "--vm-init").unwrap_or(default.init),
+        kernel: path_of(&told, "--vm-kernel").unwrap_or(default.kernel),
     };
     let service = std::fs::read_to_string(format!("/proc/{old}/cgroup"))
         .ok()
@@ -217,12 +217,12 @@ fn systemctl(args: &[&str]) -> Result<(), Error> {
     Ok(())
 }
 
-/// The `--vm-init` of a machined's command line (`/proc/<pid>/cmdline`). A relative one is ours
+/// The path `flag` gives in a machined's command line (`/proc/<pid>/cmdline`). A relative one is ours
 /// too: we run where the machined that started us does.
-fn vm_init(cmdline: &[u8]) -> Option<PathBuf> {
+fn path_of(cmdline: &[u8], flag: &str) -> Option<PathBuf> {
     let mut args = cmdline.split(|b| *b == 0);
     while let Some(arg) = args.next() {
-        let path = match arg.strip_prefix(b"--vm-init") {
+        let path = match arg.strip_prefix(flag.as_bytes()) {
             Some([]) => args.next()?,
             Some([b'=', path @ ..]) => path,
             _ => continue,
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn the_init_is_staged_where_the_old_machined_was_told() {
-        let of = |c: &str| vm_init(c.replace(' ', "\0").as_bytes());
+        let of = |c: &str| path_of(c.replace(' ', "\0").as_bytes(), "--vm-init");
         let there = Some(PathBuf::from("/opt/init"));
         assert_eq!(of("machined run --vm-init /opt/init --vm "), there);
         assert_eq!(of("machined run --vm-init=/opt/init "), there);

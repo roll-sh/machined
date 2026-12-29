@@ -272,6 +272,7 @@ async fn an_update_replaces_machined_and_exits_and_a_wrong_bundle_replaces_nothi
     let paths = machined::update::Paths {
         binary: host.dir.path().join("bin/machined"),
         init: host.dir.path().join("lib/machined-init"),
+        kernel: host.dir.path().join("lib/vmlinux"),
     };
     for (f, old) in [(&paths.binary, "old machined"), (&paths.init, "old init")] {
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();

@@ -374,8 +374,14 @@ if [[ $want_vm -eq 1 ]]; then
     ch=https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/$CH_VERSION
     fetch "$ch/${!a}" "${!s}" /usr/local/bin/cloud-hypervisor 0755
     fetch "$ch/${!ra}" "${!rs}" /usr/local/bin/ch-remote 0755
-    fetch "https://github.com/cloud-hypervisor/linux/releases/download/$KERNEL_RELEASE/${!ka}" \
-      "${!ks}" /usr/local/lib/machined/vmlinux 0644
+    # roll's own guest kernel (deploy/kernel) when the bundle has it: Docker in a VM has its
+    # bridge. The bundle was checked whole before it was unpacked.
+    if [[ -f "$here/vmlinux" ]]; then
+      install -D -m 0644 "$here/vmlinux" /usr/local/lib/machined/vmlinux
+    else
+      fetch "https://github.com/cloud-hypervisor/linux/releases/download/$KERNEL_RELEASE/${!ka}" \
+        "${!ks}" /usr/local/lib/machined/vmlinux 0644
+    fi
     install -D -m 0755 "$here/machined-init" /usr/local/lib/machined/machined-init
     cloud-hypervisor --version
     vm=1

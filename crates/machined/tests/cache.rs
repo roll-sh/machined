@@ -22,6 +22,8 @@ fn cache_spec(id: &str) -> machined_proto::MachineSpec {
     machined_proto::MachineSpec {
         tier: Tier::Shared,
         own_users: None,
+        root: false,
+        spare: false,
         address: Some(ADDR.into()),
         generation: 1,
         ..spec(id)

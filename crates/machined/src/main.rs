@@ -559,6 +559,7 @@ async fn run(args: RunArgs, pulse: Arc<machined::pulse::Pulse>) -> anyhow::Resul
     config.update = Some(machined::update::Paths {
         binary: std::env::current_exe().context("finding machined's own binary")?,
         init: args.vm_init.clone(),
+        kernel: args.vm_kernel.clone(),
     });
     machined::config::set_cgroup_parent(&args.cgroup_parent);
     std::fs::create_dir_all(&config.data_dir)

@@ -155,6 +155,21 @@ pub struct Boot<'a> {
 /// inflated.
 pub const BALLOON: &str = "size=0,deflate_on_oom=on,free_page_reporting=on";
 
+/// The rate a spare machine's own disks share ([`machined_proto::MachineSpec::spare`]), per vCPU:
+/// what they read and write, and how many times (a sync counts as one).
+pub const SPARE_BYTES_PER_SEC: u64 = 50 << 20;
+pub const SPARE_OPS_PER_SEC: u64 = 2_000;
+const SPARE_DISKS: &str = "spare";
+
+fn spare_disks(vcpus: u32) -> String {
+    let vcpus = u64::from(vcpus.max(1));
+    format!(
+        "id={SPARE_DISKS},bw_size={},bw_refill_time=1000,ops_size={},ops_refill_time=1000",
+        vcpus * SPARE_BYTES_PER_SEC,
+        vcpus * SPARE_OPS_PER_SEC
+    )
+}
+
 fn path(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
@@ -187,7 +202,12 @@ pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
     };
     // The machine's own disks past the host's page cache: the guest keeps what it reads in its
     // memory already, and the host's copy of the same counted as the machine's too.
-    let own = |p: &Path, serial: &str| format!("{},direct=on", disk(p, serial, false));
+    let limit = if spec.spare {
+        format!(",rate_limit_group={SPARE_DISKS}")
+    } else {
+        String::new()
+    };
+    let own = |p: &Path, serial: &str| format!("{},direct=on{limit}", disk(p, serial, false));
     args.extend([
         "--kernel".into(),
         path(boot.kernel),
@@ -214,6 +234,9 @@ pub fn boot_args(boot: &Boot<'_>) -> Vec<String> {
     ]);
     if boot.swap {
         args.push(own(&layout.swap_disk(id), SWAP_SERIAL));
+    }
+    if spec.spare {
+        args.extend(["--rate-limit-group".into(), spare_disks(spec.size.vcpus)]);
     }
     args.extend([
         "--vsock".into(),
@@ -244,15 +267,16 @@ pub fn restore_args(layout: &Layout, id: &str) -> Vec<String> {
 }
 
 /// What the guest's init runs: the image's or the spec's command, as uid 1000 (or root with only
-/// what switching users takes, [`machined_proto::MachineSpec::own_users`]), with the same env a
-/// sandbox gets.
+/// what switching users takes, [`machined_proto::MachineSpec::own_users`], or root outright,
+/// [`machined_proto::MachineSpec::root`]), with the same env a sandbox gets.
 pub fn guest_config(machine: Machine<'_>, image: &ImageConfig) -> Result<GuestConfig, String> {
     let spec = machine.spec;
+    let root = spec.root || spec.own_users.is_some();
     Ok(GuestConfig {
         hostname: spec.id.clone(),
         home: spec.home.clone(),
-        uid: if spec.own_users.is_some() { 0 } else { UID },
-        gid: if spec.own_users.is_some() { 0 } else { GID },
+        uid: if root { 0 } else { UID },
+        gid: if root { 0 } else { GID },
         switches_users: spec.own_users.is_some(),
         command: bundle::args(spec, image)?,
         env: bundle::env_pairs(spec, image),
@@ -367,6 +391,8 @@ mod tests {
             metadata: BTreeMap::new(),
             network: NetworkPolicy::Public,
             own_users: None,
+            root: false,
+            spare: false,
             address: None,
             generation: 1,
         }
@@ -451,6 +477,39 @@ mod tests {
         assert_eq!(value_after(&args, "--guest-reset-action"), "exit-vmm");
         // Env values never go on a command line (ps shows it to every user on the host).
         assert!(!args.join(" ").contains(SECRET));
+    }
+
+    #[test]
+    fn a_spare_machines_own_disks_share_one_rate() {
+        let layout = layout();
+        let boot = |spec: &MachineSpec| {
+            boot_args(&Boot {
+                layout: &layout,
+                machine: Machine { spec, slot: 1 },
+                kernel: Path::new("/k"),
+                rootfs_image: Path::new("/r"),
+                dns: &[],
+                swap: true,
+                ksm: false,
+            })
+        };
+        let limited = |args: &[String]| {
+            args.iter()
+                .filter(|a| a.ends_with(",rate_limit_group=spare"))
+                .count()
+        };
+        let args = boot(&MachineSpec {
+            spare: true,
+            ..spec()
+        });
+        assert_eq!(
+            value_after(&args, "--rate-limit-group"),
+            "id=spare,bw_size=104857600,bw_refill_time=1000,ops_size=4000,ops_refill_time=1000"
+        );
+        assert_eq!(limited(&args), 3, "scratch, home and swap");
+        let args = boot(&spec());
+        assert!(!args.iter().any(|a| a == "--rate-limit-group"));
+        assert_eq!(limited(&args), 0);
     }
 
     #[test]

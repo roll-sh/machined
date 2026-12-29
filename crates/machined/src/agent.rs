@@ -431,6 +431,9 @@ impl<R: Runtime> Agent<R> {
                 own_users: true,
                 copies: true,
                 resize_disk: self.storage.replication(),
+                root: true,
+                guest_bridge: self.runtime.guest_bridge(),
+                spare: true,
             },
             ..usage::facts(
                 &self.runtime.host().await,

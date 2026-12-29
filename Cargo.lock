@@ -1107,6 +1107,7 @@ dependencies = [
  "machined-init",
  "machined-lazy",
  "machined-proto",
+ "memchr",
  "nix",
  "rcgen",
  "reqwest",

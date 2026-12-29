@@ -3,8 +3,8 @@
 //!
 //! The installer bundle (`deploy/bundle.sh`) is downloaded to the state dir, bounded by
 //! [`MAX_BUNDLE`] and hashed as it comes; nothing else is touched until its SHA-256 is the one
-//! the control plane named. Then `machined` and `machined-init` are unpacked next to the files
-//! they replace (so the swap is a `rename` on one filesystem), the new `machined --version` must
+//! the control plane named. Then `machined`, `machined-init` and the guest kernel (when the
+//! bundle has one) are unpacked next to the files they replace (so the swap is a `rename` on one filesystem), the new `machined --version` must
 //! run and name the build asked for, and only then is each old file kept as `<name>.prev` and
 //! the new one renamed over it. Any failure before the swap leaves every file as it was.
 //!
@@ -36,6 +36,9 @@ pub struct Paths {
     pub binary: PathBuf,
     /// `/usr/local/lib/machined/machined-init`: a VM's PID 1.
     pub init: PathBuf,
+    /// `/usr/local/lib/machined/vmlinux`: a VM's kernel. A VM that runs or sleeps keeps the one it
+    /// booted, which is in its memory.
+    pub kernel: PathBuf,
 }
 
 impl Default for Paths {
@@ -43,15 +46,17 @@ impl Default for Paths {
         Paths {
             binary: PathBuf::from("/usr/local/bin/machined"),
             init: PathBuf::from("/usr/local/lib/machined/machined-init"),
+            kernel: PathBuf::from("/usr/local/lib/machined/vmlinux"),
         }
     }
 }
 
 impl Paths {
-    /// The two files, each with where its new version is staged (beside it) and its old one
-    /// kept (`.prev`).
-    fn files(&self) -> [File; 2] {
+    /// The files, each with where its new version is staged (beside it) and its old one kept
+    /// (`.prev`), in the order they're replaced. A bundle may have no kernel: the host keeps its.
+    fn files(&self) -> [File; 3] {
         [
+            File::of(&self.kernel, "vmlinux"),
             File::of(&self.init, "machined-init"),
             File::of(&self.binary, "machined"),
         ]
@@ -61,6 +66,7 @@ impl Paths {
 struct File {
     /// Its name in the bundle.
     name: &'static str,
+    optional: bool,
     dest: PathBuf,
     staged: PathBuf,
     prev: PathBuf,
@@ -74,6 +80,7 @@ impl File {
             .unwrap_or_else(|| name.to_string());
         File {
             name,
+            optional: name == "vmlinux",
             dest: dest.to_path_buf(),
             staged: dest.with_file_name(format!(".{file}.update")),
             prev: dest.with_file_name(format!("{file}.prev")),
@@ -176,9 +183,9 @@ async fn fetch(http: &reqwest::Client, url: &Secret, sha256: &str, to: &Path) ->
     Ok(())
 }
 
-/// Unpacks `machined` and `machined-init` from the bundle beside the files they replace, as
+/// Unpacks `machined`, `machined-init` and `vmlinux` from the bundle beside the files they replace, as
 /// `.<name>.update` (0755). Nothing else in the bundle is read past its header; links, devices
-/// and paths other than those two names are refused or skipped.
+/// and paths other than those names are refused or skipped.
 pub fn unpack(bundle: &Path, paths: &Paths) -> Result<(), Error> {
     let result = unpack_to(bundle, paths);
     if result.is_err() {
@@ -192,7 +199,7 @@ fn unpack_to(bundle: &Path, paths: &Paths) -> Result<(), Error> {
     let f = std::fs::File::open(bundle).map_err(|e| format!("reading the bundle: {e}"))?;
     let gz = flate2::read::GzDecoder::new(f).take(MAX_UNPACKED);
     let mut archive = tar::Archive::new(gz);
-    let mut found = [false; 2];
+    let mut found = [false; 3];
     let entries = archive
         .entries()
         .map_err(|e| format!("reading the bundle: {e}"))?;
@@ -241,7 +248,7 @@ fn unpack_to(bundle: &Path, paths: &Paths) -> Result<(), Error> {
         set_executable(staged)?;
     }
     for (f, found) in files.iter().zip(found) {
-        if !found {
+        if !found && !f.optional {
             return Err(format!("the bundle has no {}", f.name));
         }
     }
@@ -288,7 +295,7 @@ pub async fn check_version(paths: &Paths, version: &str) -> Result<(), Error> {
 }
 
 async fn says(paths: &Paths, version: &str) -> Result<(), Error> {
-    let staged = &paths.files()[1].staged;
+    let [_, _, File { staged, .. }] = &paths.files();
     let run = crate::child::tokio(staged)
         .arg("--version")
         .stdin(std::process::Stdio::null())
@@ -320,7 +327,7 @@ async fn says(paths: &Paths, version: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Everything that needs no quiet host: the bundle downloaded into `work` and checked, and both
+/// Everything that needs no quiet host: the bundle downloaded into `work` and checked, and the
 /// files staged beside the ones they replace. On any failure nothing stays staged.
 pub async fn prepare(
     http: &reqwest::Client,
@@ -340,17 +347,27 @@ pub async fn prepare(
 
 /// Puts the staged files in place: each old file is kept as `<name>.prev` (a hard link, or a
 /// copy), then the new one is renamed over it, which is atomic: whoever opens the path gets the
-/// old file or the new one, never part of either. `machined-init` goes first; when `machined`
-/// can't follow, `machined-init` is put back.
+/// old file or the new one, never part of either. `machined` goes last; when one can't follow,
+/// those before it are put back.
 pub fn swap(paths: &Paths) -> Result<(), Error> {
-    let [init, binary] = paths.files();
-    replace(&init)?;
-    if let Err(e) = replace(&binary) {
-        if let Err(back) = restore(&init) {
-            tracing::warn!(error = %back, "putting machined-init back");
+    let files = paths.files();
+    let mut done: Vec<&File> = Vec::new();
+    for f in &files {
+        if f.optional && !f.staged.exists() {
+            // What an earlier update kept isn't this one's to put back.
+            let _ = std::fs::remove_file(&f.prev);
+            continue;
         }
-        discard(paths);
-        return Err(e);
+        if let Err(e) = replace(f) {
+            for f in done.iter().rev().filter(|f| f.prev.exists()) {
+                if let Err(back) = restore(f) {
+                    tracing::warn!(error = %back, "putting {} back", f.name);
+                }
+            }
+            discard(paths);
+            return Err(e);
+        }
+        done.push(f);
     }
     Ok(())
 }
@@ -376,13 +393,15 @@ fn keep(dest: &Path, prev: &Path) -> Result<(), Error> {
 }
 
 /// Puts the `.prev` files back: the new machined doesn't work. `machined` goes first, whatever
-/// happens to `machined-init`, which may not have been there before.
+/// happens to the others, which may not have been there before.
 #[cfg(target_os = "linux")]
 pub fn undo(paths: &Paths) -> Result<(), Error> {
-    let [init, binary] = paths.files();
+    let [kernel, init, binary] = paths.files();
     restore(&binary)?;
-    if init.prev.exists() {
-        restore(&init)?;
+    for f in [init, kernel] {
+        if f.prev.exists() {
+            restore(&f)?;
+        }
     }
     Ok(())
 }
@@ -477,6 +496,7 @@ mod tests {
         let p = Paths {
             binary: dir.join("bin/machined"),
             init: dir.join("lib/machined/machined-init"),
+            kernel: dir.join("lib/machined/vmlinux"),
         };
         std::fs::create_dir_all(p.binary.parent().unwrap()).unwrap();
         std::fs::create_dir_all(p.init.parent().unwrap()).unwrap();
@@ -561,7 +581,7 @@ mod tests {
             if !had_init {
                 std::fs::remove_file(&p.init).unwrap();
             }
-            for f in p.files() {
+            for f in p.files().iter().filter(|f| !f.optional) {
                 std::fs::write(&f.staged, "new").unwrap();
             }
             swap(&p).unwrap();
@@ -571,6 +591,41 @@ mod tests {
             let init = if had_init { "old init" } else { "new" };
             assert_eq!(std::fs::read_to_string(&p.init).unwrap(), init);
         }
+    }
+
+    /// A bundle's kernel replaces the host's, and is put back with the rest; without one the
+    /// host's stays, and an undo leaves it alone.
+    #[test]
+    fn a_bundle_may_bring_a_guest_kernel() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = host(dir.path());
+        let stage = |kernel: bool| {
+            std::fs::write(&p.kernel, "old kernel").unwrap();
+            for f in p.files().iter().filter(|f| kernel || !f.optional) {
+                std::fs::write(&f.staged, "new").unwrap();
+            }
+        };
+        let read = |f: &Path| std::fs::read_to_string(f).unwrap();
+        stage(true);
+        swap(&p).unwrap();
+        assert_eq!(read(&p.kernel), "new");
+        assert_eq!(read(&prev(&p.kernel)), "old kernel");
+        // machined can't be replaced: the others are back.
+        stage(true);
+        std::fs::write(&p.init, "old init").unwrap();
+        std::fs::remove_file(&p.binary).unwrap();
+        std::fs::create_dir(&p.binary).unwrap();
+        swap(&p).unwrap_err();
+        assert_eq!(
+            (read(&p.kernel), read(&p.init)),
+            ("old kernel".into(), "old init".into())
+        );
+        std::fs::remove_dir(&p.binary).unwrap();
+        std::fs::write(&p.binary, "old machined").unwrap();
+        stage(false);
+        swap(&p).unwrap();
+        assert_eq!(read(&p.kernel), "old kernel");
+        assert!(!prev(&p.kernel).exists());
     }
 
     #[tokio::test]
@@ -597,13 +652,13 @@ mod tests {
         let err = check_version(&p, "fedcba987654").await.unwrap_err();
         assert!(err.contains("not fedcba987654"), "{err}");
 
-        for (f, old) in [(&p.binary, "old machined"), (&p.init, "old init")] {
+        for (f, old, name) in [
+            (&p.binary, "old machined", "machined"),
+            (&p.init, "old init", "machined-init"),
+        ] {
             assert_eq!(std::fs::read_to_string(f).unwrap(), old);
-            assert_eq!(
-                names(f.parent().unwrap()).len(),
-                1,
-                "nothing staged or kept"
-            );
+            let there = names(f.parent().unwrap());
+            assert_eq!(there, [name], "nothing staged or kept");
         }
         assert!(names(&work).is_empty());
     }

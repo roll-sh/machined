@@ -6,6 +6,7 @@
 //! room), stops it only when the sleep fails, and checks again.
 //!
 //! Which machine, in order ([`order`]):
+//! 0. Spare machines (`MachineSpec::spare`) before every other: they run on what's left.
 //! 1. Shared machines before VMs. A VM counts for what it holds (its balloon gives back what
 //!    its guest frees, and the control plane places by that plus a margin), so one that grows
 //!    back can cause this too; it's slept after every shared machine, by the same rules.
@@ -34,6 +35,7 @@ pub const MAX_SAMPLES: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub id: String,
+    pub spare: bool,
     pub vm: bool,
     /// Its size's memory.
     pub size_bytes: u64,
@@ -46,6 +48,7 @@ pub struct Candidate {
 pub fn order(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
     candidates.sort_by_key(|c| {
         (
+            !c.spare,
             c.vm,
             c.memory_bytes.saturating_mul(2) < c.size_bytes,
             Reverse(c.growth_bytes),
@@ -103,7 +106,7 @@ impl<R: Runtime> Agent<R> {
                 return Ok(());
             }
             let usage = self.runtime.usage().await;
-            let specs: std::collections::HashMap<String, (Tier, u64)> = self
+            let specs: std::collections::HashMap<String, (Tier, bool, u64)> = self
                 .shared()
                 .store
                 .machines()?
@@ -111,7 +114,11 @@ impl<R: Runtime> Agent<R> {
                 .map(|m| {
                     (
                         m.spec.id,
-                        (m.spec.tier, crate::memory::memory_limit(m.spec.size)),
+                        (
+                            m.spec.tier,
+                            m.spec.spare,
+                            crate::memory::memory_limit(m.spec.size),
+                        ),
                     )
                 })
                 .collect();
@@ -123,9 +130,10 @@ impl<R: Runtime> Agent<R> {
                 usage
                     .iter()
                     .filter_map(|u| {
-                        let (tier, size_bytes) = *specs.get(&u.id)?;
+                        let (tier, spare, size_bytes) = *specs.get(&u.id)?;
                         Some(Candidate {
                             id: u.id.clone(),
+                            spare,
                             vm: tier == Tier::Vm,
                             size_bytes,
                             memory_bytes: u.memory_bytes,
@@ -151,9 +159,14 @@ impl<R: Runtime> Agent<R> {
                 if self.unserved(&c.id).await {
                     continue;
                 }
+                let chosen = if c.spare {
+                    "machine runs on what the others leave: its use grew"
+                } else {
+                    "machine's use grew the most lately"
+                };
                 let why = format!(
                     "the host was short of memory ({} MiB available, under {} MiB), and this \
-                     machine's use grew the most lately (by {} MiB, to {} MiB of its {} MiB)",
+                     {chosen} (by {} MiB, to {} MiB of its {} MiB)",
                     host.memory_available_bytes >> 20,
                     floor >> 20,
                     c.growth_bytes >> 20,
@@ -210,6 +223,7 @@ mod tests {
     fn c(id: &str, vm: bool, size_mib: u64, memory_mib: u64, growth_mib: u64) -> Candidate {
         Candidate {
             id: id.into(),
+            spare: false,
             vm,
             size_bytes: size_mib << 20,
             memory_bytes: memory_mib << 20,
@@ -230,6 +244,18 @@ mod tests {
                 c("vm", true, 32_768, 30_000, 30_000),
             ]),
             ["grew", "big_steady", "vm"]
+        );
+    }
+
+    #[test]
+    fn a_spare_machine_goes_before_any_other() {
+        let spare = Candidate {
+            spare: true,
+            ..c("ci", true, 8_192, 1_000, 0)
+        };
+        assert_eq!(
+            ids(vec![c("grew", false, 4_096, 3_500, 3_000), spare]),
+            ["ci", "grew"]
         );
     }
 

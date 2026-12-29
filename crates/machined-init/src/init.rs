@@ -626,8 +626,8 @@ fn docker_gid() -> Option<libc::gid_t> {
     })
 }
 
-/// Docker without bridge networking: the guest kernel has no netfilter or bridge (see the
-/// README), so containers use `--network host`. Its data lives on the home disk.
+/// Docker, with its bridge where the kernel and the image can ([`machined_init::docker_network`]).
+/// Its data lives on the home disk.
 fn start_dockerd(dockerd: &str, config: &GuestConfig) {
     let data = format!("{}/{DOCKER_DATA}", config.home.trim_end_matches('/'));
     let _ = fs::create_dir_all("/var/log");
@@ -639,14 +639,14 @@ fn start_dockerd(dockerd: &str, config: &GuestConfig) {
         Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
         Err(_) => (Stdio::null(), Stdio::null()),
     };
+    let iptables = DEFAULT_PATH
+        .split(':')
+        .any(|dir| Path::new(dir).join("iptables").exists());
+    let network =
+        machined_init::docker_network(Path::new("/proc/net/netfilter").exists(), iptables);
     let spawned = Command::new(dockerd)
-        .args([
-            "--data-root",
-            &data,
-            "--bridge=none",
-            "--iptables=false",
-            "--ip6tables=false",
-        ])
+        .args(["--data-root", &data])
+        .args(network)
         .env_clear()
         .env("PATH", DEFAULT_PATH)
         .stdin(Stdio::null())

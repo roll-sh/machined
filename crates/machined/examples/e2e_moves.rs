@@ -1551,6 +1551,8 @@ impl Placed {
             metadata: Default::default(),
             network: NetworkPolicy::Public,
             own_users: None,
+            root: false,
+            spare: false,
             address: Some(self.addr.to_string()),
             generation,
         }
