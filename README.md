@@ -280,7 +280,8 @@ user: each one is a machine running `roll agent up`.
     ordinary way (an image without `iptables` keeps `--bridge=none`). Its release ends in `-roll`,
     which machined reads from the file and says in its facts (`features.guest_bridge`). An update
     replaces it like `machined-init`, keeping `.prev`; a VM that runs or sleeps keeps the kernel in
-    its memory until its next cold boot. Without it, the installer fetches Cloud Hypervisor's own,
+    its memory until its next cold boot. A machined from before 7793727 doesn't know the kernel and
+    leaves it out of its update: the update after that one brings it. Without it, the installer fetches Cloud Hypervisor's own,
     which has no netfilter and no bridge: `dockerd` runs with `--bridge=none --iptables=false`, and
     containers get only `lo` unless they use `--network host`.
   - **Root in a VM** (`spec.root`, VMs only, never with `own_users`; `features.root` says the host
