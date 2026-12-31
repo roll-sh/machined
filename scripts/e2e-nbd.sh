@@ -10,5 +10,6 @@ docker run --rm --privileged --network host -v "$PWD":/src -v machined-nbd-targe
     modprobe nbd nbds_max=64 2>/dev/null || :
     ls /dev/nbd* >/dev/null || { echo "no /dev/nbd*: the kernel has no NBD"; exit 1; }
     apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake e2fsprogs >/dev/null
-    cargo test -p machined-lazy --test nbd -- --include-ignored'
+    # One at a time: one of them cuts the sockets its process has.
+    cargo test -p machined-lazy --test nbd -- --include-ignored --test-threads=1'
 echo "e2e-nbd: PASS"
