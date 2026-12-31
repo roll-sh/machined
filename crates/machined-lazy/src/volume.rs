@@ -246,22 +246,82 @@ fn io(context: &str) -> impl Fn(std::io::Error) -> Error + '_ {
     move |e| Error::Io(std::io::Error::new(e.kind(), format!("{context}: {e}")))
 }
 
+/// The most given back of a file at once, and never across a multiple of it.
+///
+/// ZFS can stop for good, with every disk on the host, when a range is given back that spans two
+/// or more of a file's level 2 indirect blocks while what was written there is still on its way
+/// to the drives (openzfs/zfs#20398, in every release so far). One of those covers `recordsize` x
+/// 2^20: 32 GiB with the host's 32 KiB records. Up to 8 GiB of them, ZFS frees in one step, and
+/// never searches backwards for what to free, which has the same fault.
+const GIVE_BACK: u64 = 8 << 30;
+
+/// The same, for what was written a moment ago: one level 1 indirect block's worth (32 KiB
+/// records), so ZFS never has to look for others in between.
+const GIVE_BACK_FRESH: u64 = 32 << 20;
+
+/// `len` bytes at `offset` as ranges that don't cross a multiple of `by`.
+fn pieces(offset: u64, len: u64, by: u64) -> impl Iterator<Item = (u64, u64)> {
+    let end = offset + len;
+    let mut at = offset;
+    std::iter::from_fn(move || {
+        (at < end).then(|| {
+            let n = (by - at % by).min(end - at);
+            at += n;
+            (at - n, n)
+        })
+    })
+}
+
 /// Gives a range of a file back (a hole), or writes zeros where holes can't be made.
 fn zero_range(file: &File, offset: u64, len: u64) -> Result<()> {
+    pieces(offset, len, GIVE_BACK).try_for_each(|(at, n)| zero_piece(file, at, n))
+}
+
+/// Empties a file that may hold a lot, written just now: never by truncating it whole (see
+/// [`GIVE_BACK`]). Its length is `size` then.
+fn empty(file: &File, size: u64) -> std::io::Result<()> {
+    let was = file.metadata()?.len();
     #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let r = unsafe {
-            libc::fallocate(
-                file.as_raw_fd(),
-                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                offset as libc::off_t,
-                len as libc::off_t,
-            )
-        };
-        if r == 0 {
-            return Ok(());
-        }
+    if pieces(0, was, GIVE_BACK).all(|(at, n)| punch(file, at, n)) {
+        return file.set_len(size);
+    }
+    if was > 0 {
+        file.set_len(0)?;
+    }
+    file.set_len(size)
+}
+
+/// Removes a file that may hold a lot, emptied first (see [`GIVE_BACK`]).
+fn remove(path: &Path) -> std::io::Result<()> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(f) => empty(&f, 0)?,
+        Err(e) if gone(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    std::fs::remove_file(path).or_else(|e| if gone(&e) { Ok(()) } else { Err(e) })
+}
+
+/// Makes a hole; false where the filesystem can't.
+#[cfg(target_os = "linux")]
+fn punch(file: &File, offset: u64, len: u64) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a descriptor we own.
+    let r = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset as libc::off_t,
+            len as libc::off_t,
+        )
+    };
+    r == 0
+}
+
+fn zero_piece(file: &File, offset: u64, len: u64) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if punch(file, offset, len) {
+        return Ok(());
     }
     #[cfg(target_os = "macos")]
     {
@@ -323,12 +383,7 @@ impl Volume {
         }
         if fresh {
             for p in [&files.data, &files.live, &files.durable] {
-                match std::fs::remove_file(p) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(io("clearing a volume")(e));
-                    }
-                    _ => {}
-                }
+                remove(p).map_err(io("clearing a volume"))?;
             }
         }
         let opts = || {
@@ -355,12 +410,7 @@ impl Volume {
         let capture = opts()
             .open(&files.capture)
             .map_err(io("opening a volume's capture"))?;
-        capture
-            .set_len(0)
-            .map_err(io("emptying a volume's capture"))?;
-        capture
-            .set_len(size)
-            .map_err(io("sizing a volume's capture"))?;
+        empty(&capture, size).map_err(io("emptying a volume's capture"))?;
         let boot = ctx.boot.clone();
         let mut header = [0u8; BOOT_LEN];
         let _ = live.read_at(&mut header, 0);
@@ -779,8 +829,16 @@ impl Volume {
             }
             Captured::Zero => Aside::Zero,
         };
-        if let Some(f) = &mut self.meta().freeze {
-            f.captured.insert(c, aside);
+        let kept = match &mut self.meta().freeze {
+            Some(f) => {
+                f.captured.insert(c, aside);
+                true
+            }
+            None => false,
+        };
+        // Thawed meanwhile: nobody reads the copy, and nobody else gives it back.
+        if !kept && matches!(aside, Aside::File) {
+            self.give_back(&[c]);
         }
         Ok(())
     }
@@ -997,11 +1055,27 @@ impl Volume {
     /// epoch.
     pub fn thaw(&self) -> Option<u64> {
         let f = self.meta().freeze.take()?;
-        if !f.captured.is_empty() {
-            let _ = self.capture.set_len(0);
-            let _ = self.capture.set_len(self.size());
-        }
+        let mut copied: Vec<u32> = f
+            .captured
+            .iter()
+            .filter(|(_, a)| matches!(a, Aside::File))
+            .map(|(c, _)| *c)
+            .collect();
+        copied.sort_unstable();
+        self.give_back(&copied);
         Some(f.k)
+    }
+
+    /// Gives back what the capture file holds of `chunks` (in order), and only that. What can't
+    /// be given back only takes room until the next copy there, or the next open.
+    fn give_back(&self, chunks: &[u32]) {
+        let chunk = u64::from(self.chunk);
+        for run in chunks.chunk_by(|a, b| a + 1 == *b) {
+            let (at, len) = (u64::from(run[0]) * chunk, run.len() as u64 * chunk);
+            for (at, n) in pieces(at, len, GIVE_BACK_FRESH) {
+                let _ = zero_piece(&self.capture, at, n);
+            }
+        }
     }
 
     /// A snapshot taken at freeze `k` is in object storage and the control plane holds it:
@@ -1120,5 +1194,54 @@ impl Volume {
 
     pub fn ids(&self) -> Vec<BlobId> {
         self.meta().base.iter().flatten().map(|b| b.id).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn what_is_given_back_never_crosses_a_boundary() {
+        let all: Vec<_> = pieces(5 * GIB, 100 * GIB, GIVE_BACK).collect();
+        assert_eq!(all[0], (5 * GIB, 3 * GIB));
+        assert_eq!(all.last(), Some(&(104 * GIB, GIB)));
+        let mut at = 5 * GIB;
+        for (start, len) in all {
+            assert_eq!(start, at, "in order, with nothing left out");
+            assert!(len > 0);
+            assert_eq!(start / GIVE_BACK, (start + len - 1) / GIVE_BACK);
+            at += len;
+        }
+        assert_eq!(at, 105 * GIB);
+        assert_eq!(pieces(0, 0, GIVE_BACK).count(), 0);
+        assert_eq!(pieces(4096, 4096, GIVE_BACK).count(), 1);
+    }
+
+    #[test]
+    fn an_emptied_file_reads_as_zeros_and_a_removed_one_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        // Over a boundary, sparse.
+        file.write_all_at(&[7; 8192], GIVE_BACK - 4096).unwrap();
+        file.write_all_at(&[7; 4096], 0).unwrap();
+        empty(&file, GIVE_BACK + 8192).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), GIVE_BACK + 8192);
+        let mut buf = [1; 8192];
+        for at in [0, GIVE_BACK - 4096, GIVE_BACK] {
+            file.read_exact_at(&mut buf, at).unwrap();
+            assert!(all_zero(&buf), "at {at}");
+        }
+        remove(&path).unwrap();
+        assert!(!path.exists());
+        remove(&path).unwrap();
     }
 }

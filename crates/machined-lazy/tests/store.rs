@@ -8,6 +8,7 @@ use machined_lazy::cache::{Cache, Plain};
 use machined_lazy::crypto::DomainKey;
 use machined_lazy::fetch::Fetcher;
 use machined_lazy::objects::Memory;
+use machined_lazy::volume::Frozen;
 use machined_lazy::{Disks, Store, VolumeSpec};
 
 const CHUNK: u32 = 64 << 10;
@@ -232,6 +233,51 @@ async fn a_snapshot_is_one_instant_while_writes_go_on() {
     .await
     .unwrap();
     assert_eq!(read(&e, "home", 0, before.len()).await, before);
+}
+
+#[tokio::test]
+async fn copies_made_for_a_snapshot_are_given_back_after_it() {
+    let bucket = Arc::new(Memory::new());
+    let h = host(&bucket, "boot");
+    let d = h.create("m_1", "d_one", &key(1)).await;
+    let home = d.volume("home").unwrap().clone();
+    let size = home.size();
+    let chunk = u64::from(CHUNK);
+    let copies = std::fs::read_dir(h.machine_dir("m_1"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.ends_with("home.capture"))
+        .unwrap();
+    // Side by side, alone, and the last one; again, so a round never sees the one before.
+    let chunks = [0, 1, 2, 9, size / chunk - 1];
+    for round in 1u8..4 {
+        for c in chunks {
+            home.write(c * chunk, &vec![round; CHUNK as usize])
+                .await
+                .unwrap();
+        }
+        home.freeze();
+        for c in chunks {
+            home.write(c * chunk, &vec![100 + round; CHUNK as usize])
+                .await
+                .unwrap();
+        }
+        for c in chunks {
+            let Frozen::Data(was) = home.frozen(c as u32).await.unwrap() else {
+                panic!("chunk {c} was a hole");
+            };
+            assert!(was.iter().all(|b| *b == round), "chunk {c} as it was");
+        }
+        assert!(std::fs::read(&copies).unwrap().iter().any(|b| *b != 0));
+        home.thaw().unwrap();
+        let left = std::fs::read(&copies).unwrap();
+        assert_eq!(left.len() as u64, size);
+        assert!(left.iter().all(|b| *b == 0), "copies left after the thaw");
+        for c in chunks {
+            let now = read(&d, "home", c * chunk, CHUNK as usize).await;
+            assert!(now.iter().all(|b| *b == 100 + round), "chunk {c} now");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
