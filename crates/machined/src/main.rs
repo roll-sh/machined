@@ -642,7 +642,7 @@ async fn real(
         (None, true) => anyhow::bail!("--wireguard needs --private-addr (the tunnel's address)"),
         (_, false) => None,
     };
-    let fabric = Arc::new(Fabric::new(args.dns, private_iface, egress));
+    let fabric = Arc::new(Fabric::new(args.dns, private_iface, egress, args.aws));
     let registry = Arc::new(Registry::new(config.data_dir.join("images"))?);
     let shared = Gvisor::new(
         gvisor::Options {

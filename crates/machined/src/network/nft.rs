@@ -191,6 +191,29 @@ table bridge machined {{
     out
 }
 
+/// What a host that pays for what it sends (`--aws`) lets all its machines send together: a
+/// first few GB as they come, then this steadily (3.6 GB an hour). Small packets always go: a
+/// machine that downloads, or answers requests, never waits for one that uploads. A table of its
+/// own, so the allowance isn't fresh with every change of the machines' rules.
+const PAID_RATE: &str = "1 mbytes/second";
+const PAID_BURST: &str = "2000 mbytes";
+const PAID_SMALL: u32 = 256;
+
+pub fn paid_egress() -> String {
+    format!(
+        r#"table inet machined_paid
+delete table inet machined_paid
+
+table inet machined_paid {{
+    chain forward {{
+        type filter hook forward priority filter + 10; policy accept;
+        iifname "{BRIDGE}" oifname != "{BRIDGE}" meta length > {PAID_SMALL} limit rate over {PAID_RATE} burst {PAID_BURST} drop
+    }}
+}}
+"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

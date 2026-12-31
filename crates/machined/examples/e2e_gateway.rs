@@ -273,6 +273,7 @@ async fn host(private_addr: &str, vip: &str) -> i32 {
             wireguard: false,
             via: vec![],
         }),
+        false,
     );
     if let Err(e) = fabric.adopt(&[], &Default::default()).await {
         println!("err: {e}");

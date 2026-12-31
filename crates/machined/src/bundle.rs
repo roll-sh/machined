@@ -14,6 +14,20 @@ pub const UID: u32 = 1000;
 pub const GID: u32 = 1000;
 const CPU_PERIOD_US: u64 = 100_000;
 const PIDS: i64 = 8192;
+/// What a sandbox sees of its processor: what every one the fleet uses can do (our own AMD
+/// Ryzen 5000 and later, and AWS's AMD EPYC of the third generation and later). gVisor restores
+/// a checkpoint only where every feature it was made with exists, so without this a sandbox's
+/// programs start again when it changes kinds of server. Left out are only what programs don't
+/// use (`monitor`, `svm`, counters…), a few that need the kernel's say (`pku`, `umip`), and
+/// `erms`/`fsrm`, which libraries copy memory well without. A name the host lacks is ignored;
+/// one gVisor doesn't know fails the start. `osxsave` must stay, or programs find no AVX.
+const CPU_FEATURES: &str = "\
+    fpu,vme,de,pse,tsc,msr,pae,mce,cx8,apic,sep,mtrr,pge,mca,cmov,pat,pse36,clflush,mmx,\
+    fxsr,sse,sse2,ht,syscall,nx,mmxext,fxsr_opt,pdpe1gb,rdtscp,lm,pni,pclmulqdq,ssse3,\
+    fma,cx16,sse4_1,sse4_2,x2apic,movbe,popcnt,aes,xsave,avx,f16c,rdrand,lahf_lm,\
+    cmp_legacy,cr8_legacy,abm,sse4a,misalignsse,3dnowprefetch,topoext,bmi1,avx2,smep,\
+    bmi2,invpcid,rdseed,adx,smap,clwb,sha_ni,xsaveopt,xsavec,xgetbv1,vaes,vpclmulqdq,\
+    rdpid,osxsave";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Who owns the machine's home disk: its uid and gid.
@@ -97,7 +111,7 @@ pub fn config(inputs: &Inputs<'_>) -> Result<Value, String> {
     let path = |p: &Path| p.to_string_lossy().into_owned();
     let memory_bytes = spec.size.memory_mb.saturating_mul(1 << 20);
     let (user, capabilities) = process_user(spec);
-    Ok(json!({
+    let mut config = json!({
         "ociVersion": "1.0.2",
         "process": {
             "terminal": false,
@@ -144,7 +158,12 @@ pub fn config(inputs: &Inputs<'_>) -> Result<Value, String> {
                 "pids": { "limit": PIDS }
             }
         }
-    }))
+    });
+    // gVisor has it for x86-64 only, and refuses to start with it elsewhere.
+    if cfg!(target_arch = "x86_64") {
+        config["annotations"] = json!({ "dev.gvisor.internal.cpufeatures": CPU_FEATURES });
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -203,6 +222,13 @@ mod tests {
             process["env"],
             json!(["PATH=/opt/bin", "TOKEN=secret", "HOME=/home/roll"])
         );
+        if cfg!(target_arch = "x86_64") {
+            let features = config["annotations"]["dev.gvisor.internal.cpufeatures"]
+                .as_str()
+                .unwrap();
+            assert!(features.split(',').all(|f| f == f.trim() && !f.is_empty()));
+            assert!(features.split(',').any(|f| f == "osxsave"));
+        }
         let resources = &config["linux"]["resources"];
         assert_eq!(resources["memory"]["limit"], 512 << 20);
         assert_eq!(

@@ -48,6 +48,9 @@ pub struct Fabric {
     private_iface: Option<String>,
     /// How fleet machines' traffic reaches the egress gateways (`--gateway`).
     egress: Option<super::gateway::Egress>,
+    /// Whether what machines send costs by the GB here (`--aws`): `nft::paid_egress`.
+    paid: bool,
+    paid_set: OnceCell<()>,
     nets: Mutex<HashMap<String, Net>>,
     /// Serializes rendering and applying the ruleset.
     firewall: tokio::sync::Mutex<()>,
@@ -64,11 +67,14 @@ impl Fabric {
         dns: Vec<Ipv4Addr>,
         private_iface: Option<String>,
         egress: Option<super::gateway::Egress>,
+        paid: bool,
     ) -> Fabric {
         Fabric {
             dns,
             private_iface,
             egress,
+            paid,
+            paid_set: OnceCell::new(),
             nets: Mutex::default(),
             firewall: tokio::sync::Mutex::default(),
             allowed: proxy::Allowed::default(),
@@ -106,6 +112,12 @@ impl Fabric {
             self.route(*m).await?;
         }
         self.apply().await?;
+        if self.paid {
+            self.paid_set
+                .get_or_try_init(|| async { setup::apply(&nft::paid_egress()).await })
+                .await
+                .map_err(|e| internal("limiting what machines send", e))?;
+        }
         self.proxy
             .get_or_try_init(|| proxy::start(self.allowed.clone()))
             .await

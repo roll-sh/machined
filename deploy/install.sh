@@ -61,7 +61,9 @@
 #   tunnel's interface wg-roll with --private-addr (a /32 in the tunnel network), and its key
 #   on this server (/etc/wireguard/wg-roll.key, 0600); only the public key leaves, in the
 #   facts. The gateways' peer comes from the control plane. --gateway is then the VIP reached
-#   through the tunnel, and --via-gateway the vRack's range.
+#   through the tunnel, and --via-gateway the vRack's range. Without --zfs-disks the pool is
+#   made on the instance's one empty disk, whatever it's called. What machines send is limited
+#   (2 GB as it comes, then 1 MB a second for all of them together): AWS bills it by the GB.
 #
 # Host swap (README, "Memory"): zswap, and an encrypted swap file on the system disk
 # (/var/lib/machined-swap/swap.img, --swap-gb, default half the memory up to 64; 0 for none).
@@ -328,7 +330,7 @@ apt-get install -y -qq --no-install-recommends nftables iproute2 xfsprogs e2fspr
   cryptsetup-bin fdisk
 setup_swap
 on_zfs=0
-[[ -n "$zfs_disks" || $zfs_free_space -eq 1 ]] && on_zfs=1
+[[ -n "$zfs_disks" || $zfs_free_space -eq 1 || $aws -eq 1 ]] && on_zfs=1
 if [[ $on_zfs -eq 1 ]]; then
   apt-get install -y -qq --no-install-recommends zfsutils-linux
   # `zfs mount -a` (machined-disks.service, at every boot) takes a lock in /etc/exports.d for
@@ -447,6 +449,24 @@ free_space_partitions() {
   done
 }
 
+# empty_disk: the one disk with nothing on it (an AWS instance's data volume: which name it gets
+# differs, and it may show up after the instance does).
+empty_disk() {
+  local d
+  for _ in $(seq 60); do
+    for d in $(lsblk -dnpro NAME,TYPE | awk '$2 == "disk" { print $1 }'); do
+      if [[ $(lsblk -nro NAME "$d" | wc -l) -eq 1 && -z "$(lsblk -dnro FSTYPE "$d" | tr -d '[:space:]')" ]] \
+          && ! blkid -p "$d" >/dev/null 2>&1; then
+        printf '%s\n' "$d"
+        return
+      fi
+    done
+    sleep 1
+  done
+  echo "no empty disk for machines' data" >&2
+  return 1
+}
+
 # make_pool: LUKS on each device (enrolling first: the key is the host's), and the pool on the
 # opened devices.
 make_pool() {
@@ -491,6 +511,8 @@ if [[ $on_zfs -eq 1 ]]; then
   if ! zpool list -H fleet >/dev/null 2>&1; then
     if [[ $zfs_free_space -eq 1 ]]; then
       zfs_disks=$(free_space_partitions) || exit $?
+    elif [[ -z "$zfs_disks" ]]; then
+      zfs_disks=$(empty_disk) || exit $?
     fi
     make_pool
   fi

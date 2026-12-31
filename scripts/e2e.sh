@@ -89,6 +89,7 @@ RUST_LOG=info,machined=debug target/debug/machined run \
   --runtime gvisor \
   --thrash-after-secs 10 \
   --disk-every-secs 5 \
+  --aws --imds-url http://127.0.0.1:9 \
   --allow-unencrypted >/tmp/machined.log 2>&1 &
 machined_pid=$!
 
@@ -102,6 +103,8 @@ if kill -0 "$cp_pid" 2>/dev/null; then
 fi
 kill "$machined_pid" 2>/dev/null || true
 wait 2>/dev/null || true
+# On a host that pays for what it sends (`--aws`), machines' sending is limited.
+nft list table inet machined_paid | grep "limit rate over" || { echo "FAIL: sending isn't limited"; status=1; }
 
 echo "== machined's log"
 cat /tmp/machined.log
