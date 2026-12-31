@@ -310,6 +310,68 @@ async fn a_device_outlives_its_connection() {
         .ok();
 }
 
+/// Many machines that come at once each get a device of their own: a peak ending, or a host whose
+/// machines all leave. Run by `scripts/e2e-nbd.sh`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "needs root and the kernel's nbd"]
+async fn volumes_served_at_once_each_get_a_device() {
+    const AT_ONCE: usize = 24;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(&dir.path().join("c"), u64::MAX, u64::MAX).unwrap();
+    let store = Arc::new(Store {
+        fetcher: Arc::new(Fetcher::new(Arc::new(Memory::new()), cache)),
+        plain: Arc::new(Plain::new(MIB)),
+        chunk: 64 << 10,
+        packs_soft: machined_lazy::disks::PACKS_SOFT,
+        boot: Arc::from("b"),
+    });
+    let volumes: Vec<VolumeSpec> = (0..AT_ONCE)
+        .map(|n| VolumeSpec {
+            name: format!("v{n}"),
+            size: 16 * MIB,
+        })
+        .collect();
+    let disks = Disks::create(
+        store,
+        "m_1",
+        1,
+        "d_one",
+        Arc::new(DomainKey::new(&[1; 32])),
+        &volumes,
+        &dir.path().join("m"),
+    )
+    .await
+    .unwrap();
+    for _ in 0..5 {
+        let start = Arc::new(std::sync::Barrier::new(AT_ONCE));
+        let tasks: Vec<_> = volumes
+            .iter()
+            .map(|v| {
+                let (volume, start) = (disks.volume(&v.name).unwrap().clone(), start.clone());
+                let rt = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    start.wait();
+                    machined_lazy::nbd::attach(volume, &rt)
+                })
+            })
+            .collect();
+        let served: Vec<_> = tasks.into_iter().map(|t| t.join().unwrap()).collect();
+        let (served, failed): (Vec<_>, Vec<_>) = served.into_iter().partition(|r| r.is_ok());
+        let mut indices = std::collections::HashSet::new();
+        for a in served.into_iter().flatten() {
+            indices.insert(a.index);
+            machined_lazy::nbd::linux::disconnect(a.index).unwrap();
+            a.serving.await.unwrap().ok();
+        }
+        let failed: Vec<String> = failed
+            .into_iter()
+            .filter_map(|r| r.err().map(|e| e.to_string()))
+            .collect();
+        assert_eq!((indices.len(), failed), (AT_ONCE, vec![]));
+    }
+}
+
 /// A mounted disk gets larger under a program that writes to it all along, and takes more than it
 /// held before. Run by `scripts/e2e-nbd.sh`.
 #[cfg(target_os = "linux")]

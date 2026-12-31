@@ -534,7 +534,7 @@ pub mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use attach::{Attached, attach, free_device, reattach};
+pub use attach::{Attached, attach, free_devices, reattach};
 
 #[cfg(target_os = "linux")]
 pub use patience::{restore_all, served_again, settle};
@@ -805,9 +805,8 @@ mod attach {
         Err(last)
     }
 
-    /// A device that isn't serving anything (`/sys/block/nbd<n>` without a `pid`), lowest
-    /// first.
-    pub fn free_device() -> io::Result<u32> {
+    /// Devices that aren't serving anything (`/sys/block/nbd<n>` without a `pid`), lowest first.
+    pub fn free_devices() -> io::Result<Vec<u32>> {
         let mut free = Vec::new();
         for entry in std::fs::read_dir("/sys/block")? {
             let name = entry?.file_name().to_string_lossy().into_owned();
@@ -820,29 +819,31 @@ mod attach {
             }
         }
         free.sort_unstable();
-        free.first()
-            .copied()
-            .ok_or_else(|| io::Error::other("no free NBD device (nbds_max)"))
+        Ok(free)
     }
+
+    /// One device is picked and connected at a time: machines that come at once would all pick
+    /// the lowest free one.
+    static PICKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Serves `volume` as a new device, on `io`.
     pub fn attach(volume: Arc<Volume>, io: &tokio::runtime::Handle) -> io::Result<Attached> {
         let (kernel, ours) = pair()?;
-        let mut last = None;
-        // Another process can take the device we picked first: try a few.
-        for _ in 0..8 {
-            let index = free_device()?;
+        let picking = PICKING.lock().unwrap_or_else(|e| e.into_inner());
+        // One the kernel still lets go of, or another process took, is passed over.
+        for index in free_devices()? {
             match super::linux::connect(kernel.as_raw_fd(), volume.size(), Some(index)) {
                 Ok(index) => {
+                    drop(picking);
                     resend(index);
                     let serving = spawn_serving(io, index, volume, ours);
                     return Ok(Attached { index, serving });
                 }
-                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => last = Some(e),
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {}
                 Err(e) => return Err(e),
             }
         }
-        Err(last.unwrap_or_else(|| io::Error::other("no free NBD device")))
+        Err(io::Error::other("no free NBD device (nbds_max)"))
     }
 
     /// Serves `volume` again on device `index`, which a previous machined served, on a new
