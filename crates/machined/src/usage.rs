@@ -164,6 +164,12 @@ pub fn cgroup_stats(cgroup: &str) -> Option<(u64, u64)> {
     Some((memory, usec / 1000))
 }
 
+/// The memory machined itself holds, for its log (0 where there's no `/proc`).
+pub fn own_memory_mb() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    meminfo_kib(&status, "VmRSS") / 1024
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn meminfo_kib(meminfo: &str, key: &str) -> u64 {
     meminfo

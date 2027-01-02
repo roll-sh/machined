@@ -268,7 +268,11 @@ pub async fn watch() {
                 info!(drive = %name, "{said}");
             }
         }
-        info!(writing = %writers(&served(), &last, &line, secs), "the machines that wrote the most");
+        info!(
+            writing = %writers(&served(), &last, &line, secs),
+            machined_mb = crate::usage::own_memory_mb(),
+            "the machines that wrote the most"
+        );
         for (pool, txgs) in pools(proc) {
             let since = seen.get(&pool).copied().unwrap_or(0);
             let (longest, newest) = longest_txg(&txgs, since);

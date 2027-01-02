@@ -6,10 +6,24 @@
 //! cloud-hypervisor to the machine itself. A process with it never writes its memory to swap
 //! when its cgroup is full. A machine at its limit then has nothing to give back: it stands
 //! still, and is killed at the end, where without the mark it swaps and goes on.
+//!
+//! The mark can't come off between fork and exec: a process with anything to do there is forked,
+//! and a fork copies the page tables of all of machined's memory, with every other thread that
+//! needs memory waiting. machined grows for hours after it starts, and with it every `ip`,
+//! `mount` and `runsc` took longer: 0.5 to 1 s each after some hours, 23 s for a new machine that
+//! took 0.6 s before. So [`tokio`]'s processes are started by a thread without the mark, with
+//! nothing between fork and exec: std then uses `posix_spawn`, which copies nothing and takes as
+//! long however big machined is.
 
 use std::ffi::OsStr;
+use std::process::{ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
 
-/// A command whose process carries no mark of the thread that starts it.
+/// A start that takes longer is in the log: machines wait for a dozen of them.
+const SLOW: Duration = Duration::from_millis(250);
+
+/// A command whose process carries no mark of the thread that starts it. It forks: for what
+/// runs as machined starts or outside it, or has to do something of its own before exec.
 pub fn std(program: impl AsRef<OsStr>) -> std::process::Command {
     #[allow(unused_mut)]
     let mut command = std::process::Command::new(program);
@@ -28,9 +42,91 @@ pub fn std(program: impl AsRef<OsStr>) -> std::process::Command {
     command
 }
 
-/// [`std`], for tokio.
-pub fn tokio(program: impl AsRef<OsStr>) -> tokio::process::Command {
-    std(program).into()
+/// A command for tokio whose process carries no mark and is started without a fork.
+pub fn tokio(program: impl AsRef<OsStr>) -> Command {
+    Command(tokio::process::Command::new(program))
+}
+
+/// What machined uses of tokio's `Command`, every start of it on an unmarked thread. The inner
+/// one isn't reachable: started directly, its process would carry the caller's mark.
+pub struct Command(tokio::process::Command);
+
+impl Command {
+    pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        self.0.arg(arg);
+        self
+    }
+
+    pub fn args<A: AsRef<OsStr>>(&mut self, args: impl IntoIterator<Item = A>) -> &mut Self {
+        self.0.args(args);
+        self
+    }
+
+    pub fn stdin(&mut self, to: impl Into<Stdio>) -> &mut Self {
+        self.0.stdin(to);
+        self
+    }
+
+    pub fn stdout(&mut self, to: impl Into<Stdio>) -> &mut Self {
+        self.0.stdout(to);
+        self
+    }
+
+    pub fn stderr(&mut self, to: impl Into<Stdio>) -> &mut Self {
+        self.0.stderr(to);
+        self
+    }
+
+    pub fn kill_on_drop(&mut self, kill: bool) -> &mut Self {
+        self.0.kill_on_drop(kill);
+        self
+    }
+
+    /// Starts it. In a tokio runtime, as tokio's own.
+    pub fn spawn(&mut self) -> std::io::Result<tokio::process::Child> {
+        let started = Instant::now();
+        let child = unmarked(|| self.0.spawn())?;
+        let took = started.elapsed();
+        if took > SLOW {
+            tracing::warn!(
+                program = %self.0.as_std().get_program().to_string_lossy(),
+                ms = took.as_millis() as u64,
+                machined_mb = crate::usage::own_memory_mb(),
+                "a process was slow to start"
+            );
+        }
+        child
+    }
+
+    /// Its output once it ended; both piped, as tokio's own.
+    pub fn output(&mut self) -> impl Future<Output = std::io::Result<Output>> + use<> {
+        self.0.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = self.spawn();
+        async { child?.wait_with_output().await }
+    }
+
+    /// How it ended.
+    pub async fn status(&mut self) -> std::io::Result<ExitStatus> {
+        self.spawn()?.wait().await
+    }
+}
+
+/// Runs `start` on a thread of its own that isn't marked (a new thread has the mark of the one
+/// that made it), in the caller's runtime.
+fn unmarked<T: Send>(start: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    let runtime = tokio::runtime::Handle::try_current().map_err(std::io::Error::other)?;
+    std::thread::scope(|threads| {
+        std::thread::Builder::new()
+            .name("machined-start".into())
+            .spawn_scoped(threads, move || {
+                #[cfg(target_os = "linux")]
+                machined_lazy::nbd::not_io_flusher();
+                let _runtime = runtime.enter();
+                start()
+            })?
+            .join()
+            .map_err(|_| std::io::Error::other("the thread that starts processes panicked"))
+    })
 }
 
 #[cfg(test)]
@@ -84,6 +180,16 @@ mod tests {
             assert_eq!(flags(&own) & MARKS, MARKS, "this thread is marked");
             let out = super::std("cat").arg("/proc/self/stat").output().unwrap();
             assert_eq!(flags(&String::from_utf8_lossy(&out.stdout)) & MARKS, 0);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let out = runtime
+                .block_on(async { super::tokio("cat").arg("/proc/self/stat").output().await })
+                .unwrap();
+            assert_eq!(flags(&String::from_utf8_lossy(&out.stdout)) & MARKS, 0);
+            let own = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+            assert_eq!(flags(&own) & MARKS, MARKS, "this thread still is");
         })
         .join()
         .unwrap();

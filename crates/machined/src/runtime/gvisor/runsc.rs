@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use machined_proto::ErrorCode;
 use serde::Deserialize;
-use tokio::process::Command;
 
+use crate::child::Command;
 use crate::runtime::RuntimeError;
 
 pub struct Runsc {
