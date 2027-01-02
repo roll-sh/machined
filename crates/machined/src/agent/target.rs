@@ -545,8 +545,15 @@ impl<R: Runtime> Agent<R> {
                         relay::target(vmm, rd, wr, &sink).await
                     };
                     let (received, relayed) = tokio::join!(receive, relayed);
-                    relayed?;
-                    received.map_err(|e| format!("receiving the VM: {}", e.message))?;
+                    // A VMM that never listened says why itself.
+                    match (relayed, received) {
+                        (Ok(()), Ok(())) => {}
+                        (Err(relayed), Ok(())) => return Err(relayed),
+                        (Ok(()), Err(e)) => return Err(format!("receiving the VM: {}", e.message)),
+                        (Err(relayed), Err(e)) => {
+                            return Err(format!("{relayed}; receiving the VM: {}", e.message));
+                        }
+                    }
                     return self.arrived(m, MachineState::Running, wr).await;
                 }
                 other => return Err(format!("unexpected from the source: {other:?}")),
